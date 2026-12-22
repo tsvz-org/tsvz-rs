@@ -59,8 +59,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   a mandatory SMB byte-range lock over the file, so another process's read of it fails with EACCES; the append's
   lock (whole-file on Linux in tsvz-rs, byte 1 in TSVZ.py, the layout of §18.6) is made mandatory the same way.
   Measured on Samba 4.17 with 7.0, 6.1 and 4.18 clients (2026-11-23).
-- Revisit when: TSVZ 5.19 resumes, together with TSVZ.py (moved from 0.2.2 and from 0.2.4: TSVZ 5.19 is paused at
-  the user's ask, and tsvz-rs alone cannot take the new lock, below). The plan, measured on all three kernels: a
+- Revisit when: TSVZ 5.21, together with TSVZ.py (moved from 0.2.2 and from 0.2.4; TSVZ's pause ended on 2026-12-21:
+  tsvz-rs alone cannot take the new lock, below). The plan, measured on all three kernels: a
   handler holds a write lock (an open file description lock) on one byte far past the pointer file's content
   (offset 2^62), where no reader reads, and treats EACCES and EAGAIN as busy; readers then read the pointer, and a
   second handler is refused. Both tools must change together: on a local file system `flock` and such a lock do
@@ -84,7 +84,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   for its key since, which stays (the row taken is then printed on `serve`'s standard error). A `delete` or
   `clear` of the key acknowledged between the take and the put-back is not kept: the row comes back.
 - Why: the pop is delete, then answer; a written answer is all the handler can see.
-- Revisit when: TSVZ 5.19 resumes, with the TSVZ session: a client acknowledgement for `pop` and `popitem` (§21.7,
+- Revisit when: TSVZ 5.21, with TSVZ.py: a client acknowledgement for `pop` and `popitem` (§21.7,
   beside §21.9), which both tools' handlers and clients take up together, with the deletion written after the
   acknowledgement (a handler that dies before it then leaves the row; one that dies after it and before the
   deletion leaves a row that was delivered, and no put-back is left to undo a `delete` made meanwhile); or accept
