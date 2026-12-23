@@ -81,9 +81,22 @@ most). Where it is still there then, and for a `pop`, `popitem`, `setdefault`, `
 (also a `delete` of a key that ends in whitespace, and records on standard input with a marker line
 among them), the command exits 1: it may or may not have been applied.
 
-A `pop` or `popitem` through a handler can lose its row when the handler or the command is killed at
-the wrong moment. Where one program takes the rows and must not lose one: `get` it, use it, then
+`pop`, `popitem` and `setdefault` are one step, on the files, through a handler, and beside each
+other, also with TSVZ.py's `tsvz`, `TSVZClient` and `tsvz serve` from 5.22 on: no two `pop`s or
+`popitem`s are given the same row, and no two `setdefault`s both set a key. Not covered: a `TSVZed`'s
+or `TSVZedLite`'s own `pop`, `popitem` and `setdefault`, older versions, and a file system that does
+not pass locks on to other hosts. On the files every command reads the whole store: run many workers
+on a big one through `tsvz serve`. A loose file of one column is rewritten for each row taken: keep a
+queue in two.
+
+The row is deleted before it is printed. One that cannot be printed (a closed pipe, a full disk) is
+put back, and the command exits 1. It can be lost when the command, or the handler, is killed at the
+wrong moment. Where one program takes the rows and must not lose one: `get` it, use it, then
 `delete` it ([docs/limitations.md](docs/limitations.md)).
+
+After another program's append to a store that is not compressed, the handler compares all it has
+read of it (30 ms for 100 MB) before it goes on; after its own it compares nothing. Let programs that
+append often to a big served store go through the handler.
 
 On a cifs (SMB) mount from a Linux client before 7.0, commands cannot reach `tsvz serve`: they warn
 and use the files, and `tsvz stop` fails (SIGTERM or `--x-idle-timeout` stops it). A command that
@@ -122,6 +135,37 @@ against TSVZ.py on random stores, with and without its handler. Rust and Python 
 share a store: their file locks exclude each other. Where the specification leaves a choice open,
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
+
+## Upgrading to 0.2.7 from 0.2.6
+
+Stores and the handler protocol need nothing, nor does the library's documented API.
+
+**Stop the programs that take rows with `pop` or `popitem`, or claim keys with `setdefault`; upgrade;
+restart a running `tsvz serve`; then start them again.** An older one left running can take a row
+that another was given.
+
+- **`tsvz serve` no longer keeps a row's old value** after another program changed the row in place,
+  in a store that is not compressed, and appended to it between two requests: it went on with that
+  value until it was started again. So did a program that follows a store with `Store::refresh`. After
+  another program's write both now compare all they have read, about 30 ms for 100 MB (0.01 ms before),
+  and once more at the next look where that write was less than 10 ms old. The handler compares
+  nothing after its own writes; `Store::refresh` does after any, the program's own `Writer`'s too.
+- **`pop`, `popitem` and `setdefault` are one step on the files too**, also beside a handler and beside
+  TSVZ.py's `tsvz`, `TSVZClient` and `tsvz serve` from 5.22 on: no two `pop`s or `popitem`s are given
+  the same row, and no two `setdefault`s both set a key. With 0.2.6, two workers on the files and two
+  through a handler were given 569 of 7,500 rows twice. Not covered: a `TSVZed`'s or `TSVZedLite`'s own
+  `pop`, `popitem` and `setdefault`, older versions, and a file system that does not pass locks on to
+  other hosts. Through a handler, another client's request waits while a pop is written.
+- **A `pop` or `popitem` on the files deletes its row, then prints it**, as through a handler; 0.2.6
+  printed it first. A row that cannot be printed (a closed pipe, a full disk) goes back to the end of
+  the store, and the command exits 1. One whose command is killed, or cut by a Ctrl-C, between the two
+  is lost. On 100 MB each takes about 25 ms longer. In a store that says `#_write_ack_# disk`, `pop`,
+  `popitem` and `setdefault` are synced on the files too.
+- **`Permission denied`, not `no such store`**, for a store in a directory that you may not enter, from
+  the command and from a handler whose store's directory was closed; the exit status is 1 as before.
+- In a loose file, `setdefault` prints the row it wrote also where another program has taken it since
+  (it printed nothing and exited 3). In one of one column, `delete`, `pop` and `popitem` are no longer
+  refused beside a program that keeps appending (`the file kept changing`).
 
 ## Upgrading to 0.2.6 from 0.2.5
 
