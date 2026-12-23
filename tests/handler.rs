@@ -260,7 +260,15 @@ fn a_socket_path_too_long_to_bind_fails_cleanly() {
     let out = tsvz()
         .current_dir(dir.path())
         .env("TMPDIR", &deep)
-        .args(["serve", "s.tsvz", "--x-mode", "600"])
+        // It ends, should it serve: so do the other two starts that are to be refused.
+        .args([
+            "--x-idle-timeout",
+            "5",
+            "serve",
+            "s.tsvz",
+            "--x-mode",
+            "600",
+        ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
@@ -935,22 +943,33 @@ fn a_pop_that_finds_a_handler_stopping_never_takes_the_row_its_pop_took() {
 #[test]
 fn a_connection_a_stopping_handler_closes_sends_reads_to_the_files() {
     // A handler that stops closes the connections it will not serve, as TSVZ.py's does: a routed
-    // read then runs on the files; a write is not redone there, and exits 1 saying so. A stand-in
-    // handler closes them here, so that the moment is not left to chance.
+    // read then runs on the files, at once; a `set` is made there once the handler is gone, so
+    // that a write the handler still had queued (here `k`, 9) does not land on top of it (0.2.5
+    // exited 1). A stand-in handler closes them here, so that the moment is not left to chance.
     use std::io::BufRead;
     let dir = tempfile::tempdir().unwrap();
     let s = store(dir.path(), "k\tv\n");
     let (code, direct, _) = cli(dir.path(), &["--x-direct", "get", "s.tsvz", "k"], b"");
     assert_eq!(code, 0);
-    let (listener, _held) = stand_in_handler(dir.path(), &s);
-    let closer = std::thread::spawn(move || {
+    let (listener, held) = stand_in_handler(dir.path(), &s);
+    let (part, at) = (s.clone(), pointer::path_of(&s));
+    let (closed, sent) = std::sync::mpsc::channel();
+    let handler = std::thread::spawn(move || {
+        let _held = held;
         // The read's connection: closed once its request came, unanswered.
         let conn = accept_within_10s(&listener);
         let mut request = String::new();
         BufReader::new(&conn).read_line(&mut request).unwrap();
         drop(conn);
-        // The write's: closed before its request comes.
+        // The write's: closed before its request comes; and nobody listens any more, so that a
+        // write made on the files too soon lands before the queue.
         drop(accept_within_10s(&listener));
+        drop(listener);
+        closed.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(500)); // writing its queue
+        let mut file = fs::OpenOptions::new().append(true).open(part).unwrap();
+        file.write_all(b"k\t9\n").unwrap();
+        fs::remove_file(at).unwrap();
     });
     let (code, out, err) = cli(dir.path(), &["get", "s.tsvz", "k"], b"");
     assert_eq!((code, out.as_str()), (0, direct.as_str()), "{err}");
@@ -964,16 +983,68 @@ fn a_connection_a_stopping_handler_closes_sends_reads_to_the_files() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    closer.join().unwrap();
+    sent.recv().unwrap();
     child.stdin.take().unwrap().write_all(b"k\tw\n").unwrap();
     let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
-    assert!(
-        text(&out.stderr).contains("may or may not have been applied"),
-        "{}",
-        text(&out.stderr)
-    );
-    assert_eq!(fs::read_to_string(&s).unwrap(), "k\tv\n", "not redone");
+    handler.join().unwrap();
+    let said = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(said.contains("lost the handler"), "{said}");
+    assert!(said.contains("using the files directly"), "{said}");
+    assert_eq!(fs::read_to_string(&s).unwrap(), "k\tv\nk\t9\nk\tw\n");
+}
+
+#[test]
+fn only_a_write_that_may_be_made_twice_is_made_on_the_files_when_its_handler_was_killed() {
+    // The handler took each request and died: its pointer file stays and no process holds it, so
+    // nobody waits. The records of `set -` and `delete -` were read from standard input already.
+    use std::io::BufRead;
+    let dir = tempfile::tempdir().unwrap();
+    let rows = "a \t1\na\t2\nb\t3\n";
+    for (args, stdin, left) in [
+        (&["set", "s.tsvz", "k", "v"][..], "", Some("k\tv\n")),
+        (
+            &["append", "s.tsvz", "-"],
+            "k\tv\nm\tw\n",
+            Some("k\tv\nm\tw\n"),
+        ),
+        (&["delete", "s.tsvz", "b"], "", Some("b\n")),
+        (&["delete", "s.tsvz", "-"], "b\n", Some("b\n")),
+        // Made twice, it would delete `a ` and then `a` (§20.2.7).
+        (&["delete", "s.tsvz", "a "], "", None),
+        (&["delete", "s.tsvz", "-"], "b\na \n", None),
+        // Made twice, the marker would bind `k` too (§12.4.4).
+        (&["set", "s.tsvz", "-"], "k\tv\n#_defaults_#\tx\ty\n", None),
+        (&["pop", "s.tsvz", "b"], "", None),
+        (&["popitem", "s.tsvz"], "", None),
+        (&["setdefault", "s.tsvz", "k", "v"], "", None),
+        (&["clear", "s.tsvz"], "", None),
+        (&["scrub", "s.tsvz"], "", None),
+    ] {
+        let s = store(dir.path(), rows);
+        let _ = fs::remove_file(pointer::path_of(&s));
+        let _ = fs::remove_file(dir.path().join("sock"));
+        let (listener, held) = stand_in_handler(dir.path(), &s);
+        let handler = std::thread::spawn(move || {
+            let conn = accept_within_10s(&listener);
+            let mut request = String::new();
+            BufReader::new(&conn).read_line(&mut request).unwrap();
+            drop((listener, held)); // before the connection, as all go at once with a process
+        });
+        let started = Instant::now();
+        let (code, _, said) = cli(dir.path(), args, stdin.as_bytes());
+        handler.join().unwrap();
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(15), "{args:?}: {took:?}");
+        assert_eq!(code, left.map_or(1, |_| 0), "{args:?}: {said}");
+        assert_eq!(
+            said.contains("may or may not have been applied"),
+            left.is_none(),
+            "{args:?}: {said}"
+        );
+        let now = fs::read_to_string(&s).unwrap();
+        assert_eq!(now, format!("{rows}{}", left.unwrap_or("")), "{args:?}");
+    }
 }
 
 /// A stand-in handler for `pop s.tsvz a` in a store of `a` and `b`: it deletes the row `a` (its
@@ -1228,7 +1299,9 @@ fn a_second_serve_exits_1_and_the_first_keeps_serving() {
     let dir = tempfile::tempdir().unwrap();
     let s = store(dir.path(), "k\tv\n");
     let _served = Served::start(&s, &[]);
-    let second = run(dir.path(), &["serve", "s.tsvz"], b"");
+    // It ends, should it serve: the test then fails, and does not hang.
+    let second = ["--x-idle-timeout", "5", "serve", "s.tsvz"];
+    let second = run(dir.path(), &second, b"");
     assert_eq!(second.status.code(), Some(1));
     assert!(
         text(&second.stderr).contains("already served by pid"),
@@ -1314,7 +1387,15 @@ fn the_socket_is_private_unless_widened() {
         let (sock, d, g) = mode_of(&s);
         assert_eq!((sock, d, g), (0o660, 0o710, gid));
     }
-    let bad = run(dir.path(), &["serve", "s.tsvz", "--x-mode", "999"], b"");
+    let bad = [
+        "--x-idle-timeout",
+        "5",
+        "serve",
+        "s.tsvz",
+        "--x-mode",
+        "999",
+    ];
+    let bad = run(dir.path(), &bad, b"");
     assert_eq!(bad.status.code(), Some(2));
 }
 
@@ -1322,7 +1403,11 @@ fn the_socket_is_private_unless_widened() {
 fn serve_takes_a_strict_store_and_stop_needs_a_handler() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("s.tsv"), "k\tv\n").unwrap();
-    let loose = run(dir.path(), &["serve", "s.tsv"], b"");
+    let loose = run(
+        dir.path(),
+        &["--x-idle-timeout", "5", "serve", "s.tsv"],
+        b"",
+    );
     assert_eq!(loose.status.code(), Some(1));
     assert!(
         text(&loose.stderr).contains("strict"),
@@ -1664,7 +1749,7 @@ fn rude_handler(store: &Path) -> std::sync::Arc<std::sync::atomic::AtomicUsize> 
 }
 
 #[test]
-fn a_handler_that_hangs_up_falls_back_for_reads_and_fails_writes() {
+fn a_handler_that_hangs_up_sends_a_read_and_a_set_to_the_files() {
     use std::sync::atomic::Ordering;
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
@@ -1678,8 +1763,9 @@ fn a_handler_that_hangs_up_falls_back_for_reads_and_fails_writes() {
         "a read applies nothing: {err}"
     );
     let (code, _, err) = cli(d, &["set", "s.tsvz", "n", "w"], b"");
-    assert_eq!(code, 1);
-    assert!(err.contains("may or may not"), "{err}");
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("using the files directly"), "{err}");
+    // Once each (no process holds the pointer file, so the handler counts as gone).
     assert_eq!(contacts.load(Ordering::SeqCst), 2);
     // --x-direct, verify and parts never contact a handler; neither does a loose file.
     assert_eq!(cli(d, &["--x-direct", "get", "s.tsvz", "k"], b"").0, 0);

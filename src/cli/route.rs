@@ -4,13 +4,13 @@ use std::io::{BufWriter, Write};
 use std::time::Instant;
 
 use crate::cli::output::{Printer, stdout_error};
-use crate::cli::write::{self, bulk};
+use crate::cli::write;
 use crate::cli::{Ctx, NoSigpipe};
 use crate::handler::engine::STOPPING;
 use crate::handler::protocol::{Response, decode, decode_fields, field, setdefault_line};
 use crate::handler::server::STOP_WAIT;
 use crate::handler::{Client, pointer};
-use crate::ops::{Out, protocol_record, record_line};
+use crate::ops::{self, Out, protocol_record, record_line};
 use crate::{Error, Warning};
 
 /// What a command line forwards. `verify` and `parts` read the files themselves and gain nothing
@@ -42,7 +42,9 @@ fn warn(ctx: &Ctx, message: String) {
 }
 
 /// Run the command line through the handler of a strict store when one can be used (§20.8.1):
-/// Some(exit status), or None to work on the files (§20.8.2).
+/// Some(exit status), or None to work on the files (§20.8.2). When the handler goes away before it
+/// answers (it stopped, or was killed), a read is made on the files, and so is a `set`, `append` or
+/// `delete` that may be made twice; any other may or may not have been applied, and fails.
 pub(crate) fn route(ctx: &mut Ctx) -> Option<Result<i32, Error>> {
     let op = ctx.args.op.clone();
     if ctx.args.direct || !ctx.format.strict || !ROUTED.contains(&op.as_str()) {
@@ -89,16 +91,18 @@ pub(crate) fn route(ctx: &mut Ctx) -> Option<Result<i32, Error>> {
         line.push('\t');
         line.push_str(&field(arg, false)); // the arguments are literal (§20.2)
     }
-    let records = if writes && ctx.args.args == ["-"] {
-        match bulk(ctx, op == "delete") {
-            Ok(records) => match records
-                .iter()
-                .map(protocol_record)
-                .collect::<Result<Vec<_>, _>>()
-            {
-                Ok(lines) => Some(lines),
-                Err(e) => return Some(Err(e)),
-            },
+    let records = if writes {
+        match write::given(ctx) {
+            Ok(records) => records,
+            Err(e) => return Some(Err(e)),
+        }
+    } else {
+        Vec::new()
+    };
+    let bulk = if writes && ctx.args.args == ["-"] {
+        let lines = records.iter().map(protocol_record);
+        match lines.collect::<Result<Vec<_>, _>>() {
+            Ok(lines) => Some(lines),
             Err(e) => return Some(Err(e)),
         }
     } else {
@@ -106,7 +110,7 @@ pub(crate) fn route(ctx: &mut Ctx) -> Option<Result<i32, Error>> {
     };
     let sent = {
         let _sigpipe = NoSigpipe::new(); // a handler that closed the connection must not end this process
-        client.send(&line, records.as_deref())
+        client.send(&line, bulk.as_deref())
     };
     match sent {
         Ok(response)
@@ -117,13 +121,24 @@ pub(crate) fn route(ctx: &mut Ctx) -> Option<Result<i32, Error>> {
             Some(deliver(ctx, &mut client, &info, &response))
         }
         Ok(response) => Some(print(ctx, &response)),
-        // A read applies nothing: the reason alone, not a write's "may or may not have been applied".
-        Err(Error::HandlerLost(why)) if READ_ONLY.contains(&op.as_str()) => {
+        // Gone without an answer. A read applies nothing: it is made on the files at once. So is a
+        // write that, made twice, leaves the store as made once, but only once that handler is gone
+        // (sooner, a write it has queued could land on top). Not so: a `delete` of a key that a
+        // reader would strip, which can name another key the second time (§20.2.7), and records
+        // with a marker among them, which binds the rows after it only (§12.4.4).
+        Err(Error::HandlerLost(why))
+            if READ_ONLY.contains(&op.as_str())
+                || writes
+                    && !bulk.iter().flatten().any(|line| line.starts_with('#'))
+                    && (op != "delete"
+                        || !ops::delete_needs_store(&records, ctx.format.delimiter))
+                    && pointer::wait_gone(&ctx.store, &info, Instant::now() + STOP_WAIT) =>
+        {
             warn(
                 ctx,
                 format!("lost the handler ({why}); using the files directly"),
             );
-            None
+            writes.then(|| write::append(ctx, &records))
         }
         Err(e) => Some(Err(e)),
     }

@@ -24,13 +24,19 @@ fn writer(ctx: &Ctx, member_size: Option<u64>) -> Result<Writer, Error> {
 
 /// `set` and `append` (§20.2): one record, or the records on standard input for `-`.
 pub(crate) fn set(ctx: &mut Ctx) -> Result<i32, Error> {
-    let records = if ctx.args.args == ["-"] {
-        bulk(ctx, false)?
+    let records = given(ctx)?;
+    append(ctx, &records)
+}
+
+/// Append what a `set`, `append` or `delete` writes: its records, or its tombstones.
+pub(crate) fn append(ctx: &Ctx, records: &[Record]) -> Result<i32, Error> {
+    writer(ctx, None)?.append(records)?;
+    let what = if ctx.args.op == "delete" {
+        "tombstones"
     } else {
-        vec![Record::from_args(&ctx.args.args[0], &ctx.args.args[1..])]
+        "records"
     };
-    writer(ctx, None)?.append(&records)?;
-    ctx.info(&format!("appended {} records", records.len()));
+    ctx.info(&format!("appended {} {what}", records.len()));
     Ok(0)
 }
 
@@ -38,15 +44,7 @@ pub(crate) fn set(ctx: &mut Ctx) -> Result<i32, Error> {
 /// A key that a reader would strip names a key of the store (§20.2.7), so the store is read
 /// first; when it cannot be read whole, nothing is written and the exit status is 1.
 pub(crate) fn delete(ctx: &mut Ctx) -> Result<i32, Error> {
-    let mut records = if ctx.args.args == ["-"] {
-        bulk(ctx, true)?
-    } else {
-        ctx.args
-            .args
-            .iter()
-            .map(|k| Record::from_args(k, &[]))
-            .collect()
-    };
+    let mut records = given(ctx)?;
     if !ctx.format.strict {
         let keys: Vec<String> = records
             .into_iter()
@@ -78,9 +76,7 @@ pub(crate) fn delete(ctx: &mut Ctx) -> Result<i32, Error> {
             Err(e) => return Err(e),
         };
     }
-    writer(ctx, None)?.append(&records)?;
-    ctx.info(&format!("appended {} tombstones", records.len()));
-    Ok(0)
+    append(ctx, &records)
 }
 
 /// Delete `keys` from a loose file (`maint::delete_loose`).
@@ -94,8 +90,18 @@ fn delete_loose(ctx: &Ctx, keys: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Standard input read as records in the store's variant (§20.3.1).
-pub(crate) fn bulk(ctx: &Ctx, keys_only: bool) -> Result<Vec<Record>, Error> {
+/// The records a `set`, `append` or `delete` is given (§20.2): its arguments, or for `-` standard
+/// input, read as records in the store's variant (§20.3.1).
+pub(crate) fn given(ctx: &Ctx) -> Result<Vec<Record>, Error> {
+    let delete = ctx.args.op == "delete";
+    let args = &ctx.args.args;
+    if *args != ["-"] {
+        return Ok(if delete {
+            args.iter().map(|k| Record::from_args(k, &[])).collect()
+        } else {
+            vec![Record::from_args(&args[0], &args[1..])]
+        });
+    }
     let mut input = Vec::new();
     std::io::stdin()
         .lock()
@@ -105,7 +111,7 @@ pub(crate) fn bulk(ctx: &Ctx, keys_only: bool) -> Result<Vec<Record>, Error> {
     Ok(ops::parse_records(
         &input,
         ctx.format,
-        keys_only,
+        delete,
         source,
         Some(&ctx.warn),
     ))

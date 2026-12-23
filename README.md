@@ -76,6 +76,12 @@ file: they warn `ignoring the pointer file` and work on the files, and `tsvz sto
 handler with a signal or let `--x-idle-timeout` do it (deferred until TSVZ.py's next version,
 [docs/limitations.md](docs/limitations.md)).
 
+When the handler goes away before it answers (it is stopped, or killed), a command that reads works
+on the files. So does a `set`, `append` or `delete`, once the handler is gone (waited for 30 s at
+most). Where it is still there then, and for a `pop`, `popitem`, `setdefault`, `clear` or `scrub`
+(also a `delete` of a key that ends in whitespace, and records on standard input with a marker line
+among them), the command exits 1: it may or may not have been applied.
+
 ## Library
 
 ```rust,no_run

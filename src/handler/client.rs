@@ -17,7 +17,12 @@ use crate::{Error, Record, WarnFn, Warning};
 /// mismatch) are answers; a request that fails (1) or is refused as a usage error (2) is
 /// [`Error::Handler`]; a connection that breaks or times out is [`Error::HandlerLost`], and
 /// so is every later call on it: connect again. A client never falls back to the files: open
-/// a [`crate::Store`] for that.
+/// a [`crate::Store`] for that. It never makes a lost request again either. A program may make a
+/// `set` with no marker among its records, or a `delete` of keys that do not end in whitespace,
+/// again, which leaves the store as made once; but only once that handler is gone (its pointer
+/// file no longer names it, or no process holds that file's lock): sooner, a write it still has
+/// queued would land on top. A `pop`, `popitem`, `setdefault`, `clear` or `scrub` may have been
+/// applied.
 ///
 /// A write to a handler that has hung up is [`Error::HandlerLost`] only while the program ignores
 /// SIGPIPE, as a Rust program does when it starts. A program that has set SIGPIPE back to its
