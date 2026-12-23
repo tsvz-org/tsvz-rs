@@ -59,8 +59,9 @@ loaded and appends every write, so that many producers share one appender. While
 `tsvz` command on that store goes through it and prints what it would print on the files;
 `--x-direct` works on the files instead. `tsvz stop STORE` (or Ctrl-C, SIGTERM, SIGHUP) makes
 every acknowledged write durable and stops it. `tsvz stop` waits for what is under way (a `scrub`
-too), and exits 1 where the handler lost a write it had acknowledged, left its pointer file (it was
-killed, or a Ctrl-C ended a TSVZ.py handler's wait) or is still there 30 s after it answered.
+too), and exits 1 where the handler left its pointer file (it was killed, or a Ctrl-C ended a
+TSVZ.py handler's wait), is still there 30 s after it answered, or lost a write it had
+acknowledged (a TSVZ.py handler only warns of that).
 
 ```bash
 tsvz serve people.tsvz &              # --x-idle-timeout 600 stops it after 10 idle minutes
@@ -125,20 +126,23 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 ## Upgrading to 0.2.6 from 0.2.5
 
 Stores, the handler protocol and the library's documented API need nothing. Restart a running
-`tsvz serve` after upgrading: only a handler of 0.2.6 has `tsvz stop` wait for a `scrub` under way.
-A script that needs a limit on `tsvz stop` sets its own (below).
+`tsvz serve` after upgrading, while no `scrub` or `clear` runs: until then `tsvz stop` does not wait
+for one (it exits 1 after 30 s). A script that needs a limit on the wait runs `timeout SECONDS tsvz
+stop STORE`; the handler still stops once the `scrub` is done. Give a service manager time before
+its SIGKILL (systemd's `TimeoutStopSec` is 90 s unless set): one in the middle of a `scrub` or
+`clear` can leave the store half rewritten.
 
 - **A `set`, `append` or `delete` whose handler is stopped or killed before it answers is made on
   the files**, and synced, once that handler is gone; 0.2.5 exited 1. It can replace a value that
   another program set in between. A `pop`, `popitem`, `setdefault`, `clear`, `scrub`, a `delete` of
-  a key that ends in whitespace and `-` input with a marker line still exit 1, as does a write whose
-  handler is still there after 30 s: it may or may not have been applied.
+  a key that ends in whitespace, and `-` input with a marker line still exit 1, as does a write
+  whose handler is still there after 30 s: it may or may not have been applied.
 - **`tsvz stop` waits for a `scrub` or `clear` under way** in a handler of 0.2.6 or of TSVZ.py 5.21
   (0.2.5 exited 1 after 30 s, and its handler cut off the `tsvz scrub` command after 5 s). Beside a
   handler that hangs it waits until a Ctrl-C.
 - **`tsvz stop` exits 1 where the handler did not stop cleanly**: it was killed, or a Ctrl-C ended a
-  TSVZ.py handler's wait; 0.2.5 exited 0. It prints what a TSVZ.py handler warns of, such as writes
-  that fail.
+  TSVZ.py handler's wait; 0.2.5 exited 0. It also prints what a TSVZ.py handler warns of, such as
+  writes that fail (and exits 0 then).
 - **`tsvz serve` starts again after a kill or a crash of its host on network mounts**, for the user
   who ran it: on NFSv4 it failed with "Bad file descriptor" until the pointer file was deleted, on an
   SMB mount the first try said "already served".
