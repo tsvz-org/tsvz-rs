@@ -234,7 +234,7 @@ fn deliver(
             diag!("tsvz: {store}: the row taken could not be printed; it was put back");
         }
         Ok(now) => diag!(
-            "tsvz: {store}: the row taken could not be printed; put back, its key reads {} (written since, or stripped as the store now strips); the row taken was: {row}",
+            "tsvz: {store}: the row taken could not be printed; it was not put back as it was: its key reads {} (written since, or changed as the store now reads it); the row taken was: {row}",
             now.unwrap_or_default()
         ),
         Err(why) => {

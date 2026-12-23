@@ -738,9 +738,9 @@ fn give_back(engine: &Engine, response: &Response, info: &InfoFn) {
         Ok(r) if r.status == 0 && r.lines.first() == Some(row) => {
             info(&format!("{}: {said}; it was put back", engine.path().display()));
         }
-        // setdefault wrote nothing: the key reads another row.
+        // The key reads another row: one written since, or this one as the store now reads it.
         Ok(r) if r.status == 0 => engine.error(format!(
-            "{said}; it was not put back, its key reads {} (written since, or stripped as the store now strips); the row taken was: {row}",
+            "{said}; it was not put back as it was: its key reads {} (written since, or changed as the store now reads it); the row taken was: {row}",
             r.lines.first().map_or("", String::as_str)
         )),
         Ok(r) => engine.error(format!(
@@ -1235,7 +1235,7 @@ mod tests {
         let said = lock(&errors).clone();
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(
-            said[0].contains("it was not put back, its key reads b\t9"),
+            said[0].contains("it was not put back as it was: its key reads b\t9 (written since"),
             "{said:?}"
         );
         assert!(said[0].ends_with("the row taken was: b\t2"), "{said:?}");

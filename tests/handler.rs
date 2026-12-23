@@ -1173,7 +1173,7 @@ fn a_row_taken_and_not_printed_is_put_back_on_the_files_only_once_a_stopping_han
     assert_eq!(untouched, "a\t1\nb\t2\na\n", "the files were left alone");
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     assert!(
-        text(&out.stderr).contains("put back, its key reads a\t9"),
+        text(&out.stderr).contains("it was not put back as it was: its key reads a\t9 (written"),
         "{}",
         text(&out.stderr)
     );
