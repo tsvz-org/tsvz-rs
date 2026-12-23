@@ -1881,6 +1881,44 @@ fn an_unreadable_part_reads_the_same_through_the_handler() {
     assert_eq!(fs::read_to_string(d.join("s.tsvz.2")).unwrap(), "b\t2\n");
 }
 
+/// `file` with the bytes at `at` changed to `bytes`, as an editor or a script changes a value in
+/// place (one that takes no lock).
+fn change_in_place(file: &Path, at: u64, bytes: &[u8]) {
+    use std::os::unix::fs::FileExt;
+    let f = fs::OpenOptions::new().write(true).open(file).unwrap();
+    f.write_all_at(bytes, at).unwrap();
+}
+
+#[test]
+fn a_row_rewritten_in_place_before_an_append_is_answered_as_it_is_now() {
+    // Another program changes an early row to a value as long, and appends one, between two
+    // requests. 0.2.6 compared the last 4,096 bytes it had read, which were as before, and went on
+    // with the old value for good.
+    let dir = tempfile::tempdir().unwrap();
+    for (name, d) in [("s.tsvz", '\t'), ("s.csvz", ',')] {
+        let s = dir.path().join(name);
+        let rows: String = (0..500).map(|i| format!("k{i:03}{d}old{i:07}\n")).collect();
+        fs::write(&s, &rows).unwrap();
+        let mut served = Served::start(&s, &[]);
+        assert_eq!(ask(&s, "get\tk001").lines, ["k001\told0000001"]);
+        assert_eq!(ask(&s, "--x-written\tset\town\t1").status, 0);
+        assert_eq!(ask(&s, "len").lines, ["501"]);
+        for (round, value) in ["new", "NEW"].iter().enumerate() {
+            change_in_place(&s, 21, value.as_bytes());
+            let mut f = fs::OpenOptions::new().append(true).open(&s).unwrap();
+            f.write_all(format!("other{round}{d}x\n").as_bytes())
+                .unwrap();
+            let want = [format!("k001\t{value}0000001")];
+            assert_eq!(ask(&s, "get\tk001").lines, want, "{name}");
+        }
+        // And so does a pop, which looks under the lock.
+        change_in_place(&s, 21, b"end");
+        assert_eq!(ask(&s, "pop\tk001").lines, ["k001\tend0000001"], "{name}");
+        served.signal(libc::SIGTERM);
+        assert_eq!(served.wait(), 0, "{}", served.stderr());
+    }
+}
+
 #[test]
 fn a_store_whose_directory_was_closed_meanwhile_is_not_called_missing() {
     // SAFETY: geteuid only reads the process's user id.

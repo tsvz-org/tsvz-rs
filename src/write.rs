@@ -231,6 +231,8 @@ pub struct Appended {
     pub before: parts::Stamp,
     pub after: parts::Stamp,
     pub file: File,
+    /// What was written is synced.
+    pub synced: bool,
 }
 
 /// Whether `path` still names the file `file` is open on.
@@ -246,11 +248,16 @@ fn stamp(file: &File) -> io::Result<parts::Stamp> {
     file.metadata().map(|m| parts::Stamp::of(&m))
 }
 
+/// How many of a loose file's last bytes a delete compares ([`Seen`]).
+#[cfg(feature = "cli")]
+const CHECK_BYTES: u64 = 4096;
+
 /// A part as a read of it found it, for a writer that appends only while the part has only grown
-/// since: the file (its inode), how long it was, and its last bytes, as `Store::refresh` tells an
-/// append from a rewrite in place ([`crate::store::CHECK_BYTES`]). A clear, which leaves the file
-/// shorter, and a rewrite, which changes those bytes or the file, show; an append by another
-/// writer does not.
+/// since: the file (its inode), how long it was, and its last bytes ([`CHECK_BYTES`]). A clear, which
+/// leaves the file shorter, and a rewrite, which changes those bytes or the file, show; an append by
+/// another writer does not. (Not enough to go on from what was read, as [`crate::Store::refresh`]
+/// does: a rewrite that keeps those bytes can change any row. The delete rests on the column count
+/// alone.)
 #[derive(Debug)]
 pub(crate) struct Seen {
     ino: u64,
@@ -266,7 +273,7 @@ impl Seen {
         use std::os::unix::fs::MetadataExt;
         let file = File::open(path)?;
         let meta = file.metadata()?;
-        let want = meta.len().min(crate::store::CHECK_BYTES);
+        let want = meta.len().min(CHECK_BYTES);
         Ok(
             bytes_at(&file, meta.len() - want, want as usize)?.map(|tail| Seen {
                 ino: meta.ino(),
@@ -558,6 +565,7 @@ impl Writer {
                 before,
                 after,
                 file,
+                synced: self.fsync,
             }));
         }
         if let Some(e) = missing {

@@ -32,6 +32,13 @@ impl Stamp {
             mtime: meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128,
         }
     }
+
+    /// Whether the file was written so lately that it can be written again within the same tick of
+    /// the clock that file times are taken from, at the same size, and keep this stamp: Linux
+    /// before 6.13 moves that clock on 100 to 1,000 times a second, 10 ms at most.
+    pub(crate) fn recent(&self) -> bool {
+        (0..10_000_000).contains(&(now_ns() - self.mtime))
+    }
 }
 
 /// The parts of the store at `store`, in replay order (§17.3): the unnumbered file when it

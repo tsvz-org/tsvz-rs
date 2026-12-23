@@ -19,7 +19,7 @@ use crate::maint::{self, Outcome};
 use crate::name::{self, Format};
 use crate::ops::{self, Out, Plan};
 use crate::parts::Stamp;
-use crate::write::{Record, Writer};
+use crate::write::{Appended, Record, Writer};
 use crate::{Error, Options, Scope, Store, WarnFn, Warning, escape, parts};
 
 /// The message of a read operation on a store that does not exist (§20.2.2).
@@ -56,11 +56,10 @@ struct Queue {
     outcomes: HashMap<u64, Result<(), String>>,
     /// The last batch's error, until a batch is written again.
     failing: Option<String>,
-    /// The part the last batch went to and its stamp just after; None before the first batch
-    /// and after a failed one.
+    /// The last part, and its stamp while nothing but this handler's own appends came since the
+    /// store last followed it: set by each follow, and moved on by each append that found the part
+    /// so. None once an append found that another writer wrote.
     own: Option<(PathBuf, Stamp)>,
-    /// How many batches found their part changed since the last one: other writers wrote.
-    foreign: u64,
     /// Each part a batch was appended to without an fsync since, by path and inode, with the
     /// file it was appended through.
     unsynced: Vec<(PathBuf, u64, File)>,
@@ -73,6 +72,32 @@ struct Queue {
     /// Syncs of parts left behind under way, which a flush waits for.
     syncing: usize,
     closing: bool,
+}
+
+impl Queue {
+    /// Note an append of this handler's. The files of other parts that await an fsync are given
+    /// back, for [`Batcher::sync_left`]: they get no more of our appends, so that open files do not
+    /// pile up until stop.
+    fn landed(&mut self, appended: Appended) -> Vec<(PathBuf, u64, File)> {
+        let ours = self.own.take().is_some_and(|(_, at)| at == appended.before);
+        self.own = ours.then(|| (appended.part.clone(), appended.after));
+        self.failing = None;
+        let (part, ino) = (appended.part, appended.after.ino);
+        let listed = |(p, i, _): &(PathBuf, u64, File)| *p == part && *i == ino;
+        let (this, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unsynced)
+            .into_iter()
+            .partition(listed);
+        if !appended.synced {
+            // (a durable append's fdatasync covers the file)
+            self.unsynced = this;
+            if self.unsynced.is_empty() {
+                self.unsynced.push((part, ino, appended.file));
+            }
+        }
+        // Counted until they are synced, so that a flush (stop) waits for them.
+        self.syncing += usize::from(!others.is_empty());
+        others
+    }
 }
 
 /// The single appender of the store (§18.3): each turn appends everything queued as one batch.
@@ -117,25 +142,54 @@ impl Batcher {
         }
     }
 
-    /// The last sequence number written (or failed), and the count of batches that found
-    /// other writers' data.
-    fn progress(&self) -> (u64, u64) {
-        let q = lock(&self.queue);
-        (q.written, q.foreign)
+    /// The last sequence number written (or failed).
+    fn written(&self) -> u64 {
+        lock(&self.queue).written
     }
 
-    /// Whether the files may hold data of other writers that the last follow, which saw
-    /// `foreign` such batches, did not: none when every batch since found its part as the last
-    /// one left it, and the part and the directory are still so.
-    fn others_wrote(&self, foreign: u64) -> bool {
-        let (count, own) = {
-            let q = lock(&self.queue);
-            (q.foreign, q.own.clone())
-        };
-        count != foreign
-            || own.is_none_or(|(part, at)| {
-                std::fs::metadata(&part).map_or(true, |m| Stamp::of(&m) != at)
-            })
+    /// The store followed the files to `look` ([`Store::last_look`]), in a look begun when `written`
+    /// was the last sequence number written: a batch written since noted itself what it found.
+    fn followed(&self, written: u64, look: Option<(PathBuf, Stamp)>) {
+        let mut q = lock(&self.queue);
+        if q.written == written {
+            q.own = look;
+        }
+    }
+
+    /// The last part's stamp while the store has seen all but this handler's own appends.
+    fn own(&self) -> Option<Stamp> {
+        lock(&self.queue).own.as_ref().map(|(_, at)| *at)
+    }
+
+    /// Whether the last part may hold data of other writers that the last follow did not see.
+    fn others_wrote(&self) -> bool {
+        let own = lock(&self.queue).own.clone();
+        own.is_none_or(|(part, at)| std::fs::metadata(&part).map_or(true, |m| Stamp::of(&m) != at))
+    }
+
+    /// Sync the files [`Queue::landed`] gave back, without holding the queue, so that no request
+    /// waits for it. A failure is kept for the next flush to answer.
+    fn sync_left(&self, left: Vec<(PathBuf, u64, File)>) {
+        if left.is_empty() {
+            return;
+        }
+        let synced = sync(&left);
+        drop(left);
+        let mut q = lock(&self.queue);
+        q.syncing -= 1;
+        if let Err(e) = synced {
+            let message = format!("fsync failed: {e}");
+            q.lost.get_or_insert_with(|| message.clone());
+            q.sync_error.get_or_insert(message.clone());
+            if let Some(errors) = &self.errors {
+                errors(&Warning {
+                    part: self.store.clone(),
+                    offset: None,
+                    message,
+                });
+            }
+        }
+        self.changed.notify_all();
     }
 
     /// Wait until everything queued so far is written (§21.8.1).
@@ -217,38 +271,13 @@ impl Batcher {
             });
             let mut q = lock(&self.queue);
             q.written = last;
-            let mut left_behind = Vec::new();
+            let mut left = Vec::new();
             let outcome = result.as_ref().map(|_| ()).map_err(|e| e.to_string());
             for e in batch.iter().filter(|e| e.waited) {
                 q.outcomes.insert(e.seq, outcome.clone());
             }
             match result {
-                Ok(appended) => {
-                    let ours = q
-                        .own
-                        .as_ref()
-                        .is_some_and(|(part, at)| *part == appended.part && *at == appended.before);
-                    if !ours {
-                        q.foreign += 1;
-                    }
-                    let (part, ino) = (appended.part.clone(), appended.after.ino);
-                    let listed = |(p, i, _): &(PathBuf, u64, File)| *p == part && *i == ino;
-                    // Parts other than this one get no more of our batches: they are synced
-                    // and let go below, so that open files do not pile up until stop.
-                    let (this, others): (Vec<_>, Vec<_>) = std::mem::take(&mut q.unsynced)
-                        .into_iter()
-                        .partition(listed);
-                    left_behind = others;
-                    if !durable {
-                        // A durable batch's fdatasync covers the file; else it stays listed.
-                        q.unsynced = this;
-                        if q.unsynced.is_empty() {
-                            q.unsynced.push((part, ino, appended.file));
-                        }
-                    }
-                    q.own = Some((appended.part, appended.after));
-                    q.failing = None;
-                }
+                Ok(appended) => left = q.landed(appended),
                 Err(e) => {
                     q.own = None;
                     let message = e.to_string();
@@ -269,34 +298,9 @@ impl Batcher {
                     q.failing = Some(message);
                 }
             }
-            // Synced without holding the queue, so that requests are not held up by it; counted
-            // meanwhile, so that a flush (stop) waits for it. A failure is kept for the next
-            // flush to answer.
-            let leaving = !left_behind.is_empty();
-            if leaving {
-                q.syncing += 1;
-            }
             self.changed.notify_all();
             drop(q);
-            if leaving {
-                let synced = sync(&left_behind);
-                drop(left_behind);
-                let mut q = lock(&self.queue);
-                q.syncing -= 1;
-                if let Err(e) = synced {
-                    let message = format!("fsync failed: {e}");
-                    q.lost.get_or_insert_with(|| message.clone());
-                    q.sync_error.get_or_insert(message);
-                    if let Some(errors) = &self.errors {
-                        errors(&Warning {
-                            part: self.store.clone(),
-                            offset: None,
-                            message: format!("fsync failed: {e}"),
-                        });
-                    }
-                }
-                self.changed.notify_all();
-            }
+            self.sync_left(left);
         }
         let unsynced = std::mem::take(&mut lock(&self.queue).unsynced);
         if let Err(e) = sync(&unsynced) {
@@ -349,10 +353,8 @@ struct State {
     /// The last `#_member_size_#` value queued, with its sequence number: until the store follows
     /// the files past it, it governs later writes.
     queued_member_size: Option<(u64, u64)>,
-    /// The last sequence number written when the store last followed the files, and the
-    /// writer's count of batches that found other writers' data then.
+    /// The last sequence number written when the store last followed the files.
     reflected: u64,
-    foreign: u64,
     /// When the last follow, or check that found the files as the store last read them, began:
     /// every write committed before then is in the state.
     checked: Option<Instant>,
@@ -455,7 +457,10 @@ impl Engine {
         let store = Store::open(path, Engine::options(&said, &log))?;
         let batcher = Arc::new(Batcher {
             store: path.to_path_buf(),
-            queue: Mutex::new(Queue::default()),
+            queue: Mutex::new(Queue {
+                own: store.last_look(),
+                ..Queue::default()
+            }),
             changed: Condvar::new(),
             log: log.clone(),
             errors,
@@ -475,7 +480,6 @@ impl Engine {
                 queued_ack: None,
                 queued_member_size: None,
                 reflected: 0,
-                foreign: 0,
                 checked: None,
             }),
             batcher,
@@ -549,27 +553,34 @@ impl Engine {
     /// Follow the files as they are now, without waiting for queued writes.
     fn follow(&self, st: &mut State) -> Result<(), Error> {
         let start = Instant::now();
-        let (written, foreign) = self.batcher.progress(); // what the files hold at least
-        let reopened = match &mut st.store {
-            Some(store) => match store.refresh() {
-                Ok(_) => {
-                    (st.reflected, st.foreign) = (written, foreign);
-                    st.checked = Some(start);
-                    return Ok(());
+        let written = self.batcher.written(); // what the files hold at least
+        let followed = match st.store.take() {
+            Some(mut store) => {
+                store.follow.own = self.batcher.own();
+                let refreshed = store.refresh();
+                if !matches!(refreshed, Err(Error::Missing(_))) {
+                    st.store = Some(store);
                 }
-                Err(Error::Missing(_)) => None,
-                Err(e) => return Err(e),
-            },
-            None => match Store::open(&self.path, Engine::options(&st.said, &self.log)) {
-                Ok(store) => Some(store),
-                Err(Error::Missing(_)) => None,
-                Err(e) => return Err(e),
-            },
+                refreshed.map(|_| ())
+            }
+            None => Store::open(&self.path, Engine::options(&st.said, &self.log))
+                .map(|store| st.store = Some(store)),
         };
-        st.store = reopened;
-        (st.reflected, st.foreign) = (written, foreign);
-        st.checked = Some(start);
+        match followed {
+            Ok(()) | Err(Error::Missing(_)) => {}
+            Err(e) => return Err(e),
+        }
+        self.seen(st, start, written);
         Ok(())
+    }
+
+    /// Note that the state is the files' as they were at `start`, when `written` was the last
+    /// sequence number written.
+    fn seen(&self, st: &mut State, start: Instant, written: u64) {
+        let look = st.store.as_ref().and_then(Store::last_look);
+        self.batcher.followed(written, look);
+        st.reflected = written;
+        st.checked = Some(start);
     }
 
     /// Encode `records` for the store and queue them; None when there is nothing to write.
@@ -586,7 +597,6 @@ impl Engine {
         arrived: Instant,
         records: &[Record],
         sync: bool,
-        member_size: Option<u64>,
         written: bool,
     ) -> Result<Option<Queued>, Error> {
         if records.is_empty() {
@@ -604,10 +614,10 @@ impl Engine {
         // say which, so they are followed past it.
         let ack_landed = st
             .queued_ack
-            .is_some_and(|seq| seq > st.reflected && seq <= self.batcher.progress().0);
+            .is_some_and(|seq| seq > st.reflected && seq <= self.batcher.written());
         if ack_landed || !(st.store.is_some() && st.checked.is_some_and(|c| c > arrived)) {
             let others = ack_landed
-                || self.batcher.others_wrote(st.foreign)
+                || self.batcher.others_wrote()
                 || !st
                     .store
                     .as_mut()
@@ -622,8 +632,7 @@ impl Engine {
         let markers = st.store.as_ref().map(Store::markers);
         let ack_queued = st.queued_ack.is_some_and(|seq| seq > reflected);
         let ack = markers.map(|m| m.write_ack);
-        let member_size = member_size
-            .or(queued(st.queued_member_size, reflected))
+        let member_size = queued(st.queued_member_size, reflected)
             .or(markers.map(|m| m.member_size))
             .unwrap_or(crate::replay::DEFAULT_MEMBER_SIZE);
         let payload = crate::write::encode(records, self.format)?;
@@ -754,9 +763,9 @@ impl Engine {
                     }
                     None => ops::delete_records(&records, d, true, |_| false),
                 };
-                return self.submit(st, arrived, &records, req.sync, None, req.written);
+                return self.submit(st, arrived, &records, req.sync, req.written);
             }
-            self.submit(st, arrived, &records, req.sync, None, req.written)
+            self.submit(st, arrived, &records, req.sync, req.written)
         });
         let result = result.and_then(|queued| match queued {
             Some(q) if q.waited => self.batcher.wait(q.seq).map_err(Error::Refused),
@@ -787,23 +796,18 @@ impl Engine {
                     key,
                     cells,
                     records,
-                    member_size,
+                    ..
                 } => {
-                    let queued =
-                        self.submit(st, arrived, &records, req.sync, Some(member_size), true)?;
+                    let queued = self.submit(st, arrived, &records, req.sync, true)?;
                     (Engine::row(&key, &cells), queued)
                 }
                 Plan::Put {
-                    key,
-                    cells,
-                    record,
-                    member_size,
+                    key, cells, record, ..
                 } => {
                     // A put-back is answered, and said to be back, only once it is synced: else a
                     // failed sync would leave the row in no file and in no log.
                     let sync = req.sync || put_back;
-                    let queued =
-                        self.submit(st, arrived, &[record], sync, Some(member_size), true)?;
+                    let queued = self.submit(st, arrived, &[record], sync, true)?;
                     (Engine::row(&key, &cells), queued)
                 }
             })
@@ -1002,6 +1006,58 @@ mod tests {
     }
 
     #[test]
+    fn what_was_read_is_compared_once_after_another_program_s_write_and_never_after_its_own() {
+        use crate::store::COMPARED;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, "a\t1\nb\t2\nc\t3\nd\t4\n").unwrap();
+        // Written long enough ago: a look at a file just written is made again (`Follow::racy`).
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let written = || {
+            let f = fs::OpenOptions::new().append(true).open(&p).unwrap();
+            f.set_times(fs::FileTimes::new().set_modified(long_ago))
+                .unwrap();
+        };
+        written();
+        let e = engine(dir.path(), "s.tsvz");
+        let compared = |lines: &[&str]| {
+            let before = COMPARED.with(|n| n.get());
+            for line in lines {
+                assert_eq!(ask(&e, line).status, 0, "{line}");
+            }
+            COMPARED.with(|n| n.get()) - before
+        };
+        let own = [
+            "set\tk\t1",
+            "get\tk",
+            "pop\td",
+            "get\tk",
+            "setdefault\tn\t1",
+            "popitem",
+            "set\tk\t2",
+            "pop\tk",
+            "len",
+        ];
+        assert_eq!(compared(&own), 0);
+        append(&p, b"x\t1\n");
+        written();
+        assert_eq!(compared(&["get\tx"]), 1);
+        assert_eq!(compared(&own[..2]), 0);
+        // A pop that has something to write looks once, under the lock.
+        append(&p, b"y\t1\n");
+        written();
+        assert_eq!(compared(&["popitem"]), 1);
+        assert_eq!(compared(&["get\ta", "len"]), 0);
+        assert_eq!(ask(&e, "keys").lines, ["a", "b", "c", "x", "k"]);
+        // Where that write is only just made, the next look compares too, and no other: its own
+        // writes, each as young, ask for none.
+        append(&p, b"z\t1\n");
+        assert_eq!(compared(&["get\tz"]), 1);
+        let more: usize = (0..20).map(|_| compared(&own[..2])).sum();
+        assert!(more <= 1, "{more}");
+    }
+
+    #[test]
     fn a_missing_store_is_created_and_a_removed_one_is_missing() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.csvz");
@@ -1135,7 +1191,7 @@ mod tests {
         let submit = |records: &[Record]| {
             let mut st = lock(&e.state);
             // Not `written`: a write is waited for exactly when it is durable.
-            e.submit(&mut st, Instant::now(), records, false, None, false)
+            e.submit(&mut st, Instant::now(), records, false, false)
                 .unwrap()
                 .unwrap()
         };
@@ -1196,7 +1252,7 @@ mod tests {
         let submit = |records: &[Record]| {
             let mut st = lock(&e.state);
             // Not `written`: a write is waited for exactly when it is durable.
-            e.submit(&mut st, Instant::now(), records, false, None, false)
+            e.submit(&mut st, Instant::now(), records, false, false)
                 .unwrap()
                 .unwrap()
         };
@@ -1255,7 +1311,7 @@ mod tests {
         let submit = |records: &[Record]| {
             let mut st = lock(&e.state);
             // Not `written`: a write is waited for exactly when it is durable.
-            e.submit(&mut st, Instant::now(), records, false, None, false)
+            e.submit(&mut st, Instant::now(), records, false, false)
                 .unwrap()
                 .unwrap()
         };
@@ -1298,7 +1354,7 @@ mod tests {
         let submit = |records: &[Record]| {
             let mut st = lock(&e.state);
             // Not `written`: a write is waited for exactly when it is durable.
-            e.submit(&mut st, Instant::now(), records, false, None, false)
+            e.submit(&mut st, Instant::now(), records, false, false)
                 .unwrap()
                 .unwrap()
         };
@@ -1333,7 +1389,7 @@ mod tests {
         let e = engine(dir.path(), "s.tsvz.gz");
         let submit = |records: &[Record]| {
             let mut st = lock(&e.state);
-            e.submit(&mut st, Instant::now(), records, false, None, false)
+            e.submit(&mut st, Instant::now(), records, false, false)
                 .unwrap();
         };
         let row = |k: String| Record::Data {
@@ -1389,7 +1445,7 @@ mod tests {
         }];
         let waited = |at: Instant| {
             let mut st = lock(&e.state);
-            let queued = e.submit(&mut st, at, &row, false, None, false).unwrap();
+            let queued = e.submit(&mut st, at, &row, false, false).unwrap();
             drop(st);
             e.batcher.barrier();
             queued.unwrap().waited
@@ -1431,7 +1487,7 @@ mod tests {
         let submit = |records: &[Record]| {
             let mut st = lock(&e.state);
             // Not `written`: a write is waited for exactly when it is durable.
-            e.submit(&mut st, Instant::now(), records, false, None, false)
+            e.submit(&mut st, Instant::now(), records, false, false)
                 .unwrap()
                 .unwrap()
         };
@@ -1477,7 +1533,7 @@ mod tests {
                 values: vec!["v".into()],
             }];
             // Not `written`: a write is waited for exactly when it is durable.
-            e.submit(&mut st, Instant::now(), &data, false, None, false)
+            e.submit(&mut st, Instant::now(), &data, false, false)
                 .unwrap()
                 .unwrap()
         };
@@ -1504,7 +1560,7 @@ mod tests {
         let submit = |records: &[Record]| {
             let mut st = lock(&e.state);
             // Not `written`: a write is waited for exactly when it is durable.
-            e.submit(&mut st, Instant::now(), records, false, None, false)
+            e.submit(&mut st, Instant::now(), records, false, false)
                 .unwrap()
                 .unwrap()
         };
@@ -1538,7 +1594,7 @@ mod tests {
                 key: k,
                 values: vec!["v".into()],
             }];
-            e.submit(&mut st, Instant::now(), &data, false, None, written)
+            e.submit(&mut st, Instant::now(), &data, false, written)
                 .unwrap()
                 .unwrap()
         };

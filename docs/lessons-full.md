@@ -481,3 +481,22 @@ entries go last, in the same commit as the change:
 - Why we had to change: "no such store" sends its reader to look for a file that is there, and a program may make a new one.
 - Original design was wrong because: it asked "is it a file?", whose "no" is also the answer of a look that failed.
 - Lesson: ask the system for the thing and read its error: only "not found" says that nothing is there.
+
+## 2026-12-23 A follower compares all it has read
+- Changed: a handler, and `Store::refresh`, that find another program's write in a part that is not compressed compare
+  every byte read of it (a BLAKE3 digest) before they read on, as TSVZ.py 5.22 does and spec §18.6 now says. After its own
+  appends the handler compares nothing; `Store::refresh` cannot know the program's own and compares. A look within 10 ms of
+  another program's write is made again at the next one, whatever the part's stamp says.
+- Why we had to change: another program changed an early row in place to a value of the same length, and appended a row.
+  The last 4,096 bytes read were as before and the file longer, so the handler went on with the old value for good: in 20 of
+  20 forced rounds, once the row lay more than 4,096 bytes before the end.
+- Original design was wrong because: it took "longer, and its last bytes are there" for "appended to". Nothing that another
+  program leaves on a file short of all its bytes says that the rest is as it was; what this process does itself, under the
+  lock, it does know. A stamp that is the same proves less than it seems to as well: before Linux 6.13 all writes of one
+  clock tick, up to 10 ms, get one time.
+- What it costs: about 0.3 ms a MB after each write of another program, and once more at the next look where that write was
+  so young. The first form of that second rule asked for a compare after each of the handler's own writes too, as those are
+  always young, and took 14,600 pops a second down to 1,100: what makes a stamp doubtful is another program's write, not
+  a late one.
+- Lesson: a reader that goes on from what it read compares all of that, or knows from its own writes under the lock that
+  nobody else wrote; and a time says that nothing changed only once it is older than the clock's tick.
