@@ -660,7 +660,8 @@ impl Engine {
     }
 
     /// `response`, with a warning while writes are failing that writes acknowledged before they
-    /// were written may be lost: every answer but `stop`'s carries it, as TSVZ.py's do.
+    /// were written may be lost: every answer carries it but `stop`'s, which fails when one was
+    /// ([`Engine::flush`]; TSVZ.py's carries it too, and answers `#0`).
     fn warned(&self, mut response: Response) -> Response {
         if let Some(why) = self.batcher.failing() {
             response.diagnostics.push(format!(

@@ -1223,14 +1223,48 @@ fn shim(dir: &Path, source: &str) -> PathBuf {
     so
 }
 
+/// A shim for `LD_PRELOAD`: every sync of a write fails.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const NO_SYNC: &str = "#include <errno.h>\nint fdatasync(int fd) { errno = EIO; return -1; }\n";
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_row_put_back_on_the_files_is_synced_before_it_is_said_to_be_back() {
+    // As every put-back of a handler's. Here every sync fails, so the row must be printed instead:
+    // a power cut could still take it (0.2.5 said "it was put back").
+    use std::io::BufRead;
+    let dir = tempfile::tempdir().unwrap();
+    let so = shim(dir.path(), NO_SYNC);
+    let s = store(dir.path(), "b\t2\n"); // the pop has taken `a`
+    let (listener, held) = stand_in_handler(dir.path(), &s);
+    let handler = std::thread::spawn(move || {
+        let conn = accept_within_10s(&listener);
+        let mut request = String::new();
+        BufReader::new(&conn).read_line(&mut request).unwrap();
+        (&conn).write_all(b"a\t1\n#0\n").unwrap();
+        drop((listener, held)); // before the connection, as all go at once with a process
+        drop(conn);
+    });
+    let mut pop = tsvz();
+    pop.current_dir(dir.path())
+        .args(["pop", "s.tsvz", "a"])
+        .env("LD_PRELOAD", &so)
+        .stderr(Stdio::piped());
+    let out = unread_stdout(&mut pop).output().unwrap();
+    handler.join().unwrap();
+    let said = text(&out.stderr);
+    assert!(said.contains("nor put back"), "{said}");
+    assert!(said.contains("): a\t1"), "{said}");
+    assert_eq!(out.status.code(), Some(1), "{said}");
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn a_write_made_on_the_files_for_a_lost_handler_is_synced() {
     // As its handler syncs it before it answers where the store says `#_write_ack_# disk`. Here
     // every sync fails, and so must the command: one that does not sync exits 0.
     let dir = tempfile::tempdir().unwrap();
-    let no_sync = "#include <errno.h>\nint fdatasync(int fd) { errno = EIO; return -1; }\n";
-    let so = shim(dir.path(), no_sync);
+    let so = shim(dir.path(), NO_SYNC);
     let s = store(dir.path(), "");
     let (listener, held) = stand_in_handler(dir.path(), &s);
     let handler = std::thread::spawn(move || {

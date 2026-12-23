@@ -300,7 +300,9 @@ impl Client {
         Ok(r.lines.iter().map(|l| decode_fields(l)).collect())
     }
 
-    /// Ask the handler to make every acknowledged write durable and stop (§21.7.1).
+    /// Ask the handler to make every acknowledged write durable and stop (§21.7.1). It answers once
+    /// what is under way is done, a scrub too; a [`Client::timeout`] that ends first is
+    /// [`Error::HandlerLost`], and the handler stops all the same.
     pub fn stop(mut self) -> Result<(), Error> {
         self.call("stop", None).map(drop)
     }

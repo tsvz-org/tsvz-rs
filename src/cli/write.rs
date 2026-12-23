@@ -174,7 +174,8 @@ fn carry_out(ctx: &mut Ctx, plan: Plan) -> Result<i32, Error> {
 
 /// Put back on the files a row that a routed `pop` or `popitem` took and could not print, as
 /// `setdefault` does there (`fields`: its key, then its cells): the row the store then holds for
-/// that key, or None when the store could not be read whole.
+/// that key, or None when the store could not be read whole. Synced, as the handler's put-backs:
+/// what is said to be back is on the disk.
 pub(crate) fn put_back(
     ctx: &Ctx,
     fields: &[String],
@@ -192,7 +193,9 @@ pub(crate) fn put_back(
             record,
             member_size,
         } => {
-            writer(ctx, Some(member_size))?.append(std::slice::from_ref(&record))?;
+            writer(ctx, Some(member_size))?
+                .fsync(true)
+                .append(std::slice::from_ref(&record))?;
             Ok(Some((key, cells)))
         }
         Plan::Exit(_) | Plan::Take { .. } => Ok(None),

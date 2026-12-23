@@ -61,7 +61,7 @@ loaded and appends every write, so that many producers share one appender. While
 every acknowledged write durable and stops it. `tsvz stop` waits for what is under way (a `scrub`
 too), and exits 1 where the handler left its pointer file (it was killed, or a Ctrl-C ended a
 TSVZ.py handler's wait), is still there 30 s after it answered, or lost a write it had
-acknowledged (a TSVZ.py handler only warns of that).
+acknowledged (a TSVZ.py handler at most warns of that).
 
 ```bash
 tsvz serve people.tsvz &              # --x-idle-timeout 600 stops it after 10 idle minutes
@@ -125,12 +125,17 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 
 ## Upgrading to 0.2.6 from 0.2.5
 
-Stores, the handler protocol and the library's documented API need nothing. Restart a running
-`tsvz serve` after upgrading, while no `scrub` or `clear` runs: until then `tsvz stop` does not wait
-for one (it exits 1 after 30 s). A script that needs a limit on the wait runs `timeout SECONDS tsvz
-stop STORE`; the handler still stops once the `scrub` is done. Give a service manager time before
-its SIGKILL (systemd's `TimeoutStopSec` is 90 s unless set): one in the middle of a `scrub` or
-`clear` can leave the store half rewritten.
+Stores and the handler protocol need nothing, nor does the library's documented API, but for a
+`Client::stop` whose `timeout` ends during a `scrub`: it now fails with `HandlerLost`, and the
+handler stops all the same.
+
+Restart a running `tsvz serve` after upgrading, while no `scrub` or `clear` runs: until then
+`tsvz stop` does not wait for one (it exits 1 after 30 s). A script that needs a limit on the wait
+runs `timeout SECONDS tsvz stop STORE`; the handler still stops once the `scrub` is done. Give a
+service manager time before its SIGKILL (systemd's `TimeoutStopSec` is 90 s unless set): as before,
+one in the middle of a `scrub` or `clear` can leave the store half rewritten, and a read can then
+miss rows and still exit 0. A cut `scrub` leaves its whole new content beside the part, in
+`PART.scrub-....tsvz`.
 
 - **A `set`, `append` or `delete` whose handler is stopped or killed before it answers is made on
   the files**, and synced, once that handler is gone; 0.2.5 exited 1. It can replace a value that
@@ -143,11 +148,11 @@ its SIGKILL (systemd's `TimeoutStopSec` is 90 s unless set): one in the middle o
 - **`tsvz stop` exits 1 where the handler did not stop cleanly**: it was killed, or a Ctrl-C ended a
   TSVZ.py handler's wait; 0.2.5 exited 0. It also prints what a TSVZ.py handler warns of, such as
   writes that fail (and exits 0 then).
-- **`tsvz serve` starts again after a kill or a crash of its host on network mounts**, for the user
-  who ran it: on NFSv4 it failed with "Bad file descriptor" until the pointer file was deleted, on an
-  SMB mount the first try said "already served".
+- **`tsvz serve` can be started again at once after a kill or a crash of its host on network
+  mounts**, for the user who ran it: on NFSv4 it failed with "Bad file descriptor" until the pointer
+  file was deleted, on an SMB mount the first try said "already served".
 - A popped row that could not be printed, and whose key then reads another row, is no longer said to
-  have been put back.
+  have been put back; one that goes back on the files is synced before the command says so.
 - **Not coming, though 0.2.5 listed them as deferred**; both are known limitations now
   ([docs/limitations.md](docs/limitations.md)):
   - commands that reach `tsvz serve` on a cifs (SMB) mount from a Linux client before 7.0. They warn
