@@ -58,7 +58,9 @@ the `#_defaults_#` lines in force ([docs/silent-choices.md](docs/silent-choices.
 loaded and appends every write, so that many producers share one appender. While it runs, every
 `tsvz` command on that store goes through it and prints what it would print on the files;
 `--x-direct` works on the files instead. `tsvz stop STORE` (or Ctrl-C, SIGTERM, SIGHUP) makes
-every acknowledged write durable and stops it.
+every acknowledged write durable and stops it. `tsvz stop` waits for what is under way (a `scrub`
+too), and exits 1 where the handler left its pointer file (it was killed, or a Ctrl-C ended a
+TSVZ.py handler's wait) or is still there 30 s after it answered.
 
 ```bash
 tsvz serve people.tsvz &              # --x-idle-timeout 600 stops it after 10 idle minutes

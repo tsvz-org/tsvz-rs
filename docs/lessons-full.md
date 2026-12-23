@@ -458,3 +458,18 @@ entries go last, in the same commit as the change:
   still has queued would land on top; say of the others that they may have been done. Check the sorting against every
   rule by which a request names what it changes (a name read against the present state is another one the second time)
   or changes how the records around it are read.
+
+## 2026-12-23 `tsvz stop` fails for a handler that left its pointer file
+- Changed: `tsvz stop` (and `handler::server::stop`) exits 1, "the handler stopped, but left its pointer file, as one
+  that is killed does", where the handler is gone and its pointer file still names it: it was killed, or (TSVZ.py
+  5.21's) a Ctrl-C ended its wait. It waits for the answer without a limit, and 30 s for the handler to be gone from
+  then on. TSVZ.py 5.21 does the same (spec §21.13.2). 0.2.5 exited 0 for the killed one, and counted its 30 s from
+  the request.
+- Why we had to change: `tsvz stop S && cp S bak` took a scrub that a kill had cut in half for a clean stop; and a stop
+  during a scrub of over 30 s exited 1 though the handler went on to stop.
+- Original design was wrong because: it took "gone" for "stopped", though the end of a process says nothing of whether
+  it finished; and it timed two waits as one, the work under way, which only the work knows the length of, and the
+  handler's end after it.
+- Lesson: a server that removes its record only on a clean stop tells the two ends apart: read the record before
+  reporting success. Wait for the answer that ends the work under way without a limit of your own, and start the limit
+  on what follows it once it has come.
