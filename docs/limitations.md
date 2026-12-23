@@ -41,57 +41,52 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: an operator shares a store with another writer on a system without either lock.
 - Approved: 2026-11-17, the user's pick (relayed by chief): "Switch, accept it (Recommended)".
 
-### A handler on a cifs (SMB) mount is unreachable for the command line, on older client kernels
-- Kind: deferred
-- What the operator sees: on a cifs mount from a Linux client older than 7.0 (measured: 6.1 and RHEL 8's 4.18;
-  a 7.0 client is not affected, nor a share mounted with `nobrl`, whose locks then exclude only the processes of
-  one client), while `tsvz serve`
-  runs on a store there, every other routed `tsvz` command on that store (`read`, `get`, `has`, `len`, `keys`,
-  `set`, `append`, `delete`, `clear`, `scrub`, `pop`, `popitem`, `setdefault`) says `ignoring the pointer file:
-  PATH: Permission denied (os error 13); using the files directly` and works on the files, as `--x-direct` does.
-  `tsvz stop` fails with the same `Permission denied`, so the handler is stopped by a signal (or by
-  `--x-idle-timeout`). A second `tsvz serve` is refused with `cannot take the pointer file: ... Permission
-  denied`. TSVZ.py 5.18's command line fails every command there (`[Errno 13] Permission denied`, exit 1): its
-  lookup reads the pointer file outside the `try` that catches the open. On those clients a direct read of a store
-  that another process is appending to can fail too (`Permission denied`, the read incomplete), whichever tool
-  appends: both tools' append locks cover bytes a read reads.
-- Why: the handler holds its pointer file with `flock`, as TSVZ.py's does, and cifs on those kernels turns it into
-  a mandatory SMB byte-range lock over the file, so another process's read of it fails with EACCES; the append's
-  lock (whole-file on Linux in tsvz-rs, byte 1 in TSVZ.py, the layout of §18.6) is made mandatory the same way.
-  Measured on Samba 4.17 with 7.0, 6.1 and 4.18 clients (2026-11-23).
-- Revisit when: TSVZ 5.21, together with TSVZ.py (moved from 0.2.2 and from 0.2.4; TSVZ's pause ended on 2026-12-21:
-  tsvz-rs alone cannot take the new lock, below). The plan, measured on all three kernels: a
-  handler holds a write lock (an open file description lock) on one byte far past the pointer file's content
-  (offset 2^62), where no reader reads, and treats EACCES and EAGAIN as busy; readers then read the pointer, and a
-  second handler is refused. Both tools must change together: on a local file system `flock` and such a lock do
-  not exclude each other, so a handler of one tool that took the new lock would not exclude a handler of the other
-  that takes `flock`. TSVZ.py's lookup must also catch an error of the read. The append lock's range is a spec matter (§18.6)
-  and goes to the TSVZ session; with a reachable handler the command line reads through its socket and never meets
-  it.
-- Noted: 2026-11-17, in the 0.2.0 build; measured and planned 2026-11-23, in the 0.2.1 build; moved to 0.2.3 on
-  2026-11-25, to 0.2.4 the same day (0.2.3 is the musl build fix alone), and out of 0.2.4 the same day (0.2.4
-  takes the deferrals tsvz-rs can settle alone); a deferral under the user's standing rule that deferrals are
-  noted, not asked.
+### On an older Linux client's cifs (SMB) mount, commands do not reach `tsvz serve`, and a read can fail beside an append
+- Kind: known limitation
+- What the operator sees: on a cifs mount from a Linux client older than 7.0 (measured: 6.1 and RHEL 8's 4.18; not
+  7.0, nor a share mounted with `nobrl`, whose locks then exclude only the processes that use that mount), beside a
+  running `tsvz serve` every routed command says `ignoring the pointer file: PATH: Permission denied (os error 13);
+  using the files directly` and works on the files, `tsvz stop` fails with the same `Permission denied`, and a second
+  `tsvz serve` is refused with `cannot take the pointer file: ... Permission denied`. A command that reads the files at
+  the moment another process appends to the store can fail: `Permission denied`, the read incomplete, exit 1, whichever
+  tool appends. And after a `scrub` of a store there, TSVZ.py's commands can exit 1 (`the last part kept changing`)
+  until a tsvz-rs handler that has the store open ends.
+- The way out: stop the handler with a signal, or let `--x-idle-timeout` do it; run a read that failed again. Where one
+  host alone uses the share, through one mount, mount it with `nobrl`: the locks then stay in that mount, and the
+  handler is reached.
+- Why: such a client turns a lock into one that keeps others from reading the bytes it covers: the `flock` a handler
+  holds on its pointer file, and the append's (§18.6), which covers bytes every read reads (the whole file in tsvz-rs,
+  byte 1 in TSVZ.py). A handler that locks a byte nobody reads was built for 0.2.6 and taken out: commands reached it,
+  and its own reads then failed beside every append. Measured on Samba 4.17 (2026-11-23).
+- Revisit when: someone serves a store on such a mount, or the layout of the store's locks changes, in both tools.
+- Approved: chief's decisions C1107 (a read beside an append) and C1115 (commands beside a handler), 2026-12-23, not
+  the user's words. To undo, the user says: "move the lock so that a read on a Windows share never fails", or "make tsvz
+  serve reachable on a Windows share mounted by an older Linux".
 
-### A routed `pop` or `popitem` can lose its row when its answer does not arrive
-- Kind: deferred
-- What the operator sees: the handler deletes the row, then writes its answer, the row's only copy. Two windows
-  are left. (1) The handler's process dies (killed, out of memory) after the deletion is written and before the
-  answer is: the row is gone and the command exits 1 (`lost the handler`), naming no row. (2) The answer is
-  written and never read (the command is killed in between): the row is gone. When the answer cannot be written
-  (the client hung up, gave up waiting, or did not read an answer too large for the socket's buffer before a stop cut it off), the handler puts the row
-  back (0.2.2 while it serves, 0.2.4 also while it stops; 0.2.1 lost it), unless a row was written
-  for its key since, which stays (the row taken is then printed on `serve`'s standard error). A `delete` or
-  `clear` of the key acknowledged between the take and the put-back is not kept: the row comes back.
-- Why: the pop is delete, then answer; a written answer is all the handler can see.
-- Revisit when: TSVZ 5.21, with TSVZ.py: a client acknowledgement for `pop` and `popitem` (§21.7,
-  beside §21.9), which both tools' handlers and clients take up together, with the deletion written after the
-  acknowledgement (a handler that dies before it then leaves the row; one that dies after it and before the
-  deletion leaves a row that was delivered, and no put-back is left to undo a `delete` made meanwhile); or accept
-  (1) and (2) as a known limitation (the user's OK).
-- Noted: 2026-11-23, in the 0.2.1 final review; narrowed 2026-11-25 in 0.2.2 (the put-back on a failed write) and
-  in 0.2.4 (the put-back during a stop, on the files; through the engine since 0.2.5); a deferral under the user's
-  standing rule that deferrals are noted, not asked.
+### A `pop` or `popitem` through a handler can lose its row when a process is killed at the wrong moment
+- Kind: known limitation
+- What the operator sees: the handler deletes the row, then writes its answer, the row's only copy. (1) The handler
+  is killed (SIGKILL, out of memory) after the deletion is written and before the answer is: the command exits 1
+  (`lost the handler`), naming no row, and the row is gone. (2) The client is killed after the answer was written and
+  before it used it: the row is gone. An answer that cannot be written loses nothing: the handler puts the row back.
+- The way out: `get` the row, use it, then `delete` it.
+- Why: a program killed just after its `pop` has lost the row too, so a kill can always cost one. A client's
+  acknowledgement was measured (2026-12-23, prototypes for TSVZ 5.21): it needs a new exchange in both tools, helps
+  new clients only, and gives some rows twice.
+- Revisit when: someone runs a job queue on `pop` and loses a row to a kill.
+- Approved: chief's decision C1092, 2026-12-23, not the user's words. To undo, the user says: "a pop through tsvz
+  serve must never lose its row to a kill".
+
+### A `delete` made while a handler puts a popped row back is undone
+- Kind: known limitation
+- What the operator sees: a routed `pop` or `popitem` whose answer cannot be written, or whose row the command cannot
+  print, gets its row put back. A `delete` or `clear` of that key made between the two is not kept: the row comes back.
+- Why: the put-back is a `setdefault`, which keeps a row written since but cannot tell a key deleted since from the one
+  the pop itself deleted.
+- Revisit when: someone meets it. The plan until 0.2.5 was the client's acknowledgement (the entry above), which would
+  have left no put-back.
+- Approved: chief's decision C1106, 2026-12-23, not the user's words. To undo, the user says: "a delete must hold while a
+  popped row is put back".
 
 ### A loose scrub does not follow a TSVZ.py reader given a one-column header for a multi-column file
 - Kind: known limitation

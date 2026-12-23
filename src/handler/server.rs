@@ -456,7 +456,7 @@ fn run(store: &Path, config: Config, restore: bool) -> Result<(), Error> {
 /// of (detached) when it is started: glibc 2.41's `pthread_detach` reads the thread's descriptor
 /// once more after it has made the thread detached, and a thread that ends in that moment frees
 /// its stack, which holds that descriptor (a SIGSEGV in `pthread_detach`, seen under a flood of
-/// connections that close at once; docs/limitations.md). A joined thread never frees its own.
+/// connections that close at once). A joined thread never frees its own.
 fn reap(threads: &mut Vec<std::thread::JoinHandle<()>>) {
     let mut i = 0;
     while i < threads.len() {

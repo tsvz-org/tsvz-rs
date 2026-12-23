@@ -72,17 +72,22 @@ tsvz stop people.tsvz
 The handler and TSVZ.py's (`tsvz serve`, `TSVZClient`) speak the same protocol: either tool's
 commands go through either tool's handler. It serves strict stores (`.tsvz .csvz .nsvz .psvz`).
 Its socket is private to its user; `--x-group G` lets a group connect, `--x-mode M` sets the
-socket's mode. Rust programs talk to a handler with `tsvz::handler::Client`. On a store on a cifs
-(SMB) mount from an older Linux client (6.1 and RHEL 8's 4.18 were measured; 7.0 is not affected), the other commands cannot read the handler's pointer
-file: they warn `ignoring the pointer file` and work on the files, and `tsvz stop` fails: stop the
-handler with a signal or let `--x-idle-timeout` do it (deferred until TSVZ.py's next version,
-[docs/limitations.md](docs/limitations.md)).
+socket's mode. Rust programs talk to a handler with `tsvz::handler::Client`.
 
 When the handler goes away before it answers (it is stopped, or killed), a command that reads works
 on the files. So does a `set`, `append` or `delete`, once the handler is gone (waited for 30 s at
 most). Where it is still there then, and for a `pop`, `popitem`, `setdefault`, `clear` or `scrub`
 (also a `delete` of a key that ends in whitespace, and records on standard input with a marker line
 among them), the command exits 1: it may or may not have been applied.
+
+A `pop` or `popitem` through a handler can lose its row when the handler or the command is killed at
+the wrong moment. A row you must not lose: `get` it, use it, then `delete` it
+([docs/limitations.md](docs/limitations.md)).
+
+On a cifs (SMB) mount from a Linux client before 7.0, commands cannot reach `tsvz serve`: they warn
+and use the files, and `tsvz stop` fails (a signal or `--x-idle-timeout` stops it). A command that
+reads the files can fail while another process appends: run it again
+([docs/limitations.md](docs/limitations.md)).
 
 ## Library
 
