@@ -491,7 +491,14 @@ pub struct Held {
 pub fn take(store: &Path) -> Result<Held, Take> {
     let path = path_of(store);
     let other = |e: io::Error| Take::Other(format!("{}: {e}", path.display()));
-    let old = match open_pointer(&path) {
+    // For writing where that is allowed, though nothing is written into it: NFS locks no other
+    // descriptor exclusively (flock(2)).
+    let writing = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path);
+    let old = match writing.or_else(|_| open_pointer(&path)) {
         Ok(file) => Some(file),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => {
@@ -516,6 +523,9 @@ pub fn take(store: &Path) -> Result<Held, Take> {
             std::fs::remove_file(&path).map_err(other)?;
         }
     }
+    // Closed before the new one is made: an SMB mount keeps the name of a removed file while it is
+    // open. Who comes between the two is told apart by the exclusive create.
+    drop(old);
     let file = match OpenOptions::new()
         .read(true)
         .write(true)
@@ -528,7 +538,6 @@ pub fn take(store: &Path) -> Result<Held, Take> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(busy(&path)),
         Err(e) => return Err(other(e)),
     };
-    drop(old);
     match try_flock(&file) {
         Ok(true) if names(&path, &file) => Ok(Held { file, path }),
         Ok(_) => Err(busy(&path)),

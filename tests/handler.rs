@@ -24,11 +24,17 @@ struct Served {
 
 impl Served {
     fn start(store: &Path, extra: &[&str]) -> Served {
+        Served::start_with(store, extra, &[])
+    }
+
+    /// [`Served::start`] with these environment variables too.
+    fn start_with(store: &Path, extra: &[&str], env: &[(&str, &Path)]) -> Served {
         let stderr = store.with_extension("serve-stderr");
         let child = tsvz()
             .arg("serve")
             .arg(store)
             .args(extra)
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(fs::File::create(&stderr).unwrap())
@@ -1201,6 +1207,22 @@ fn a_row_taken_and_not_printed_is_not_put_back_on_the_files_beside_a_handler_tha
     assert_eq!(fs::read_to_string(&s).unwrap(), "a\t1\nb\t2\na\n");
 }
 
+/// Build the C `source` of a shim for `LD_PRELOAD` in `dir`, with `cc`, which the crate's own C
+/// dependencies need as well.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn shim(dir: &Path, source: &str) -> PathBuf {
+    let (c, so) = (dir.join("shim.c"), dir.join("shim.so"));
+    fs::write(&c, source).unwrap();
+    let built = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .args([&so, &c])
+        .arg("-ldl")
+        .output()
+        .expect("cc");
+    assert!(built.status.success(), "{}", text(&built.stderr));
+    so
+}
+
 /// A shim for `LD_PRELOAD`: an open of a path that ends in `.serve` creates the file `HANG_MARK`
 /// names, then waits for a signal, as an open on a hard-mounted file system whose server is down
 /// waits (a signal whose default action ends the process ends it; a blocked one does not).
@@ -1237,19 +1259,11 @@ HOOK(open64)
 fn a_serve_whose_first_open_of_the_pointer_file_hangs_still_ends_on_a_signal() {
     // No signal is blocked before the pointer file is taken, on the command line's path too: a
     // `serve` whose first access to it hangs ends on SIGTERM (0.2.2's second fix round blocked
-    // them in the command line, and the whole suite passed). Built with `cc`, which the crate's own
-    // C dependencies need as well; std opens files through glibc's `open64`.
+    // them in the command line, and the whole suite passed). std opens files through glibc's
+    // `open64`.
     use std::os::unix::process::ExitStatusExt;
     let dir = tempfile::tempdir().unwrap();
-    let (c, so) = (dir.path().join("hang.c"), dir.path().join("hang.so"));
-    fs::write(&c, HANG_ON_THE_POINTER_FILE).unwrap();
-    let built = Command::new("cc")
-        .args(["-shared", "-fPIC", "-o"])
-        .args([&so, &c])
-        .arg("-ldl")
-        .output()
-        .expect("cc");
-    assert!(built.status.success(), "{}", text(&built.stderr));
+    let so = shim(dir.path(), HANG_ON_THE_POINTER_FILE);
     let s = store(dir.path(), "a\t1\n");
     let mark = dir.path().join("hanging");
     let stderr = dir.path().join("serve-stderr");
@@ -1490,6 +1504,77 @@ fn a_stale_pointer_is_taken_over() {
     fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
     let _served = Served::start(&s, &[]);
     assert_eq!(ask(&s, "len").lines, ["1"]);
+}
+
+/// A shim for `LD_PRELOAD` with two rules of network mounts. NFS: an exclusive `flock` needs a
+/// descriptor open for writing, and says EBADF without (flock(2)). SMB: a removed file keeps its
+/// name while it is open, so here the pointer file that was removed cannot be made anew till then.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const NETWORK_MOUNT: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+static ino_t removed; /* the pointer file that was removed */
+int flock(int fd, int op) {
+    static int (*real)(int, int);
+    if (!real) real = (int (*)(int, int))dlsym(RTLD_NEXT, "flock");
+    if (op & LOCK_EX && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY) {
+        errno = EBADF;
+        return -1;
+    }
+    return real(fd, op);
+}
+int unlink(const char *path) {
+    static int (*real)(const char *);
+    if (!real) real = (int (*)(const char *))dlsym(RTLD_NEXT, "unlink");
+    struct stat st;
+    size_t n = strlen(path);
+    if (n >= 6 && strcmp(path + n - 6, ".serve") == 0 && stat(path, &st) == 0) removed = st.st_ino;
+    return real(path);
+}
+int open64(const char *path, int flags, ...) {
+    static int (*real)(const char *, int, ...);
+    if (!real) real = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open64");
+    va_list ap; va_start(ap, flags); int mode = va_arg(ap, int); va_end(ap);
+    struct stat st;
+    for (int fd = 3; flags & O_EXCL && removed && fd < 1024; fd++)
+        if (fstat(fd, &st) == 0 && st.st_ino == removed && st.st_nlink == 0) {
+            errno = EEXIST;
+            return -1;
+        }
+    return real(path, flags, mode);
+}
+"#;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_stale_pointer_file_is_taken_over_at_once_on_a_network_mount() {
+    // 0.2.5 opened the old file for reading and held it open while it made the new one: after a
+    // kill `serve` refused, on NFS with "Bad file descriptor" until the file was deleted (and a
+    // second `serve` beside a live handler said the same), on SMB with "already served" once.
+    let dir = tempfile::tempdir().unwrap();
+    let so = shim(dir.path(), NETWORK_MOUNT);
+    let s = store(dir.path(), "k\tv\n");
+    let mount = [("LD_PRELOAD", so.as_path())];
+    let mut killed = Served::start_with(&s, &[], &mount);
+    killed.signal(libc::SIGKILL);
+    assert_eq!(killed.wait(), -1, "killed");
+    let _next = Served::start_with(&s, &[], &mount); // it takes over
+    let second = tsvz()
+        .args(["--x-idle-timeout", "5", "serve"]) // ends, should it serve
+        .arg(&s)
+        .envs(mount)
+        .output()
+        .unwrap();
+    let said = text(&second.stderr);
+    assert_eq!(second.status.code(), Some(1), "{said}");
+    assert!(said.contains("already served by pid"), "{said}");
 }
 
 #[test]
