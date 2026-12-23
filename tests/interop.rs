@@ -199,8 +199,12 @@ fn stores_written_by_one_read_the_same_in_the_other() {
 struct Handler(std::process::Child);
 
 impl Handler {
+    /// Its socket's directory is made beside the store, where the test's own clean-up takes one that
+    /// a killed handler left.
     fn start(mut command: Command, store: &Path) -> Handler {
         let child = command
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("TMPDIR", store.parent().unwrap())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

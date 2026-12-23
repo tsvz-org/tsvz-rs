@@ -27,13 +27,16 @@ impl Served {
         Served::start_with(store, extra, &[])
     }
 
-    /// [`Served::start`] with these environment variables too.
+    /// [`Served::start`] with these environment variables too. Its socket's directory is made
+    /// beside the store, where the test's own clean-up takes one that a killed handler left.
     fn start_with(store: &Path, extra: &[&str], env: &[(&str, &Path)]) -> Served {
         let stderr = store.with_extension("serve-stderr");
         let child = tsvz()
             .arg("serve")
             .arg(store)
             .args(extra)
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("TMPDIR", store.parent().unwrap())
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2056,11 +2059,7 @@ fn rude_handler(store: &Path) -> std::sync::Arc<std::sync::atomic::AtomicUsize> 
     use std::io::BufRead;
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let dir = tempfile::Builder::new()
-        .prefix("rude")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let path = dir.path().join("s");
+    let path = store.with_file_name("rude");
     let listener = UnixListener::bind(&path).unwrap();
     let p = pointer::path_of(store);
     fs::write(
@@ -2076,7 +2075,6 @@ fn rude_handler(store: &Path) -> std::sync::Arc<std::sync::atomic::AtomicUsize> 
     let count = std::sync::Arc::new(AtomicUsize::new(0));
     let seen = count.clone();
     std::thread::spawn(move || {
-        let _keep = dir;
         for conn in listener.incoming() {
             seen.fetch_add(1, Ordering::SeqCst);
             let mut reader = std::io::BufReader::new(conn.unwrap());
