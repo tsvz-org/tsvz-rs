@@ -1223,6 +1223,33 @@ fn shim(dir: &Path, source: &str) -> PathBuf {
     so
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_write_made_on_the_files_for_a_lost_handler_is_synced() {
+    // As its handler syncs it before it answers where the store says `#_write_ack_# disk`. Here
+    // every sync fails, and so must the command: one that does not sync exits 0.
+    let dir = tempfile::tempdir().unwrap();
+    let no_sync = "#include <errno.h>\nint fdatasync(int fd) { errno = EIO; return -1; }\n";
+    let so = shim(dir.path(), no_sync);
+    let s = store(dir.path(), "");
+    let (listener, held) = stand_in_handler(dir.path(), &s);
+    let handler = std::thread::spawn(move || {
+        let conn = accept_within_10s(&listener);
+        drop((listener, held)); // before the connection, as all go at once with a process
+        drop(conn);
+    });
+    let out = tsvz()
+        .current_dir(dir.path())
+        .args(["set", "s.tsvz", "k", "v"])
+        .env("LD_PRELOAD", &so)
+        .output()
+        .unwrap();
+    handler.join().unwrap();
+    let said = text(&out.stderr);
+    assert!(said.contains("using the files directly"), "{said}");
+    assert_eq!(out.status.code(), Some(1), "{said}");
+}
+
 /// A shim for `LD_PRELOAD`: an open of a path that ends in `.serve` creates the file `HANG_MARK`
 /// names, then waits for a signal, as an open on a hard-mounted file system whose server is down
 /// waits (a signal whose default action ends the process ends it; a blocked one does not).
@@ -1433,6 +1460,30 @@ fn serve_takes_a_strict_store_and_stop_needs_a_handler() {
     let stop = run(dir.path(), &["stop", "s.tsvz"], b"");
     assert_eq!(stop.status.code(), Some(1));
     assert!(!text(&stop.stderr).is_empty());
+}
+
+#[test]
+fn a_stop_says_what_the_handler_warns_of() {
+    // TSVZ.py's handler answers #0 with a warning when a batch of writes it had acknowledged failed
+    // (0.2.5's stop said nothing and exited 0).
+    use std::io::BufRead;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "k\tv\n");
+    let (listener, held) = stand_in_handler(dir.path(), &s);
+    let at = pointer::path_of(&s);
+    let handler = std::thread::spawn(move || {
+        let mut conn = accept_within_10s(&listener);
+        let mut request = String::new();
+        BufReader::new(&conn).read_line(&mut request).unwrap();
+        conn.write_all(b"#!\twrites are failing (disk full)\n#0\n")
+            .unwrap();
+        fs::remove_file(at).unwrap(); // stopped
+        drop(held);
+    });
+    let (code, _, said) = cli(dir.path(), &["stop", "s.tsvz"], b"");
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("writes are failing (disk full)"), "{said}");
+    handler.join().unwrap();
 }
 
 #[test]

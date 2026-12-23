@@ -25,12 +25,13 @@ fn writer(ctx: &Ctx, member_size: Option<u64>) -> Result<Writer, Error> {
 /// `set` and `append` (§20.2): one record, or the records on standard input for `-`.
 pub(crate) fn set(ctx: &mut Ctx) -> Result<i32, Error> {
     let records = given(ctx)?;
-    append(ctx, &records)
+    append(ctx, &records, false)
 }
 
-/// Append what a `set`, `append` or `delete` writes: its records, or its tombstones.
-pub(crate) fn append(ctx: &Ctx, records: &[Record]) -> Result<i32, Error> {
-    writer(ctx, None)?.append(records)?;
+/// Append what a `set`, `append` or `delete` writes: its records, or its tombstones; with `sync`,
+/// on disk before it returns.
+pub(crate) fn append(ctx: &Ctx, records: &[Record], sync: bool) -> Result<i32, Error> {
+    writer(ctx, None)?.fsync(sync).append(records)?;
     let what = if ctx.args.op == "delete" {
         "tombstones"
     } else {
@@ -76,7 +77,7 @@ pub(crate) fn delete(ctx: &mut Ctx) -> Result<i32, Error> {
             Err(e) => return Err(e),
         };
     }
-    append(ctx, &records)
+    append(ctx, &records, false)
 }
 
 /// Delete `keys` from a loose file (`maint::delete_loose`).

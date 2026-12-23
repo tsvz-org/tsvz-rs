@@ -47,17 +47,18 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   7.0, nor a share mounted with `nobrl`, whose locks then exclude only the processes that use that mount), beside a
   running `tsvz serve` every routed command says `ignoring the pointer file: PATH: Permission denied (os error 13);
   using the files directly` and works on the files, `tsvz stop` fails with the same `Permission denied`, and a second
-  `tsvz serve` is refused with `cannot take the pointer file: ... Permission denied`. A command that reads the files at
-  the moment another process appends to the store can fail: `Permission denied`, the read incomplete, exit 1, whichever
-  tool appends. And after a `scrub` of a store there, TSVZ.py's commands can exit 1 (`the last part kept changing`)
-  until a tsvz-rs handler that has the store open ends.
-- The way out: stop the handler with a signal, or let `--x-idle-timeout` do it; run a read that failed again. Where one
+  `tsvz serve` is refused with `cannot take the pointer file: ... Permission denied`. TSVZ.py's commands before 5.21 do
+  not go on with the files there: they fail (`[Errno 13] Permission denied`, exit 1). A command or a program that reads
+  the files at the moment another process appends to the store can fail: `Permission denied`, the read incomplete (a
+  command exits 1), whichever tool appends. And after a `scrub` of a store there, TSVZ.py's commands can exit 1 (`the
+  last part kept changing`) until a tsvz-rs handler that has the store open ends.
+- The way out: stop the handler with SIGTERM, or let `--x-idle-timeout` do it; run a read that failed again. Where one
   host alone uses the share, through one mount, mount it with `nobrl`: the locks then stay in that mount, and the
   handler is reached.
 - Why: such a client turns a lock into one that keeps others from reading the bytes it covers: the `flock` a handler
   holds on its pointer file, and the append's (§18.6), which covers bytes every read reads (the whole file in tsvz-rs,
   byte 1 in TSVZ.py). A handler that locks a byte nobody reads was built for 0.2.6 and taken out: commands reached it,
-  and its own reads then failed beside every append. Measured on Samba 4.17 (2026-11-23).
+  and its own reads could then fail beside an append. Measured on Samba 4.17 (2026-11-23).
 - Revisit when: someone serves a store on such a mount, or the layout of the store's locks changes, in both tools.
 - Approved: chief's decisions C1107 (a read beside an append) and C1115 (commands beside a handler), 2026-12-23, not
   the user's words. To undo, the user says: "move the lock so that a read on a Windows share never fails", or "make tsvz
@@ -68,8 +69,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: the handler deletes the row, then writes its answer, the row's only copy. (1) The handler
   is killed (SIGKILL, out of memory) after the deletion is written and before the answer is: the command exits 1
   (`lost the handler`), naming no row, and the row is gone. (2) The client is killed after the answer was written and
-  before it used it: the row is gone. An answer that cannot be written loses nothing: the handler puts the row back.
-- The way out: `get` the row, use it, then `delete` it.
+  before it used it: the row is gone. Where the answer cannot be written, the handler puts the row back with
+  `setdefault`; where a row written for its key since stays in its place, or the put-back cannot be written, the row
+  taken is printed on `serve`'s standard error.
+- The way out, where one program takes the rows: `get` the row, use it, then `delete` it.
 - Why: a program killed just after its `pop` has lost the row too, so a kill can always cost one. A client's
   acknowledgement was measured (2026-12-23, prototypes for TSVZ 5.21): it needs a new exchange in both tools, helps
   new clients only, and gives some rows twice.
@@ -80,7 +83,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A `delete` made while a handler puts a popped row back is undone
 - Kind: known limitation
 - What the operator sees: a routed `pop` or `popitem` whose answer cannot be written, or whose row the command cannot
-  print, gets its row put back. A `delete` or `clear` of that key made between the two is not kept: the row comes back.
+  print, gets its row put back. A `delete` or `clear` of that key made between the pop and the put-back is not kept: the
+  row comes back.
 - Why: the put-back is a `setdefault`, which keeps a row written since but cannot tell a key deleted since from the one
   the pop itself deleted.
 - Revisit when: someone meets it. The plan until 0.2.5 was the client's acknowledgement (the entry above), which would

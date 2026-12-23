@@ -906,9 +906,11 @@ impl Engine {
         self.change(req, Instant::now(), true)
     }
 
-    /// Make every acknowledged write durable (`stop`, §21.9.3): an error when one was lost, now or
-    /// before (a failed batch of writes answered before they were made, a failed sync).
+    /// Make every acknowledged write durable (`stop`, §21.9.3), once the request the engine is on is
+    /// done (a scrub too): an error when one was lost, now or before (a failed batch of writes
+    /// answered before they were made, a failed sync).
     pub fn flush(&self) -> Result<(), Error> {
+        let _done = lock(&self.state);
         self.batcher.flush().map_err(Error::Refused)
     }
 
@@ -1745,6 +1747,35 @@ mod tests {
             assert!(Instant::now() < deadline, "{what}");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn a_flush_waits_for_the_scrub_under_way() {
+        // `stop` is answered once the scrub is done, as TSVZ.py's: `tsvz stop` counts its 30 s for
+        // the handler to go from the answer (0.2.5 answered at once: a stop during a scrub of over
+        // 30 s exited 1, and the scrub's own command was cut off after 5 s).
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, "k\t1\nk\t2\n").unwrap();
+        let e = Arc::new(engine(dir.path(), "s.tsvz"));
+        let file = fs::OpenOptions::new().append(true).open(&p).unwrap();
+        let held = crate::lock::lock(&file).unwrap(); // stalls the scrub
+        let scrub = {
+            let e = e.clone();
+            std::thread::spawn(move || ask(&e, "scrub"))
+        };
+        within(10, "the scrub never waited", &|| {
+            crate::lock::waiters_on(&p) == 1
+        });
+        let stop = {
+            let e = e.clone();
+            std::thread::spawn(move || e.flush())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!stop.is_finished(), "answered during the scrub");
+        drop(held);
+        assert_eq!(scrub.join().unwrap().status, 0);
+        stop.join().unwrap().unwrap();
     }
 
     #[test]

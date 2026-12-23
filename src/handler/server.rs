@@ -768,8 +768,9 @@ pub const STOP_WAIT: Duration = Duration::from_secs(2 * FINISH.as_secs() + 20);
 /// a limit (it comes once what is under way is written, a scrub too), and the handler's end for
 /// [`STOP_WAIT`] from then on. An error when there is no handler, when it cannot be reached, when
 /// it is still there after that, or, once it is gone, when it answered other than `#0` or left
-/// its pointer file (it was killed, or did not stop cleanly).
-pub fn stop(store: &Path) -> Result<(), Error> {
+/// its pointer file (it was killed, or did not stop cleanly). Ok holds what the handler warned of
+/// (TSVZ.py's: that writes are failing).
+pub fn stop(store: &Path) -> Result<Vec<String>, Error> {
     stop_within(store, STOP_WAIT)
 }
 
@@ -781,8 +782,8 @@ const ASK_AGAIN: Duration = Duration::from_millis(100);
 /// What one `stop` request came to.
 enum Asked {
     /// Answered: the handler stops. With what it says it could not do, when it answered other
-    /// than `#0` (a write it acknowledged was lost): it stops all the same.
-    Stopping(Option<String>),
+    /// than `#0` (a write it acknowledged was lost): it stops all the same; and what it warns of.
+    Stopping(Option<String>, Vec<String>),
     /// Closed unread: the handler is stopping already, or closed it for a reason of its own.
     Closed,
     /// Not reached.
@@ -801,10 +802,13 @@ fn ask_stop(info: &pointer::Info) -> Asked {
         .and_then(|()| read_response(&mut BufReader::new(&conn)));
     match answer {
         Ok(response) if response.status != 0 && response.message.is_empty() => {
-            Asked::Stopping(Some(format!("it answered #{}", response.status)))
+            let said = format!("it answered #{}", response.status);
+            Asked::Stopping(Some(said), response.diagnostics)
         }
-        Ok(response) if response.status != 0 => Asked::Stopping(Some(response.message)),
-        Ok(_) => Asked::Stopping(None),
+        Ok(response) => Asked::Stopping(
+            (response.status != 0).then_some(response.message),
+            response.diagnostics,
+        ),
         Err(_) => Asked::Closed,
     }
 }
@@ -814,7 +818,7 @@ fn ask_stop(info: &pointer::Info) -> Asked {
 /// that answers then was serving, and stops; one that closes it again is stopping, and is waited
 /// for. A handler that answers other than `#0` stops as well, and is waited for the same; once it
 /// is gone, the stop fails with what it answered (as TSVZ.py's does by its status).
-fn stop_within(store: &Path, wait: Duration) -> Result<(), Error> {
+fn stop_within(store: &Path, wait: Duration) -> Result<Vec<String>, Error> {
     let refused = |why: String| Error::Refused(format!("{}: {why}", store.display()));
     let info = match pointer::lookup(store) {
         Ok(Some(info)) if pointer::held(store) => info,
@@ -822,11 +826,11 @@ fn stop_within(store: &Path, wait: Duration) -> Result<(), Error> {
         Err(why) => return Err(refused(why)),
     };
     let there = || pointer::names_handler(store, &info);
-    let mut answered = None;
+    let (mut answered, mut warned) = (None, Vec::new());
     for again in [false, true] {
         match ask_stop(&info) {
-            Asked::Stopping(said) => {
-                answered = said;
+            Asked::Stopping(said, warnings) => {
+                (answered, warned) = (said, warnings);
                 break;
             }
             // Closed again, or not reached once seen closing: it is stopping.
@@ -853,7 +857,7 @@ fn stop_within(store: &Path, wait: Duration) -> Result<(), Error> {
             )
         });
         match answered.or(left) {
-            None => Ok(()),
+            None => Ok(warned),
             Some(why) => Err(refused(format!("the handler stopped, but {why}"))),
         }
     } else {

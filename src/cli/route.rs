@@ -138,7 +138,8 @@ pub(crate) fn route(ctx: &mut Ctx) -> Option<Result<i32, Error>> {
                 ctx,
                 format!("lost the handler ({why}); using the files directly"),
             );
-            writes.then(|| write::append(ctx, &records))
+            // Synced, as the handler syncs a write of a `#_write_ack_# disk` store before it answers.
+            writes.then(|| write::append(ctx, &records, true))
         }
         Err(e) => Some(Err(e)),
     }

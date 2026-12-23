@@ -30,6 +30,10 @@ pub(crate) fn serve(ctx: &mut Ctx) -> Result<i32, Error> {
 
 pub(crate) fn stop(ctx: &mut Ctx) -> Result<i32, Error> {
     let _sigpipe = NoSigpipe::new(); // a handler already stopping may have closed the connection
-    server::stop(&ctx.store)?;
+    for text in server::stop(&ctx.store)? {
+        if !ctx.args.quiet {
+            diag!("tsvz: {text}");
+        }
+    }
     Ok(0)
 }
