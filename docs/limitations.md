@@ -92,6 +92,25 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1106, 2026-12-23, not the user's words. To undo, the user says: "a delete must hold while a
   popped row is put back".
 
+### A `scrub` killed while it rewrites a part in place can leave a store whose reads miss rows
+- Kind: known limitation
+- What the operator sees: after a SIGKILL, an out-of-memory kill or a power cut in the middle of a `scrub`, a part can be
+  half rewritten: the new bytes, then the rest of the old ones. In a store of several parts with no free number between
+  them (1, 2, 3) a read can then miss rows, says only `ignored N uncommitted bytes`, and exits 0 (5 of 6 kills of a
+  store of 250,001 rows: about a tenth of them missing). A store of one part kept every value in 30 kills, though 6 were
+  half rewritten; another shape could lose rows. Parts with a free number between them (10, 20, 30) are never rewritten
+  in place. A `clear` cut before it was done leaves the rows there. The same whether a handler or the command scrubs.
+- The way out: the scrub's whole new content lies beside the part, in `PART.scrub-<time>-<pid>-<n>.<ext>`, a store of its
+  own that `tsvz read` shows. Stop the programs that write to the store and put that content in the part's place, with
+  the part's owner and mode. The copy is never compressed: for a compressed part compress it first (`zstd < COPY > PART`),
+  or the store reads as empty there. A `scrub` of a store of one part on a full disk warns that it writes no such copy.
+  And give `tsvz serve` time before a SIGKILL (systemd's `TimeoutStopSec`).
+- Why: a rewrite in place is not crash-atomic (§19.8), and a file put in the part's place by a rename would lose what
+  other writers append to the old one. TSVZ.py has the same limit.
+- Revisit when: somebody's store is cut this way, or the specification gets a mark that says a part is being rewritten.
+- Approved: chief's decision C1131, 2026-12-23, not the user's words. To undo, the user says: "a read must fail when a
+  scrub was cut".
+
 ### A loose scrub does not follow a TSVZ.py reader given a one-column header for a multi-column file
 - Kind: known limitation
 - What the operator sees: a TSVZ.py program that reads a multi-column loose file through a header of one cell (or
