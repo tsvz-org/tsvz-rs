@@ -1881,6 +1881,33 @@ fn an_unreadable_part_reads_the_same_through_the_handler() {
     assert_eq!(fs::read_to_string(d.join("s.tsvz.2")).unwrap(), "b\t2\n");
 }
 
+#[test]
+fn a_store_whose_directory_was_closed_meanwhile_is_not_called_missing() {
+    // SAFETY: geteuid only reads the process's user id.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root enters every directory");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let closed = dir.path().join("closed");
+    fs::create_dir(&closed).unwrap();
+    let s = store(&closed, "a\t1\n");
+    let _served = Served::start(&s, &[]);
+    let mut conn = connect(&s).unwrap();
+    assert_eq!(send(&mut conn, b"get\ta\n").lines, ["a\t1"]);
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o600)).unwrap();
+    let answers: Vec<Response> = ["get\ta", "pop\ta", "setdefault\tb\t2"]
+        .iter()
+        .map(|line| send(&mut conn, format!("{line}\n").as_bytes()))
+        .collect();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+    for r in answers {
+        assert!(r.status == 1 && r.lines.is_empty(), "{r:?}");
+        assert!(r.message.contains("Permission denied"), "{r:?}");
+    }
+    assert_eq!(send(&mut conn, b"pop\ta\n").lines, ["a\t1"]);
+}
+
 /// A trusted pointer to a socket of this test, whose "handler" reads one line and hangs up;
 /// the number of connections it took.
 fn rude_handler(store: &Path) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {

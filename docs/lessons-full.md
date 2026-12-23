@@ -473,3 +473,11 @@ entries go last, in the same commit as the change:
 - Lesson: a server that removes its record only on a clean stop tells the two ends apart: read the record before
   reporting success. Wait for the answer that ends the work under way without a limit of your own, and start the limit
   on what follows it once it has come.
+
+## 2026-12-23 A store that cannot be looked at is not a missing one
+- Changed: a store in a directory that may not be entered is an error with the system's words (`Permission denied`, exit 1;
+  a handler answers 1), where the command and the handler said "no such store", as TSVZ.py 5.22 does. Part 0 that cannot be
+  looked at beside other parts is a part that cannot be read, where it was left out without a word.
+- Why we had to change: "no such store" sends its reader to look for a file that is there, and a program may make a new one.
+- Original design was wrong because: it asked "is it a file?", whose "no" is also the answer of a look that failed.
+- Lesson: ask the system for the thing and read its error: only "not found" says that nothing is there.

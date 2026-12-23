@@ -1533,6 +1533,53 @@ fn a_pop_that_cannot_print_deletes_nothing() {
 }
 
 #[test]
+fn a_store_in_a_directory_one_may_not_enter_is_not_called_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid only reads the process's user id.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root enters every directory");
+        return;
+    }
+    for name in ["s.tsvz", "s.tsv"] {
+        for op in [
+            &["read"][..],
+            &["get", "a"],
+            &["has", "a"],
+            &["len"],
+            &["keys"],
+            &["pop", "a"],
+            &["popitem"],
+            &["setdefault", "n", "1"],
+            &["set", "n", "1"],
+            &["delete", "a"],
+            &["clear"],
+            &["scrub"],
+            &["verify"],
+            &["parts"],
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let closed = d.path().join("closed");
+            fs::create_dir(&closed).unwrap();
+            fs::write(closed.join(name), "a\t1\nb\t2\n").unwrap();
+            // Listed, not entered: the file's name is seen, and nothing can be said of it.
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o600)).unwrap();
+            let path = format!("closed/{name}");
+            let args = [&op[..1], &[path.as_str()], &op[1..]].concat();
+            let (code, out, err) = records(d.path(), &args);
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!((code, out.as_str()), (1, ""), "{args:?}: {err}");
+            assert!(err.contains("Permission denied"), "{args:?}: {err}");
+            assert!(!err.contains("no such store"), "{args:?}: {err}");
+            assert_eq!(file(&closed, name), "a\t1\nb\t2\n", "{args:?}");
+        }
+    }
+    // One that is not there, in a directory that is not, is missing as before.
+    let d = tempfile::tempdir().unwrap();
+    let (code, _, err) = records(d.path(), &["get", "none/s.tsvz", "a"]);
+    assert!(code == 1 && err.contains("no such store"), "{code} {err}");
+}
+
+#[test]
 fn a_backup_left_in_another_group_loses_its_group_bits() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     // Needs a user who may give the copy neither the part's owner nor its group: root runs
