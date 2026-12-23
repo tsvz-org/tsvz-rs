@@ -59,8 +59,8 @@ loaded and appends every write, so that many producers share one appender. While
 `tsvz` command on that store goes through it and prints what it would print on the files;
 `--x-direct` works on the files instead. `tsvz stop STORE` (or Ctrl-C, SIGTERM, SIGHUP) makes
 every acknowledged write durable and stops it. `tsvz stop` waits for what is under way (a `scrub`
-too), and exits 1 where the handler left its pointer file (it was killed, or a Ctrl-C ended a
-TSVZ.py handler's wait) or is still there 30 s after it answered.
+too), and exits 1 where the handler lost a write it had acknowledged, left its pointer file (it was
+killed, or a Ctrl-C ended a TSVZ.py handler's wait) or is still there 30 s after it answered.
 
 ```bash
 tsvz serve people.tsvz &              # --x-idle-timeout 600 stops it after 10 idle minutes
@@ -81,11 +81,11 @@ most). Where it is still there then, and for a `pop`, `popitem`, `setdefault`, `
 among them), the command exits 1: it may or may not have been applied.
 
 A `pop` or `popitem` through a handler can lose its row when the handler or the command is killed at
-the wrong moment. A row you must not lose: `get` it, use it, then `delete` it
-([docs/limitations.md](docs/limitations.md)).
+the wrong moment. Where one program takes the rows and must not lose one: `get` it, use it, then
+`delete` it ([docs/limitations.md](docs/limitations.md)).
 
 On a cifs (SMB) mount from a Linux client before 7.0, commands cannot reach `tsvz serve`: they warn
-and use the files, and `tsvz stop` fails (a signal or `--x-idle-timeout` stops it). A command that
+and use the files, and `tsvz stop` fails (SIGTERM or `--x-idle-timeout` stops it). A command that
 reads the files can fail while another process appends: run it again
 ([docs/limitations.md](docs/limitations.md)).
 
@@ -121,6 +121,37 @@ against TSVZ.py on random stores, with and without its handler. Rust and Python 
 share a store: their file locks exclude each other. Where the specification leaves a choice open,
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
+
+## Upgrading to 0.2.6 from 0.2.5
+
+Stores, the handler protocol and the library's documented API need nothing. Restart a running
+`tsvz serve` after upgrading: only a handler of 0.2.6 has `tsvz stop` wait for a `scrub` under way.
+A script that needs a limit on `tsvz stop` sets its own (below).
+
+- **A `set`, `append` or `delete` whose handler is stopped or killed before it answers is made on
+  the files**, and synced, once that handler is gone; 0.2.5 exited 1. It can replace a value that
+  another program set in between. A `pop`, `popitem`, `setdefault`, `clear`, `scrub`, a `delete` of
+  a key that ends in whitespace and `-` input with a marker line still exit 1, as does a write whose
+  handler is still there after 30 s: it may or may not have been applied.
+- **`tsvz stop` waits for a `scrub` or `clear` under way** in a handler of 0.2.6 or of TSVZ.py 5.21
+  (0.2.5 exited 1 after 30 s, and its handler cut off the `tsvz scrub` command after 5 s). Beside a
+  handler that hangs it waits until a Ctrl-C.
+- **`tsvz stop` exits 1 where the handler did not stop cleanly**: it was killed, or a Ctrl-C ended a
+  TSVZ.py handler's wait; 0.2.5 exited 0. It prints what a TSVZ.py handler warns of, such as writes
+  that fail.
+- **`tsvz serve` starts again after a kill or a crash of its host on network mounts**, for the user
+  who ran it: on NFSv4 it failed with "Bad file descriptor" until the pointer file was deleted, on an
+  SMB mount the first try said "already served".
+- A popped row that could not be printed, and whose key then reads another row, is no longer said to
+  have been put back.
+- **Not coming, though 0.2.5 listed them as deferred**; both are known limitations now
+  ([docs/limitations.md](docs/limitations.md)):
+  - commands that reach `tsvz serve` on a cifs (SMB) mount from a Linux client before 7.0. They warn
+    and use the files, as before. A lock that made the handler reachable was built and taken out,
+    because the handler's own reads could then fail beside an append;
+  - an acknowledgement for `pop` and `popitem`: it turned some lost rows into rows given twice. A
+    kill at the wrong moment can still lose the row. Where one program takes the rows: `get` it, use
+    it, then `delete` it.
 
 ## Upgrading to 0.2.5 from 0.2.4
 
