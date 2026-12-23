@@ -58,7 +58,10 @@ the `#_defaults_#` lines in force ([docs/silent-choices.md](docs/silent-choices.
 loaded and appends every write, so that many producers share one appender. While it runs, every
 `tsvz` command on that store goes through it and prints what it would print on the files;
 `--x-direct` works on the files instead. `tsvz stop STORE` (or Ctrl-C, SIGTERM, SIGHUP) makes
-every acknowledged write durable and stops it.
+every acknowledged write durable and stops it. `tsvz stop` waits for what is under way (a `scrub`
+too), and exits 1 where the handler left its pointer file (it was killed, or a Ctrl-C ended a
+TSVZ.py handler's wait), is still there 30 s after it answered, or lost a write it had
+acknowledged (a TSVZ.py handler at most warns of that).
 
 ```bash
 tsvz serve people.tsvz &              # --x-idle-timeout 600 stops it after 10 idle minutes
@@ -70,11 +73,22 @@ tsvz stop people.tsvz
 The handler and TSVZ.py's (`tsvz serve`, `TSVZClient`) speak the same protocol: either tool's
 commands go through either tool's handler. It serves strict stores (`.tsvz .csvz .nsvz .psvz`).
 Its socket is private to its user; `--x-group G` lets a group connect, `--x-mode M` sets the
-socket's mode. Rust programs talk to a handler with `tsvz::handler::Client`. On a store on a cifs
-(SMB) mount from an older Linux client (6.1 and RHEL 8's 4.18 were measured; 7.0 is not affected), the other commands cannot read the handler's pointer
-file: they warn `ignoring the pointer file` and work on the files, and `tsvz stop` fails: stop the
-handler with a signal or let `--x-idle-timeout` do it (deferred until TSVZ.py's next version,
-[docs/limitations.md](docs/limitations.md)).
+socket's mode. Rust programs talk to a handler with `tsvz::handler::Client`.
+
+When the handler goes away before it answers (it is stopped, or killed), a command that reads works
+on the files. So does a `set`, `append` or `delete`, once the handler is gone (waited for 30 s at
+most). Where it is still there then, and for a `pop`, `popitem`, `setdefault`, `clear` or `scrub`
+(also a `delete` of a key that ends in whitespace, and records on standard input with a marker line
+among them), the command exits 1: it may or may not have been applied.
+
+A `pop` or `popitem` through a handler can lose its row when the handler or the command is killed at
+the wrong moment. Where one program takes the rows and must not lose one: `get` it, use it, then
+`delete` it ([docs/limitations.md](docs/limitations.md)).
+
+On a cifs (SMB) mount from a Linux client before 7.0, commands cannot reach `tsvz serve`: they warn
+and use the files, and `tsvz stop` fails (SIGTERM or `--x-idle-timeout` stops it). A command that
+reads the files can fail while another process appends: run it again
+([docs/limitations.md](docs/limitations.md)).
 
 ## Library
 
@@ -108,6 +122,45 @@ against TSVZ.py on random stores, with and without its handler. Rust and Python 
 share a store: their file locks exclude each other. Where the specification leaves a choice open,
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
+
+## Upgrading to 0.2.6 from 0.2.5
+
+Stores and the handler protocol need nothing, nor does the library's documented API, but for a
+`Client::stop` whose `timeout` ends during a `scrub`: it now fails with `HandlerLost`, and the
+handler stops all the same.
+
+Restart a running `tsvz serve` after upgrading, while no `scrub` or `clear` runs: until then
+`tsvz stop` does not wait for one (it exits 1 after 30 s). A script that needs a limit on the wait
+runs `timeout SECONDS tsvz stop STORE`; the handler still stops once the `scrub` is done. Give a
+service manager time before its SIGKILL (systemd's `TimeoutStopSec` is 90 s unless set): as before,
+one in the middle of a `scrub` or `clear` can leave the store half rewritten, and a read can then
+miss rows and still exit 0. A cut `scrub` leaves its whole new content beside the part, in
+`PART.scrub-....tsvz`.
+
+- **A `set`, `append` or `delete` whose handler is stopped or killed before it answers is made on
+  the files**, and synced, once that handler is gone; 0.2.5 exited 1. It can replace a value that
+  another program set in between. A `pop`, `popitem`, `setdefault`, `clear`, `scrub`, a `delete` of
+  a key that ends in whitespace, and `-` input with a marker line still exit 1, as does a write
+  whose handler is still there after 30 s: it may or may not have been applied.
+- **`tsvz stop` waits for a `scrub` or `clear` under way** in a handler of 0.2.6 or of TSVZ.py 5.21
+  (0.2.5 exited 1 after 30 s, and its handler cut off the `tsvz scrub` command after 5 s). Beside a
+  handler that hangs it waits until a Ctrl-C.
+- **`tsvz stop` exits 1 where the handler did not stop cleanly**: it was killed, or a Ctrl-C ended a
+  TSVZ.py handler's wait; 0.2.5 exited 0. It also prints what a TSVZ.py handler warns of, such as
+  writes that fail (and exits 0 then).
+- **`tsvz serve` can be started again at once after a kill or a crash of its host on network
+  mounts**, for the user who ran it: on NFSv4 it failed with "Bad file descriptor" until the pointer
+  file was deleted, on an SMB mount the first try said "already served".
+- A popped row that could not be printed, and whose key then reads another row, is no longer said to
+  have been put back; one that goes back on the files is synced before the command says so.
+- **Not coming, though 0.2.5 listed them as deferred**; both are known limitations now
+  ([docs/limitations.md](docs/limitations.md)):
+  - commands that reach `tsvz serve` on a cifs (SMB) mount from a Linux client before 7.0. They warn
+    and use the files, as before. A lock that made the handler reachable was built and taken out,
+    because the handler's own reads could then fail beside an append;
+  - an acknowledgement for `pop` and `popitem`: it turned some lost rows into rows given twice. A
+    kill at the wrong moment can still lose the row. Where one program takes the rows: `get` it, use
+    it, then `delete` it.
 
 ## Upgrading to 0.2.5 from 0.2.4
 

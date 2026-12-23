@@ -440,3 +440,36 @@ entries go last, in the same commit as the change:
   the writer two steps, the repairs between them, and send the repairs through the writer's own queue: a second
   write path beside the writer has every interleaving its queue already orders, and the fixes to it were orderings
   the queue made already.
+
+## 2026-12-23 A write whose handler went away is made on the files
+- Changed: a `set`, `append` or `delete` of the command line whose handler went away before it answered waits until that
+  handler is gone (its pointer file no longer names it, or no process holds the file's lock), 30 s at most, and is then
+  made on the files and synced, as TSVZ.py 5.21 makes it. A `pop`, `popitem`, `setdefault`, `clear`, `scrub`, a `delete`
+  of a key that ends in whitespace, and records with a marker among them still exit 1, "may or may not have been applied".
+- Why we had to change: a stop of `tsvz serve` failed the writes that met it: 12 of 72 `set` commands of 0.2.5 at the
+  stops of a TSVZ.py 5.21 handler (its review, 2026-12-23), each of which its caller could only make again by hand.
+- Original design was wrong because: 0.2.0 took every write for one that must not be made twice, so it gave the
+  caller a question ("may or may not have been applied") that the command could answer itself for a write that sets
+  a key to a value. The first plan to mend it went further than the goal: it made the write again through whatever
+  handler it found, three times at most. The files are always there and a new handler follows them; the second
+  handler and the count were parts to get wrong.
+- Lesson: sort the requests by whether made twice they leave what made once does: make those again yourself when the
+  answer is lost, on the one route that is always there, and only once the server that had them is gone, since what it
+  still has queued would land on top; say of the others that they may have been done. Check the sorting against every
+  rule by which a request names what it changes (a name read against the present state is another one the second time)
+  or changes how the records around it are read.
+
+## 2026-12-23 `tsvz stop` fails for a handler that left its pointer file
+- Changed: `tsvz stop` exits 1, "the handler stopped, but left its pointer file, as one that is killed does", where the
+  handler is gone and its pointer file still names it: it was killed, or (TSVZ.py 5.21's) a Ctrl-C ended its wait. It
+  waits for the answer without a limit, and 30 s for the handler to be gone from then on; and `tsvz serve` answers
+  `stop` once the request its engine is on is done, a `scrub` too. TSVZ.py 5.21 does the same (spec §21.13.2). 0.2.5
+  exited 0 for the killed one, counted its 30 s from the request, and its handler answered during the scrub.
+- Why we had to change: `tsvz stop S && cp S bak` took a scrub that a kill had cut in half for a clean stop; and a stop
+  during a scrub of over 30 s exited 1 though the handler went on to stop.
+- Original design was wrong because: it took "gone" for "stopped", though the end of a process says nothing of whether
+  it finished; and it timed two waits as one, the work under way, which only the work knows the length of, and the
+  handler's end after it.
+- Lesson: a server that removes its record only on a clean stop tells the two ends apart: read the record before
+  reporting success. Wait for the answer that ends the work under way without a limit of your own, and start the limit
+  on what follows it once it has come.

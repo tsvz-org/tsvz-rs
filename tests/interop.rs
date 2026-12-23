@@ -361,15 +361,58 @@ fn neither_tool_serves_a_store_the_other_serves() {
     let store = dir.path().join("s.tsvz");
     std::fs::write(&store, "").unwrap();
     let s = store.to_str().unwrap();
+    // The second one ends, should it serve: the test then fails, and does not hang.
+    let second = ["--x-idle-timeout", "5", "serve", s];
     let handler = Handler::rust(&store, &[]);
-    assert_eq!(python(&py, &["serve", s], b"").status.code(), Some(1));
+    assert_eq!(python(&py, &second, b"").status.code(), Some(1));
     assert_eq!(python(&py, &["stop", s], b"").status.code(), Some(0));
     assert_eq!(handler.finish().0, Some(0));
     let handler = Handler::python(&py, &store);
-    let second = rust(&["serve", s], b"");
+    let second = rust(&second, b"");
     assert_eq!(second.status.code(), Some(1));
     assert_eq!(rust(&["stop", s], b"").status.code(), Some(0));
     assert_eq!(handler.finish().0, Some(0));
+}
+
+#[test]
+fn no_set_fails_when_the_handler_of_either_tool_is_stopped_under_it() {
+    // A command whose handler goes away before it answers makes its `set` on the files once the
+    // handler is gone (0.2.5 exited 1: 12 of 72 sets at the stops of a TSVZ.py handler).
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let py = need_tsvz_py!();
+    for python_s in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("s.tsvz");
+        std::fs::write(&store, "").unwrap();
+        let s = store.to_str().unwrap();
+        let handler = if python_s {
+            Handler::python(&py, &store)
+        } else {
+            Handler::rust(&store, &[])
+        };
+        let done = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let done = &done;
+                scope.spawn(move || {
+                    for i in 0..12 {
+                        let set = rust(&["set", s, &format!("k{t}-{i}"), "v"], b"");
+                        let said = String::from_utf8_lossy(&set.stderr);
+                        assert_eq!(set.status.code(), Some(0), "{python_s}: {said}");
+                        done.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while done.load(Ordering::SeqCst) < 24 {
+                assert!(Instant::now() < deadline, "the sets are not made");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(rust(&["stop", s], b"").status.code(), Some(0));
+        });
+        assert_eq!(handler.finish().0, Some(0));
+        assert_eq!(out(&rust(&["len", s], b"")), (Some(0), "96\n".into()));
+    }
 }
 
 /// What `op` of each tool prints for the loose file `file`: (tsvz-rs, TSVZ.py).

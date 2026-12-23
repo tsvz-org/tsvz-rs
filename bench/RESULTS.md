@@ -170,7 +170,7 @@ not against an earlier file; pin (`taskset`) when µs differences matter.
 ```
 tsvzbench 1.0  2026-10-15T22:33:22-0700  suite standard  seed 1
 host ksxx  cpu AMD Ryzen 9 9950X3D 16-Core Processor ×32  Linux 7.0.14-23-pve  python 3.13.5  fs f2fs  warm page cache
-  py           python3 /mnt/klein/work/cas/TSVZ/TSVZ.py  [TSVZ.py 4.8 @ 2026-10-14 by pan@zopyr.us]  handler: yes  startup 38.5 ms
+  py           python3 <cas checkout>/TSVZ/TSVZ.py  [TSVZ.py 4.8 @ 2026-10-14 by pan@zopyr.us]  handler: yes  startup 38.5 ms
   rs012        /mnt/gen5/tsvzbench-rs/tsvz-0.1.2  [tsvz-rs 0.1.2]  handler: yes  startup 698 µs
   rs010        /mnt/gen5/tsvzbench-rs/tsvz-0.1.0  [tsvz-rs 0.1.0]  handler: yes  startup 610 µs
 
@@ -242,7 +242,7 @@ scrub multipart 100k | 165.4 ms | 1% | 126.8 ms | 163.9 ms | 87.1 MiB  | 7.2 MiB
 ```
 tsvzbench 1.0  2026-10-15T22:38:01-0700  suite standard  seed 1
 host ksxx  cpu AMD Ryzen 9 9950X3D 16-Core Processor ×32  Linux 7.0.14-23-pve  python 3.13.5  fs f2fs  warm page cache
-  py           python3 /mnt/klein/work/cas/TSVZ/TSVZ.py  [TSVZ.py 4.8 @ 2026-10-14 by pan@zopyr.us]  handler: yes  startup 38.5 ms
+  py           python3 <cas checkout>/TSVZ/TSVZ.py  [TSVZ.py 4.8 @ 2026-10-14 by pan@zopyr.us]  handler: yes  startup 38.5 ms
   rs010        /mnt/gen5/tsvzbench-rs/tsvz-0.1.0  [tsvz-rs 0.1.0]  handler: yes  startup 821 µs
   rs012        /mnt/gen5/tsvzbench-rs/tsvz-0.1.2  [tsvz-rs 0.1.2]  handler: yes  startup 675 µs
 

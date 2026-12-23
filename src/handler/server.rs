@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{CString, OsString};
-use std::io::{BufReader, ErrorKind, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -456,7 +456,7 @@ fn run(store: &Path, config: Config, restore: bool) -> Result<(), Error> {
 /// of (detached) when it is started: glibc 2.41's `pthread_detach` reads the thread's descriptor
 /// once more after it has made the thread detached, and a thread that ends in that moment frees
 /// its stack, which holds that descriptor (a SIGSEGV in `pthread_detach`, seen under a flood of
-/// connections that close at once; docs/limitations.md). A joined thread never frees its own.
+/// connections that close at once). A joined thread never frees its own.
 fn reap(threads: &mut Vec<std::thread::JoinHandle<()>>) {
     let mut i = 0;
     while i < threads.len() {
@@ -738,9 +738,9 @@ fn give_back(engine: &Engine, response: &Response, info: &InfoFn) {
         Ok(r) if r.status == 0 && r.lines.first() == Some(row) => {
             info(&format!("{}: {said}; it was put back", engine.path().display()));
         }
-        // setdefault wrote nothing: the key reads another row.
+        // The key reads another row: one written since, or this one as the store now reads it.
         Ok(r) if r.status == 0 => engine.error(format!(
-            "{said}; it was not put back, its key reads {} (written since, or stripped as the store now strips); the row taken was: {row}",
+            "{said}; it was not put back as it was: its key reads {} (written since, or changed as the store now reads it); the row taken was: {row}",
             r.lines.first().map_or("", String::as_str)
         )),
         Ok(r) => engine.error(format!(
@@ -751,23 +751,26 @@ fn give_back(engine: &Engine, response: &Response, info: &InfoFn) {
     }
 }
 
-/// How long `tsvz stop` waits, from its request, for the handler to be gone. Once it has
-/// answered, a handler stops (`finish`): at most [`FINISH`] for the requests in flight (but one
-/// that holds the engine's mutex past it, a scrub or a read of a large store, is waited for to
-/// its end: a `tsvz stop` that gives up first exits 1, and the handler stops when the request
-/// ends), their writes, and [`FINISH`] more for the pops' answers; the 20 s beyond those two
-/// windows are room for the writes and syncs of a slow disk, the put-backs' among them. Measured
-/// on a local disk, two overlapping stops a round under 24 command lines: 300 stops took at most
-/// 0.15 s (median 0.06 s) with `#_write_ack_# memory`, and 300 at most 0.14 s (median 0.05 s)
-/// with `disk`.
+/// How long `tsvz stop`, once the handler has answered, and a command whose handler went away
+/// before it answered wait for it to be gone. Once it has answered, a handler stops (`finish`):
+/// at most [`FINISH`] for the requests in flight (but one that holds the engine's mutex past it, a
+/// scrub or a read of a large store, is waited for to its end: a wait that ends first exits 1,
+/// and the handler stops when the request ends), their writes, and [`FINISH`] more for the pops'
+/// answers; the 20 s beyond those two windows are room for the writes and syncs of a slow disk,
+/// the put-backs' among them. Measured on a local disk, two overlapping stops a round under 24
+/// command lines: 300 stops took at most 0.15 s (median 0.06 s) with `#_write_ack_# memory`, and
+/// 300 at most 0.14 s (median 0.05 s) with `disk`.
 pub const STOP_WAIT: Duration = Duration::from_secs(2 * FINISH.as_secs() + 20);
 
 /// Ask the handler of `store` to stop and wait until it has (§21.13.2): Ok once its pointer file
-/// no longer names it, which it removes once every acknowledged write is written, or no handler
-/// holds it (its process ended); also when another stop, a signal or its idle timeout stopped it
-/// first. An error when there is no handler, when it does not answer, when it is still there
-/// after [`STOP_WAIT`], or, once it is gone, when it answered other than `#0`.
-pub fn stop(store: &Path) -> Result<(), Error> {
+/// no longer names it, which it removes once every acknowledged write is written; also when
+/// another stop, a signal or its idle timeout stopped it first. The answer is waited for without
+/// a limit (it comes once what is under way is written, a scrub too), and the handler's end for
+/// [`STOP_WAIT`] from then on. An error when there is no handler, when it cannot be reached, when
+/// it is still there after that, or, once it is gone, when it answered other than `#0` or left
+/// its pointer file (it was killed, or did not stop cleanly). Ok holds what the handler warned of
+/// (TSVZ.py's: that writes are failing).
+pub fn stop(store: &Path) -> Result<Vec<String>, Error> {
     stop_within(store, STOP_WAIT)
 }
 
@@ -779,84 +782,87 @@ const ASK_AGAIN: Duration = Duration::from_millis(100);
 /// What one `stop` request came to.
 enum Asked {
     /// Answered: the handler stops. With what it says it could not do, when it answered other
-    /// than `#0` (a write it acknowledged was lost): it stops all the same.
-    Stopping(Option<String>),
+    /// than `#0` (a write it acknowledged was lost): it stops all the same; and what it warns of.
+    Stopping(Option<String>, Vec<String>),
     /// Closed unread: the handler is stopping already, or closed it for a reason of its own.
     Closed,
-    /// Not answered in time, or answered otherwise: why.
-    Failed(String),
     /// Not reached.
     Unreachable(String),
 }
 
-/// Send one `stop` request to the handler `info` names, waiting at most `wait` for its answer.
-fn ask_stop(info: &pointer::Info, wait: Duration) -> Asked {
+/// Send one `stop` request to the handler `info` names, and wait for its answer: the handler
+/// makes every acknowledged write durable first, after any scrub or clear under way.
+fn ask_stop(info: &pointer::Info) -> Asked {
     let mut conn = match pointer::connect(info, None) {
         Ok(conn) => conn,
         Err(e) => return Asked::Unreachable(e.message),
     };
-    let _ = conn.set_read_timeout(Some(wait.max(Duration::from_millis(1))));
     let answer = conn
         .write_all(b"stop\n")
         .and_then(|()| read_response(&mut BufReader::new(&conn)));
     match answer {
         Ok(response) if response.status != 0 && response.message.is_empty() => {
-            Asked::Stopping(Some(format!("it answered #{}", response.status)))
+            let said = format!("it answered #{}", response.status);
+            Asked::Stopping(Some(said), response.diagnostics)
         }
-        Ok(response) if response.status != 0 => Asked::Stopping(Some(response.message)),
-        Ok(_) => Asked::Stopping(None),
-        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Asked::Failed(
-            format!("the handler did not answer within {} s", wait.as_secs()),
+        Ok(response) => Asked::Stopping(
+            (response.status != 0).then_some(response.message),
+            response.diagnostics,
         ),
         Err(_) => Asked::Closed,
     }
 }
 
-/// [`stop`], waiting at most `wait`. A connection closed unread is asked again once, after
-/// [`ASK_AGAIN`]: a handler that answers then was serving, and stops; one that closes it again
-/// is stopping, and is waited for. A handler that answers other than `#0` stops as well, and is
-/// waited for the same; once it is gone, the stop fails with what it answered (as TSVZ.py's does
-/// by its status).
-fn stop_within(store: &Path, wait: Duration) -> Result<(), Error> {
+/// [`stop`], waiting at most `wait` for the handler to be gone once it has answered or closed
+/// the connection. A connection closed unread is asked again once, after [`ASK_AGAIN`]: a handler
+/// that answers then was serving, and stops; one that closes it again is stopping, and is waited
+/// for. A handler that answers other than `#0` stops as well, and is waited for the same; once it
+/// is gone, the stop fails with what it answered (as TSVZ.py's does by its status).
+fn stop_within(store: &Path, wait: Duration) -> Result<Vec<String>, Error> {
     let refused = |why: String| Error::Refused(format!("{}: {why}", store.display()));
     let info = match pointer::lookup(store) {
         Ok(Some(info)) if pointer::held(store) => info,
         Ok(_) => return Err(refused("no handler is running".into())),
         Err(why) => return Err(refused(why)),
     };
-    let deadline = Instant::now() + wait;
     let there = || pointer::names_handler(store, &info);
-    let mut answered = None;
+    let (mut answered, mut warned) = (None, Vec::new());
     for again in [false, true] {
-        match ask_stop(&info, deadline.saturating_duration_since(Instant::now())) {
-            Asked::Stopping(said) => {
-                answered = said;
+        match ask_stop(&info) {
+            Asked::Stopping(said, warnings) => {
+                (answered, warned) = (said, warnings);
                 break;
             }
-            Asked::Failed(why) => return Err(refused(why)),
             // Closed again, or not reached once seen closing: it is stopping.
             _ if again => break,
             Asked::Closed => {
                 std::thread::sleep(ASK_AGAIN);
                 if !there() {
-                    return Ok(()); // it stopped meanwhile
+                    break; // it ended meanwhile
                 }
             }
-            Asked::Unreachable(_) if !there() => return Ok(()), // it stopped meanwhile
+            Asked::Unreachable(_) if !there() => break, // it ended meanwhile
             Asked::Unreachable(why) => {
                 return Err(refused(format!("the handler does not answer ({why})")));
             }
         }
     }
-    if pointer::wait_gone(store, &info, deadline) {
-        match answered {
-            None => Ok(()),
+    if pointer::wait_gone(store, &info, Instant::now() + wait) {
+        // One that stops cleanly removes its pointer file.
+        let left = matches!(pointer::lookup(store), Ok(Some(now)) if now.address == info.address);
+        let left = left.then(|| {
+            String::from(
+                "left its pointer file, as one that is killed does: a scrub or clear under way \
+                 can be half done",
+            )
+        });
+        match answered.or(left) {
+            None => Ok(warned),
             Some(why) => Err(refused(format!("the handler stopped, but {why}"))),
         }
     } else {
-        // A stop whose flush took most of the wait can be answered with a lost write late, and the
-        // handler needs longer than what is left: what it answered is said too (0.2.1 failed with
-        // it at once).
+        // What it answered is said too: a write it acknowledged was lost (0.2.1 failed with it at
+        // once).
         let said = answered.map_or_else(String::new, |why| format!("; {why}"));
         Err(refused(format!(
             "the handler (pid {}) has not stopped within {} s{said}",
@@ -988,10 +994,11 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_of_a_handler_that_died_after_its_answer_ends_at_once() {
+    fn a_stop_of_a_handler_that_died_after_its_answer_fails_at_once() {
         // Killed after it answered and before it removed its pointer file: the file still names
         // it, but no process holds its lock, so the handler is gone (0.2.1 waited 30 s, then
-        // failed); and a pointer file that no handler holds is no handler to stop.
+        // failed), and did not stop cleanly (0.2.5 exited 0); and a pointer file that no handler
+        // holds is no handler to stop.
         let _quiet = crate::lock::quiet(); // no child holds the lock dropped below
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("s.tsvz");
@@ -1002,7 +1009,8 @@ mod tests {
             conn
         });
         let started = Instant::now();
-        stop_within(&store, Duration::from_secs(20)).unwrap();
+        let e = stop_within(&store, Duration::from_secs(20)).unwrap_err();
+        assert!(e.to_string().contains("left its pointer file"), "{e}");
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "{:?}",
@@ -1012,6 +1020,23 @@ mod tests {
         assert!(pointer::path_of(&store).exists(), "left as it was");
         let e = stop_within(&store, Duration::from_secs(20)).unwrap_err();
         assert!(e.to_string().contains("no handler is running"), "{e}");
+    }
+
+    #[test]
+    fn a_stop_of_a_handler_killed_before_it_answered_says_that_it_left_its_pointer_file() {
+        // The connection ends unanswered and no process holds the pointer file (0.2.5 exited 0).
+        let _quiet = crate::lock::quiet(); // no child holds the lock dropped below
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("s.tsvz");
+        let (listener, held) = stand_in(dir.path(), &store);
+        let handler = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            drop((listener, held)); // before the connection, as all go at once with a process
+            drop(conn);
+        });
+        let e = stop_within(&store, Duration::from_secs(20)).unwrap_err();
+        assert!(e.to_string().contains("left its pointer file"), "{e}");
+        handler.join().unwrap();
     }
 
     #[test]
@@ -1033,8 +1058,8 @@ mod tests {
 
     #[test]
     fn a_stop_fails_when_the_handler_is_still_there_after_its_wait() {
-        // A handler that answers and is not gone in time (slow writes, or killed before it
-        // removed its pointer file): the stop says so, and does not report it stopped.
+        // A handler that answers and is not gone in time (slow writes): the stop says so, and does
+        // not report it stopped.
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("s.tsvz");
         let (listener, _held) = stand_in(dir.path(), &store);
@@ -1073,28 +1098,22 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_gives_up_on_a_handler_that_does_not_answer() {
-        use std::io::BufRead;
+    fn a_stop_waits_for_the_answer_without_a_limit_and_for_the_handler_s_end_from_then_on() {
+        // The answer comes once what is under way is written, a scrub too, so here after more
+        // than the stop's wait; 0.2.5 counted that wait from the request and gave such a stop up.
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("s.tsvz");
-        let (listener, _held) = stand_in(dir.path(), &store);
+        let (listener, held) = stand_in(dir.path(), &store);
+        let at = pointer::path_of(&store);
         let handler = std::thread::spawn(move || {
-            let (conn, _) = listener.accept().unwrap();
-            let mut line = String::new();
-            BufReader::new(&conn).read_line(&mut line).unwrap();
-            conn // never answered
+            std::thread::sleep(Duration::from_millis(600)); // the scrub
+            let conn = answer_stop(&listener);
+            std::thread::sleep(Duration::from_millis(200)); // its queue
+            std::fs::remove_file(at).unwrap(); // gone
+            drop((conn, held));
         });
-        let (done, outcome) = std::sync::mpsc::channel();
-        let asked = store.clone();
-        std::thread::spawn(move || {
-            let _ = done.send(stop_within(&asked, Duration::from_millis(500)));
-        });
-        let e = outcome
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the stop waited for an answer without a bound")
-            .unwrap_err();
-        assert!(e.to_string().contains("did not answer within"), "{e}");
-        drop(handler.join());
+        stop_within(&store, Duration::from_millis(500)).unwrap();
+        handler.join().unwrap();
     }
 
     /// Whether SIGTERM is blocked in this thread.
@@ -1220,7 +1239,7 @@ mod tests {
         let said = lock(&errors).clone();
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(
-            said[0].contains("it was not put back, its key reads b\t9"),
+            said[0].contains("it was not put back as it was: its key reads b\t9 (written since"),
             "{said:?}"
         );
         assert!(said[0].ends_with("the row taken was: b\t2"), "{said:?}");
