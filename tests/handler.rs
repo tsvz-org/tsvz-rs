@@ -612,6 +612,46 @@ fn wait_for_a_writer_within(part: &Path, within: Duration, otherwise: Duration) 
 }
 
 #[test]
+fn a_command_ended_as_it_waits_for_the_lock_leaves_the_file_as_it_was() {
+    // As a Ctrl-C ends it: at once, though another program holds the lock, and nothing is deleted
+    // or written.
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::tempdir().unwrap();
+    for (name, content, args) in [
+        ("s.tsvz", "a\t1\nb\t2\n", &["pop", "s.tsvz", "a"][..]),
+        (
+            "s.tsvz",
+            "a\t1\nb\t2\n",
+            &["setdefault", "s.tsvz", "n", "1"],
+        ),
+        ("s.tsv", "\na\t1\nb\t2\n", &["popitem", "s.tsv"]),
+        ("one.tsv", "a\nb\n", &["popitem", "one.tsv"]),
+        ("one.tsv", "a\nb\n", &["delete", "one.tsv", "a"]),
+    ] {
+        let p = dir.path().join(name);
+        fs::write(&p, content).unwrap();
+        let part = fs::OpenOptions::new().append(true).open(&p).unwrap();
+        let held = tsvz::lock::lock(&part).unwrap();
+        let child = tsvz()
+            .current_dir(dir.path())
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_a_writer_on(&p);
+        // SAFETY: kill only sends a signal to the child, which is still ours to reap.
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        let out = child.wait_with_output().unwrap(); // the lock is still held
+        assert_eq!(out.status.signal(), Some(libc::SIGTERM), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}: {}", text(&out.stdout));
+        drop(held);
+        assert_eq!(fs::read_to_string(&p).unwrap(), content, "{args:?}");
+    }
+}
+
+#[test]
 fn a_pop_whose_answer_a_stop_cuts_off_gets_its_row_put_back() {
     // A stop gives a pop's answer FINISH to be read, then cuts its connection off: the handler
     // puts the row back through its engine, which the stop closes only after it, before `serve`
@@ -867,27 +907,27 @@ fn a_pop_whose_client_went_away_after_its_key_was_written_prints_the_row_taken_e
     // says so, and prints the row taken (in no file and in no log else), as an error, which `-q`
     // does not hide; it does not say that the row "was put back".
     let dir = tempfile::tempdir().unwrap();
-    let s = store(dir.path(), "a\t1\nb\t2\n");
+    let big = "v".repeat(4 << 20); // more than a socket's buffer holds: the answer waits
+    let s = store(dir.path(), &format!("a\t{big}\nb\t2\n"));
     let served = Served::start(&s, &["-q"]);
-    let part = fs::OpenOptions::new().append(true).open(&s).unwrap();
-    let held = tsvz::lock::lock(&part).unwrap();
     let mut conn = connect(&s).unwrap();
     conn.write_all(b"pop\ta\n").unwrap();
-    wait_for_a_writer_on(&s); // the pop's tombstone is queued
-    // Answered once queued (the store acknowledges from memory): behind the pop's tombstone.
-    assert_eq!(ask(&s, "set\ta\t9").status, 0);
+    wait_for_the_tombstone_of_a(&s);
+    assert_eq!(ask(&s, "--x-written\tset\ta\t9").status, 0);
     hang_up(conn);
-    drop(held);
     let deadline = Instant::now() + Duration::from_secs(10);
     while !served.stderr().contains("the row taken was") {
         assert!(Instant::now() < deadline, "{}", served.stderr());
         std::thread::sleep(Duration::from_millis(20));
     }
     let said = served.stderr();
-    assert!(said.contains("its key reads a\t9"), "{said}");
-    assert!(said.contains("the row taken was: a\t1"), "{said}");
-    assert!(!said.contains("it was put back"), "{said}");
-    assert_eq!(fs::read_to_string(&s).unwrap(), "a\t1\nb\t2\na\na\t9\n");
+    let brief = &said[..said.len().min(500)];
+    assert!(said.contains("its key reads a\t9"), "{brief}");
+    let taken = format!("the row taken was: a\t{big}");
+    assert!(said.contains(&taken), "{brief}");
+    assert!(!said.contains("it was put back"), "{brief}");
+    let after = format!("a\t{big}\nb\t2\na\na\t9\n");
+    assert!(fs::read_to_string(&s).unwrap() == after);
     assert_eq!(ask(&s, "get\ta").lines, ["a\t9"]);
 }
 
@@ -1917,6 +1957,70 @@ fn a_row_rewritten_in_place_before_an_append_is_answered_as_it_is_now() {
         served.signal(libc::SIGTERM);
         assert_eq!(served.wait(), 0, "{}", served.stderr());
     }
+}
+
+#[test]
+fn workers_beside_a_handler_are_never_given_the_same_row() {
+    // Two on the files, as workers go on that a stopped handler left there, and two through a
+    // handler started since: 0.2.6's took rows twice, each side deciding from what it had read.
+    let dir = tempfile::tempdir().unwrap();
+    let rows: Vec<String> = (0..600).map(|i| format!("k{i:03}")).collect();
+    let content: String = rows.iter().map(|k| format!("{k}\tv\n")).collect();
+    let s = store(dir.path(), &content);
+    let _served = Served::start(&s, &[]);
+    let mut got: Vec<String> = std::thread::scope(|scope| {
+        let (d, s) = (dir.path(), &s);
+        let on_the_files = (0..2).map(|_| {
+            scope.spawn(move || {
+                let mut got = Vec::new();
+                loop {
+                    let args = ["--x-direct", "--format", "records", "popitem", "s.tsvz"];
+                    let (code, out, err) = cli(d, &args, b"");
+                    assert!(code == 0 || code == 3, "{code} {err}");
+                    match out.split_once('\t') {
+                        Some((key, _)) => got.push(key.to_string()),
+                        None => return got,
+                    }
+                }
+            })
+        });
+        let through_it = (0..2).map(|_| {
+            scope.spawn(move || {
+                let mut client = tsvz::handler::Client::connect(s).unwrap();
+                let mut got = Vec::new();
+                while let Some(row) = client.popitem(true).unwrap() {
+                    got.push(row[0].clone());
+                    // As slow as a command, so that both sides take rows.
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                got
+            })
+        });
+        let threads: Vec<_> = on_the_files.chain(through_it).collect();
+        threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect()
+    });
+    got.sort();
+    assert_eq!(got, rows);
+}
+
+#[test]
+fn a_pop_finds_a_store_that_was_removed_missing_and_makes_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "a\t1\n");
+    let _served = Served::start(&s, &[]);
+    assert_eq!(ask(&s, "len").lines, ["1"]);
+    fs::remove_file(&s).unwrap();
+    for line in ["pop\ta", "popitem"] {
+        let r = ask(&s, line);
+        assert_eq!((r.status, r.message.as_str()), (1, "no such store"));
+        assert!(!s.exists(), "{line}");
+    }
+    // `setdefault` makes it, as `set` does (§20.2.2).
+    assert_eq!(ask(&s, "setdefault\ta\t2").lines, ["a\t2"]);
+    assert_eq!(fs::read_to_string(&s).unwrap(), "a\t2\n");
 }
 
 #[test]

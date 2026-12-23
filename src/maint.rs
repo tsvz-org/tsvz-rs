@@ -246,8 +246,20 @@ pub(crate) fn rewrite(
     recovery: Option<&Path>,
     damaged: Option<&mut Option<PathBuf>>,
 ) -> Result<Option<bool>, Error> {
-    let io = |e: io::Error| Error::io(path, e);
-    let raw: std::borrow::Cow<[u8]> = match codec {
+    let raw = stored(path, content, codec, member_size)?;
+    let file = open_to_rewrite(path)?;
+    let _guard = lock::lock(&file).map_err(|e| Error::io(path, e))?;
+    rewrite_locked(&file, path, &raw, expect, recovery, damaged)
+}
+
+/// The bytes a part holds for `content`.
+fn stored<'c>(
+    path: &Path,
+    content: &'c [u8],
+    codec: Option<Codec>,
+    member_size: u64,
+) -> Result<std::borrow::Cow<'c, [u8]>, Error> {
+    Ok(match codec {
         Some(c) if !content.is_empty() => codec::encode_members(c, content, member_size as usize)
             .ok_or_else(|| Error::UnsupportedCodec {
                 path: path.to_path_buf(),
@@ -255,18 +267,30 @@ pub(crate) fn rewrite(
             })?
             .into(),
         _ => content.into(),
-    };
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(io)?;
-    let _guard = lock::lock(&file).map_err(io)?;
-    if Stamp::of(&file.metadata().map_err(io)?) != expect || !crate::write::names(path, &file) {
+    })
+}
+
+fn open_to_rewrite(path: &Path) -> Result<File, Error> {
+    let mut options = OpenOptions::new();
+    let opened = options.read(true).write(true).open(path);
+    opened.map_err(|e| Error::io(path, e))
+}
+
+/// [`rewrite`] of the part's bytes to `raw`, through `file`, which the caller has locked.
+fn rewrite_locked(
+    file: &File,
+    path: &Path,
+    raw: &[u8],
+    expect: Stamp,
+    recovery: Option<&Path>,
+    damaged: Option<&mut Option<PathBuf>>,
+) -> Result<Option<bool>, Error> {
+    let io = |e: io::Error| Error::io(path, e);
+    if Stamp::of(&file.metadata().map_err(io)?) != expect || !crate::write::names(path, file) {
         return Ok(None);
     }
     let mut old = Vec::new();
-    (&file).read_to_end(&mut old).map_err(io)?;
+    (&*file).read_to_end(&mut old).map_err(io)?;
     if old[..] == raw[..] {
         return Ok(Some(false));
     }
@@ -276,8 +300,8 @@ pub(crate) fn rewrite(
     }
     // Reserve the space first (§19.8), so a full disk or a file-size limit refuses the rewrite
     // before any byte changes.
-    reserve(&file, raw.len() as u64).map_err(io)?;
-    replace(path, &raw, &old, recovery, |bytes| put(&file, bytes))?;
+    reserve(file, raw.len() as u64).map_err(io)?;
+    replace(path, raw, &old, recovery, |bytes| put(file, bytes))?;
     Ok(Some(true))
 }
 
@@ -1593,28 +1617,27 @@ pub(crate) enum LooseDelete {
     Nothing,
 }
 
-/// Delete `keys` from a loose file (§20.2 `delete`, and the deletion of `pop` and `popitem`),
-/// from the file's column count alone: more than one column, a key alone is a
-/// deletion, appended for each key asked, live or not, as a reader names it ([`loose::name`]: a
-/// line break or a delimiter at its end stays, a blank goes; a key no row can have names none), and only
-/// while the file is as the read found it; one column, where a key alone is a row and no line can
-/// delete, a rewrite without the lines of the keys ([`loose::WithoutPlan`]); no keyed line yet, nothing, since a key alone
-/// would set one column and be a row. The file is read only as far as its first keyed line (a
-/// compressed one to the end of the member that holds it); the whole file is read for a rewrite,
-/// at one column only. A missing file is created (§20.2.2).
+/// Delete keys from a loose file (§20.2 `delete`, and a `pop` or `popitem` in a file of one column),
+/// from the file's column count alone: more than one column, a key alone is a deletion, appended
+/// for each key asked, live or not, and only while the file is as the read found it; one column,
+/// where a key alone is a row and no line can delete, a rewrite without the lines of the keys
+/// ([`loose::WithoutPlan`]); no keyed line yet, nothing, since a key alone would set one column and
+/// be a row. The file is read only as far as its first keyed line (a compressed one to the end of
+/// the member that holds it); the whole file is read for a rewrite, at one column only. A missing
+/// file is created (§20.2.2).
+///
+/// `keys` gives the keys, as a reader names them ([`loose::name`]), at each attempt, and once more
+/// under the lock that a rewrite is made under: what a `pop` takes is what is there then.
 #[cfg(feature = "cli")]
 pub(crate) fn delete_loose(
     store: &Path,
     options: &Options,
-    keys: &[String],
+    keys: &mut dyn FnMut() -> Result<Vec<String>, Error>,
 ) -> Result<LooseDelete, Error> {
     let d = loose_delimiter(store, options)?.expect("a loose file");
-    // The names a reader names ([`loose::name`]), less the keys no row can have (its doc says
-    // which). Nothing is written for one, as for a key that is not there; for a key alone in a
-    // file of one column it would be a row.
-    let names: Vec<String> = keys.iter().filter_map(|k| loose::name(k, d)).collect();
     let mut meanwhile = "rewritten"; // what the file was being when it kept changing
     for _ in 0..ATTEMPTS {
+        let names = keys()?;
         let Some(part) = parts::list(store)?.into_iter().next() else {
             Writer::open(store)?
                 .warnings(options.warnings.clone())
@@ -1622,7 +1645,6 @@ pub(crate) fn delete_loose(
                 .append(&[])?;
             return Ok(LooseDelete::Nothing);
         };
-        let before = stamp(&part.path)?;
         let Some(seen) =
             crate::write::Seen::of(&part.path).map_err(|e| Error::io(&part.path, e))?
         else {
@@ -1656,11 +1678,11 @@ pub(crate) fn delete_loose(
             }
         };
         let one = head.one_column();
-        if one != Some(true) {
-            if one.is_none() || names.is_empty() {
-                say();
-                return Ok(LooseDelete::Nothing); // a key alone would set one column, and be a row
-            }
+        if one.is_none() || names.is_empty() {
+            say();
+            return Ok(LooseDelete::Nothing); // a key alone would set one column, and be a row
+        }
+        if one == Some(false) {
             let tombstones: Vec<crate::write::Record> = names
                 .iter()
                 .map(|key| crate::write::Record::Tombstone { key: key.clone() })
@@ -1673,7 +1695,7 @@ pub(crate) fn delete_loose(
                 .delimiter(options.delimiter)
                 .append_if_grown(&tombstones, &seen);
             match appended {
-                Ok(false) => {
+                Ok(false) | Err(Error::Missing(_)) => {
                     meanwhile = "read"; // another writer cleared or rewrote it since the read
                     continue;
                 }
@@ -1687,8 +1709,14 @@ pub(crate) fn delete_loose(
                 }
             }
         }
-        // One column: planned in a whole read, written in a second.
-        let gone: std::collections::HashSet<String> = names.iter().cloned().collect();
+        // One column: asked again, planned in a whole read and written in a second, all under the
+        // file's lock. A classic one goes with the first close of a read: it is taken again to
+        // write, and the stamp says whether another writer came between.
+        let file = open_to_rewrite(&part.path)?;
+        let lock = || lock::lock(&file).map_err(|e| Error::io(&part.path, e));
+        let held = Some(lock()?).filter(|held| !held.classic());
+        let before = stamp(&part.path)?;
+        let gone = keys()?.into_iter().collect();
         let plan = Arc::new(Mutex::new(loose::WithoutPlan::new(d, gone)));
         let s = Store::open(store, planned(options, &plan))?;
         if s.incomplete() {
@@ -1709,16 +1737,12 @@ pub(crate) fn delete_loose(
         between();
         // A damaged file is backed up by the rewrite itself, under its lock, once: an attempt that
         // loses its race to another writer makes no copy.
+        let raw = stored(&part.path, &content, part.codec, DEFAULT_MEMBER_SIZE)?;
         let mut kept = None;
-        let written = rewrite(
-            &part.path,
-            &content,
-            before,
-            part.codec,
-            DEFAULT_MEMBER_SIZE,
-            None,
-            s.damaged().then_some(&mut kept),
-        );
+        let held = held.map_or_else(lock, Ok)?;
+        let damaged = s.damaged().then_some(&mut kept);
+        let written = rewrite_locked(&file, &part.path, &raw, before, None, damaged);
+        drop(held);
         if let Some(copy) = &kept {
             tell_kept(&part.path, copy, options);
         }
@@ -1973,7 +1997,7 @@ mod tests {
         let held = lock::lock(&holder).unwrap();
         let deleting = {
             let p = p.clone();
-            std::thread::spawn(move || delete_loose(&p, &opts(), &["a".to_string()]))
+            std::thread::spawn(move || delete(&p, &opts(), "a"))
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         while lock::waiters_on(&p) == 0 {
@@ -1987,6 +2011,12 @@ mod tests {
         drop(held);
         assert_eq!(deleting.join().unwrap().unwrap(), LooseDelete::Nothing);
         assert_eq!(fs::read_to_string(&p).unwrap(), "");
+    }
+
+    /// `delete KEY` in the loose file `p`.
+    #[cfg(feature = "cli")]
+    fn delete(p: &Path, options: &Options, key: &str) -> Result<LooseDelete, Error> {
+        delete_loose(p, options, &mut || Ok(vec![key.to_string()]))
     }
 
     /// Queue what another process does at each step of the next loose delete in this thread.
@@ -2011,7 +2041,7 @@ mod tests {
             Box::new(move || fs::write(a, "a\t1\n").unwrap()),
             Box::new(move || fs::write(b, "").unwrap()),
         ]);
-        let done = delete_loose(&p, &opts(), &["k".to_string()]).unwrap();
+        let done = delete(&p, &opts(), "k").unwrap();
         assert_eq!(done, LooseDelete::Nothing);
         assert_eq!(fs::read_to_string(&p).unwrap(), "");
     }
@@ -2043,10 +2073,7 @@ mod tests {
             })),
             ..opts()
         };
-        assert_eq!(
-            delete_loose(&p, &options, &["a".to_string()]).unwrap(),
-            LooseDelete::Rewrote
-        );
+        assert_eq!(delete(&p, &options, "a").unwrap(), LooseDelete::Rewrote);
         let copies: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -2089,7 +2116,7 @@ mod tests {
             let held = lock::lock(&holder).unwrap();
             let deleting = {
                 let p = p.clone();
-                std::thread::spawn(move || delete_loose(&p, &opts(), &["a".to_string()]))
+                std::thread::spawn(move || delete(&p, &opts(), "a"))
             };
             let deadline = Instant::now() + Duration::from_secs(10);
             while lock::waiters_on(&p) == 0 {
@@ -2155,7 +2182,7 @@ mod tests {
             })
         };
         let deleted: Vec<_> = (0..500)
-            .map(|i| delete_loose(&p, &opts(), &[format!("k{i}")]))
+            .map(|i| delete(&p, &opts(), &format!("k{i}")))
             .collect();
         stop.store(true, Ordering::Relaxed);
         let appended = appender.join().unwrap();

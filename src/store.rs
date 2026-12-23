@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -620,6 +620,16 @@ impl Store {
         Ok(self)
     }
 
+    /// This read continued with `lines` as if they were appended to the last part: what a reader then
+    /// reads, whatever is written there since. The store is not refreshed after it.
+    #[cfg(feature = "cli")]
+    pub(crate) fn with_lines(mut self, lines: &[u8]) -> Store {
+        let (replay, table) = (&mut self.replay, &mut self.table);
+        Framer::resume(self.follow.offset, self.follow.line)
+            .push(lines, &mut |l| replay.line(l, table));
+        self
+    }
+
     /// Readers take no lock, and an earlier part may be rewritten in place while it is read (a
     /// scrub, §19.8): a read that finds one changed afterwards reads the store again, up to
     /// [`READS`] times, then is taken as torn ([`Store::incomplete`]).
@@ -1108,7 +1118,6 @@ impl Store {
     }
 
     /// Whether a loose file's column count is one; None before its first keyed line.
-    #[cfg(feature = "cli")]
     pub(crate) fn one_column(&self) -> Option<bool> {
         self.replay.one_column
     }
@@ -1162,6 +1171,26 @@ impl Store {
     pub(crate) fn last_look(&self) -> Option<(PathBuf, Stamp)> {
         let at = self.follow.stamps.last().copied().flatten()?;
         Some((self.parts.last()?.path.clone(), at))
+    }
+
+    /// Whether [`Store::refresh`] would take longer to read what the last part has more than to
+    /// compare what was read of it (it does from about a tenth of that on: 100 MB are read in 0.13
+    /// to 0.9 s, by the rows' length, and compared in 0.03 s), or would read the store again: not
+    /// work for the time a lock is held.
+    pub(crate) fn far_behind(&self) -> bool {
+        let read = self.follow.offset + self.follow.tail.len() as u64;
+        let last = self.parts.last().map(|p| std::fs::metadata(&p.path));
+        let Some(Ok(meta)) = last else {
+            return true;
+        };
+        self.follow.known.is_none() || meta.len().saturating_sub(read) > read / 10
+    }
+
+    /// Whether `file` is the last part as it was last read: another can have been put in its place
+    /// since `file` was opened, or a part begun after it.
+    pub(crate) fn ends_in(&self, file: &File) -> Result<bool, Error> {
+        let meta = file.metadata().map_err(|e| Error::io(&self.path, e))?;
+        Ok(self.last_look().is_some_and(|(_, at)| at.ino == meta.ino()))
     }
 
     /// Replay what was appended to the last part, whose stamp is now `stamp`; None when it changed
@@ -2461,10 +2490,26 @@ mod tests {
             ..Options::default()
         };
         let mut s = Store::open(&p, once).unwrap();
-        assert!(s.follow.known.is_none());
+        assert!(s.follow.known.is_none() && s.far_behind());
         append(&p, b"b\t2\n");
         assert_eq!(s.refresh().unwrap(), Refreshed::Reloaded);
         assert_eq!(keys(&s), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_store_is_far_behind_once_a_tenth_as_much_has_come() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(dir.path(), "s.tsvz", &b"k\tvvvvvvv\n".repeat(100));
+        let mut s = Store::open(&p, Options::default()).unwrap();
+        assert!(!s.far_behind());
+        append(&p, &b"k\tvvvvvvv\n".repeat(10));
+        assert!(!s.far_behind());
+        append(&p, b"n");
+        assert!(s.far_behind());
+        s.refresh().unwrap();
+        assert!(!s.far_behind());
+        fs::remove_file(&p).unwrap();
+        assert!(s.far_behind(), "gone");
     }
 
     #[test]

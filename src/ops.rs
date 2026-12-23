@@ -2,8 +2,7 @@
 //! handler (§21.7), so that what a handler answers is what the files give (§20.8.1).
 //!
 //! Reading operations emit into an [`Out`] and return the exit status. `pop`, `popitem` and
-//! `setdefault` only decide: they return a [`Plan`] their caller carries out, the command line
-//! with a `Writer`, the handler through its writer thread.
+//! `setdefault` only decide: they return a [`Plan`], which [`settle`] carries out for both.
 
 use std::borrow::Cow;
 use std::path::Path;
@@ -11,9 +10,11 @@ use std::path::Path;
 use crate::escape::{self, is_marker_key};
 use crate::frame::Framer;
 use crate::name::Format;
-use crate::replay::{Cells, Markers};
+use crate::replay::Cells;
 use crate::store::Row;
-use crate::write::{Record, encode_record, name_key, strippable, tombstones};
+use crate::write::{
+    Appended, Batch, Record, Writer, encode, encode_record, name_key, strippable, tombstones,
+};
 use crate::{Error, Store, WarnFn, Warning, parts};
 
 /// Where an operation's output goes: the command line's records or table, or the lines of a
@@ -153,28 +154,91 @@ pub fn parts(store: &Path, out: &mut impl Out) -> Result<i32, Error> {
     Ok(0)
 }
 
-/// What `pop`, `popitem` or `setdefault` decided, for its caller to carry out.
+/// What `pop`, `popitem` or `setdefault` decided ([`settle`] carries it out).
 #[derive(Debug)]
 pub enum Plan {
     /// Exit with this status; nothing to print or write.
     Exit(i32),
     /// Print the row (key first, then `cells`); nothing to write.
     Show { key: String, cells: Vec<String> },
-    /// Print the row, then append `records` (`pop`, `popitem`): a row that cannot be printed is
-    /// never deleted.
+    /// Append `records`, then print the row (`pop`, `popitem`). None in a loose file of one
+    /// column, where no line deletes: its lines are to be taken out.
     Take {
         key: String,
         cells: Vec<String>,
         records: Vec<Record>,
-        member_size: u64,
     },
     /// Append `record`, then print the row a reader then returns (`setdefault` of a missing key).
     Put {
         key: String,
         cells: Vec<String>,
         record: Record,
-        member_size: u64,
     },
+}
+
+impl Plan {
+    /// The records to append; none when there is nothing to write.
+    pub(crate) fn records(&self) -> &[Record] {
+        match self {
+            Plan::Exit(_) | Plan::Show { .. } => &[],
+            Plan::Take { records, .. } => records,
+            Plan::Put { record, .. } => std::slice::from_ref(record),
+        }
+    }
+}
+
+/// Carry out what `plan` decides on `store` (a `pop`, a `popitem`, a `setdefault`) as one step for
+/// every program that takes the append lock (§20.2.5): once the part is locked, what was appended
+/// since the last look is followed and `plan` asked again, and that is what is written, synced with
+/// `sync` or in a store that asks for it (§21.9). The store as it is now only says whether there
+/// is something to write: when not, it must be fresh. A store that changed in another way is read
+/// again without the lock, and one that did so again meanwhile under it; with a classic lock, which
+/// that read would drop, without it until the store held still. That read is by name, so where
+/// another file was put in the locked one's place, or a part begun after it, it begins again. What
+/// was decided last, and where its records went.
+pub(crate) fn settle(
+    store: &mut Store,
+    writer: &mut Writer,
+    sync: bool,
+    plan: &dyn Fn(&Store) -> Plan,
+) -> Result<(Plan, Option<Appended>), Error> {
+    let format = store.format();
+    let mut again = false;
+    loop {
+        let now = plan(store);
+        if now.records().is_empty() {
+            return Ok((now, None));
+        }
+        let mut settled = None;
+        let appended = writer.append_decided(&mut |lock| {
+            #[cfg(test)]
+            tests::act();
+            if store.catch_up()?.is_none() {
+                if !again || lock.classic() {
+                    return Ok(None);
+                }
+                store.reload()?;
+                if !store.ends_in(lock.file())? {
+                    return Ok(None);
+                }
+            }
+            let now = settled.insert(plan(store));
+            if now.records().is_empty() {
+                return Ok(None);
+            }
+            let markers = store.markers();
+            Ok(Some(Batch {
+                payload: encode(now.records(), format)?.into_bytes().into(),
+                member_size: markers.member_size,
+                fsync: sync || markers.write_ack == "disk",
+            }))
+        })?;
+        if let Some(plan) = settled {
+            return Ok((plan, appended));
+        }
+        store.refresh()?;
+        again = true;
+    }
 }
 
 /// Tombstones that delete exactly `key` from `store` (§9.6).
@@ -183,8 +247,10 @@ fn take(store: &Store, key: &str, cells: Vec<String>) -> Plan {
     Plan::Take {
         key: key.to_string(),
         cells,
-        records: tombstones([key], strip, store.format().delimiter),
-        member_size: store.markers().member_size,
+        records: match store.one_column() {
+            Some(true) => Vec::new(),
+            _ => tombstones([key], strip, store.format().delimiter),
+        },
     }
 }
 
@@ -215,18 +281,13 @@ pub fn popitem(store: &Store, first: bool) -> Plan {
 
 /// `setdefault KEY VALUE ...`: KEY's row when it is live; otherwise the record to append and the
 /// row a reader then returns, padded to the store's width, or, in a store with no data row yet,
-/// to the width this row sets. `store` is None when the store does not exist yet.
-pub fn setdefault(
-    store: Option<&Store>,
-    format: Format,
-    requested: &str,
-    values: &[String],
-) -> Plan {
-    if store.is_some_and(Store::incomplete) {
+/// to the width this row sets.
+pub fn setdefault(store: &Store, requested: &str, values: &[String]) -> Plan {
+    if store.incomplete() {
         return Plan::Exit(1);
     }
-    let markers = store.map_or_else(Markers::default, |s| s.markers().clone());
-    let strip = format.strict && markers.strip;
+    let markers = store.markers();
+    let strip = store.format().strict && markers.strip;
     let trim = |s: &str| {
         if strip {
             s.trim_end_matches([' ', '\t']).to_string()
@@ -234,17 +295,13 @@ pub fn setdefault(
             s.to_string()
         }
     };
-    let key = match store {
-        Some(s) => s.lookup_key(requested).into_owned(),
-        None if !format.strict => crate::loose::lookup(requested, format.delimiter).into_owned(),
-        None => name_key(requested, format.delimiter, strip, |_| false).into_owned(),
-    };
-    if let Some(row) = store.and_then(|s| s.get(&key)) {
+    let key = store.lookup_key(requested).into_owned();
+    if let Some(row) = store.get(&key) {
         let cells = row.to_vec();
         return Plan::Show { key, cells };
     }
     let written = Cells::from_values(values.iter().map(|v| trim(v)));
-    let width = store.map_or(0, Store::width);
+    let width = store.width();
     let cells = Row::new(&written, &markers.defaults, markers.fill_empty, width).to_vec();
     Plan::Put {
         key,
@@ -253,7 +310,6 @@ pub fn setdefault(
             key: requested.to_string(),
             values: values.to_vec(),
         },
-        member_size: markers.member_size,
     }
 }
 
@@ -441,6 +497,15 @@ pub fn record_line<'a>(
     buf.push('\n');
 }
 
+/// A row as a line of a handler's response, without its `\n` (§21.6.1).
+pub(crate) fn response_row(key: &str, cells: &[String]) -> String {
+    let mut line = String::new();
+    let cells = cells.iter().map(String::as_str);
+    record_line(&mut line, key, cells, PROTOCOL.delimiter, PROTOCOL.strict);
+    line.pop();
+    line
+}
+
 /// Append a `verify` or `parts` line to `buf`: fields joined by TAB, each §13-encoded, ended by
 /// `\n`. With `first_is_key` a leading `#` of the first field is written `<#>`, as a handler's
 /// output lines need (§21.6.2).
@@ -457,6 +522,8 @@ pub fn fields_line(buf: &mut String, fields: &[&str], first_is_key: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::fs;
     use std::sync::{Arc, Mutex};
 
@@ -490,11 +557,6 @@ mod tests {
             Ok(())
         }
     }
-
-    const TSVZ: Format = Format {
-        delimiter: b'\t',
-        strict: true,
-    };
 
     fn open(content: &str) -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
@@ -593,7 +655,6 @@ mod tests {
                 key,
                 cells,
                 records,
-                ..
             } => {
                 assert_eq!((key.as_str(), cells), ("a", strings(&["1"])));
                 assert_eq!(records, [Record::Tombstone { key: "a".into() }]);
@@ -616,19 +677,260 @@ mod tests {
         assert!(matches!(popitem(&stopped, false), Plan::Exit(1)));
     }
 
+    thread_local! {
+        /// What programs that take no lock do once a `settle` in this thread has taken it: one act
+        /// for each time it does.
+        static ACTS: RefCell<VecDeque<Box<dyn FnOnce()>>> = Default::default();
+    }
+
+    pub(super) fn act() {
+        let next = ACTS.with(|acts| acts.borrow_mut().pop_front());
+        if let Some(act) = next {
+            act();
+        }
+    }
+
+    fn meanwhile(acts: Vec<Box<dyn FnOnce()>>) {
+        ACTS.with(|a| *a.borrow_mut() = acts.into());
+    }
+
+    /// `text` as the file `name` holds it.
+    fn stored(name: &str, text: &str) -> Vec<u8> {
+        match crate::name::split_codec(name).1 {
+            Some(codec) => crate::codec::encode_member(codec, text.as_bytes()).unwrap(),
+            None => text.into(),
+        }
+    }
+
+    fn popped(done: (Plan, Option<Appended>)) -> (String, Appended) {
+        match done {
+            (Plan::Take { key, .. }, Some(appended)) => (key, appended),
+            other => panic!("{:?}", other.0),
+        }
+    }
+
+    fn keys_of(p: &Path) -> Vec<String> {
+        let s = Store::open(p, Options::default()).unwrap();
+        s.iter().map(|(k, _)| k.to_string()).collect()
+    }
+
+    #[test]
+    fn a_pop_takes_what_is_there_once_it_has_the_lock() {
+        // The store as it was read still has `c`, which another program took since.
+        for name in ["s.tsvz", "s.tsv", "s.tsvz.gz", "s.tsv.gz"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(name);
+            fs::write(&p, stored(name, "a\t1\nb\t2\nc\t3\n")).unwrap();
+            let mut s = Store::open(&p, Options::default()).unwrap();
+            let mut other = Writer::open(&p).unwrap();
+            other.append(&tombstones(["c"], false, b'\t')).unwrap();
+            let mut writer = Writer::open(&p).unwrap();
+            let compared = crate::store::COMPARED.with(|n| n.get());
+            let done = settle(&mut s, &mut writer, false, &|s| popitem(s, false)).unwrap();
+            assert_eq!(popped(done).0, "b", "{name}");
+            if !name.ends_with("gz") {
+                let now = crate::store::COMPARED.with(|n| n.get());
+                assert_eq!(now - compared, 1, "{name}: compared once");
+            }
+            assert_eq!(keys_of(&p), ["a"], "{name}");
+            // Nothing is written for a key that has gone, or was set, since.
+            other.append(&tombstones(["a"], false, b'\t')).unwrap();
+            let before = fs::read(&p).unwrap();
+            let (plan, none) = settle(&mut s, &mut writer, false, &|s| pop(s, "a")).unwrap();
+            assert!(matches!(plan, Plan::Exit(3)) && none.is_none(), "{name}");
+            let row = Record::from_args("d", &strings(&["theirs"]));
+            other.append(&[row]).unwrap();
+            let after = fs::read(&p).unwrap();
+            assert!(after.len() > before.len());
+            let set = |s: &Store| setdefault(s, "d", &strings(&["ours"]));
+            match settle(&mut s, &mut writer, false, &set).unwrap() {
+                (Plan::Show { cells, .. }, None) => assert_eq!(cells, ["theirs"], "{name}"),
+                (plan, _) => panic!("{name}: {plan:?}"),
+            }
+            assert_eq!(fs::read(&p).unwrap(), after, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_pop_whose_file_is_rewritten_under_its_lock_takes_a_row_that_is_there() {
+        // By programs that take no lock, one time after the other, each file as long as the one
+        // before and written within one tick of a coarse clock.
+        for name in ["s.tsvz", "s.tsv", "s.tsvz.gz"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(name);
+            fs::write(&p, stored(name, "x0\t1\n")).unwrap();
+            let mut s = Store::open(&p, Options::default()).unwrap();
+            let acts = (1..=5).map(|i| {
+                let (p, text) = (p.clone(), stored(name, &format!("x{i}\t1\n")));
+                let compressed = name.ends_with("gz");
+                Box::new(move || {
+                    fs::write(&p, text).unwrap();
+                    if compressed {
+                        // (what was read of it is not compared: only its stamp tells)
+                        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(i);
+                        let f = fs::File::open(&p).unwrap();
+                        f.set_times(fs::FileTimes::new().set_modified(at)).unwrap();
+                    }
+                }) as Box<dyn FnOnce()>
+            });
+            meanwhile(acts.collect());
+            let mut writer = Writer::open(&p).unwrap();
+            let done = settle(&mut s, &mut writer, false, &|s| popitem(s, false)).unwrap();
+            // The second time it reads the store again under the lock: beside a program that goes on
+            // so it would not end else.
+            assert_eq!(popped(done).0, "x2", "{name}");
+            assert!(keys_of(&p).is_empty(), "{name}: its deletion is there");
+        }
+    }
+
+    #[test]
+    fn a_pop_whose_file_is_replaced_as_it_waits_deletes_from_the_file_that_is_there() {
+        // `mv q.new q.tsv` over the file it has locked, at each of its tries: what it reads by name
+        // under the lock is then another file, and the deletion must not go into the old one.
+        for name in ["s.tsvz", "s.tsv", "s.tsvz.gz"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(name);
+            fs::write(&p, stored(name, "x0\t1\n")).unwrap();
+            let mut s = Store::open(&p, Options::default()).unwrap();
+            let olds: Vec<_> = (0..3).map(|i| dir.path().join(format!("old{i}"))).collect();
+            let acts = olds.iter().enumerate().map(|(i, old)| {
+                let (p, old, new) = (p.clone(), old.clone(), dir.path().join("new"));
+                let text = stored(name, &format!("x{}\t1\n", i + 1));
+                Box::new(move || {
+                    fs::write(&new, text).unwrap();
+                    fs::hard_link(&p, old).unwrap();
+                    fs::rename(new, p).unwrap();
+                }) as Box<dyn FnOnce()>
+            });
+            meanwhile(acts.collect());
+            let mut writer = Writer::open(&p).unwrap();
+            let done = settle(&mut s, &mut writer, false, &|s| popitem(s, false)).unwrap();
+            assert_eq!(popped(done).0, "x3", "{name}");
+            assert!(keys_of(&p).is_empty(), "{name}: deleted where it was read");
+            for (i, old) in olds.iter().enumerate() {
+                let was = stored(name, &format!("x{i}\t1\n"));
+                assert_eq!(fs::read(old).unwrap(), was, "{name}: old file {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pop_makes_no_store_where_its_own_was_removed_as_it_looked() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, "a\t1\n").unwrap();
+        let mut s = Store::open(&p, Options::default()).unwrap();
+        let mut writer = Writer::open(&p).unwrap();
+        let removes = |s: &Store| {
+            let _ = fs::remove_file(&p);
+            popitem(s, false)
+        };
+        let done = settle(&mut s, &mut writer, false, &removes);
+        assert!(matches!(done, Err(Error::Missing(_))));
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn a_pop_deletes_in_the_part_begun_as_it_waited() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, "a\t1\n").unwrap();
+        let mut s = Store::open(&p, Options::default()).unwrap();
+        let (one, two) = (p.with_extension("tsvz.1"), p.with_extension("tsvz.2"));
+        let (first, second) = (one.clone(), two.clone());
+        meanwhile(vec![
+            Box::new(move || fs::write(first, "b\t1\n").unwrap()),
+            Box::new(move || fs::write(second, "c\t1\n").unwrap()),
+        ]);
+        let mut writer = Writer::open(&p).unwrap();
+        let done = settle(&mut s, &mut writer, false, &|s| popitem(s, false)).unwrap();
+        let (key, appended) = popped(done);
+        assert_eq!((key.as_str(), &appended.part), ("c", &two));
+        assert_eq!(fs::read_to_string(&two).unwrap(), "c\t1\nc\n");
+        assert_eq!(fs::read_to_string(&one).unwrap(), "b\t1\n");
+        assert_eq!(fs::read_to_string(&p).unwrap(), "a\t1\n");
+    }
+
+    #[test]
+    fn a_classic_lock_is_held_from_a_pop_s_look_to_its_write() {
+        // Where a close of the part would drop it, the look opens none, and a store that must be
+        // read again is, without the lock, until it held still.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, "a\t1\nb\t1\n").unwrap();
+        let mut s = Store::open(&p, Options::default()).unwrap();
+        let _classic = crate::lock::Classic::here();
+        let locked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let rewrites = (0..4).map(|i| {
+            let (p, locked) = (p.clone(), locked.clone());
+            Box::new(move || {
+                locked.set(locked.get() + 1);
+                match i {
+                    3 => fs::OpenOptions::new()
+                        .append(true)
+                        .open(&p)
+                        .map(std::mem::forget) // (a close here would be this process's)
+                        .unwrap(),
+                    _ => fs::write(&p, format!("a\t1\nb{i}\t1\n")).unwrap(),
+                }
+            }) as Box<dyn FnOnce()>
+        });
+        meanwhile(rewrites.collect());
+        let mut writer = Writer::open(&p).unwrap();
+        let plan = |s: &Store| {
+            if locked.get() == 4 {
+                assert!(crate::lock::locked_elsewhere(&p), "held to the write");
+            }
+            popitem(s, false)
+        };
+        let done = settle(&mut s, &mut writer, false, &plan).unwrap();
+        assert_eq!((popped(done).0.as_str(), locked.get()), ("b2", 4));
+        assert_eq!(keys_of(&p), ["a"]);
+    }
+
+    #[test]
+    fn a_pop_is_synced_where_the_store_asks_for_it_as_it_is_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, "a\t1\nb\t2\nc\t3\n").unwrap();
+        let mut s = Store::open(&p, Options::default()).unwrap();
+        let mut writer = Writer::open(&p).unwrap();
+        let mut synced = |sync: bool| {
+            let done = settle(&mut s, &mut writer, sync, &|s| popitem(s, false)).unwrap();
+            popped(done).1.synced
+        };
+        assert_eq!((synced(false), synced(true)), (false, true));
+        let disk = Record::from_args("#_write_ack_#", &strings(&["disk"]));
+        Writer::open(&p).unwrap().append(&[disk]).unwrap();
+        assert!(synced(false), "a marker another program appended");
+    }
+
+    #[test]
+    fn no_line_deletes_a_row_of_a_loose_file_of_one_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsv");
+        fs::write(&p, "a\nb\n").unwrap();
+        let mut s = Store::open(&p, Options::default()).unwrap();
+        let mut writer = Writer::open(&p).unwrap();
+        let (done, none) = settle(&mut s, &mut writer, false, &|s| popitem(s, true)).unwrap();
+        assert!(none.is_none());
+        assert!(
+            matches!(done, Plan::Take { key, records, .. } if key == "a" && records.is_empty())
+        );
+        assert_eq!(fs::read_to_string(&p).unwrap(), "a\nb\n");
+    }
+
     #[test]
     fn setdefault_shows_a_live_row_or_plans_the_padded_new_one() {
         let (_d, s) = open("a\t1\t2\t3\n");
-        match setdefault(Some(&s), TSVZ, "a ", &strings(&["9"])) {
+        match setdefault(&s, "a ", &strings(&["9"])) {
             Plan::Show { key, cells } => {
                 assert_eq!((key.as_str(), cells), ("a", strings(&["1", "2", "3"])))
             }
             _ => panic!("live"),
         }
-        match setdefault(Some(&s), TSVZ, "n ", &strings(&["v "])) {
-            Plan::Put {
-                key, cells, record, ..
-            } => {
+        match setdefault(&s, "n ", &strings(&["v "])) {
+            Plan::Put { key, cells, record } => {
                 assert_eq!((key.as_str(), cells), ("n", strings(&["v", "", ""])));
                 assert_eq!(
                     record,
@@ -640,13 +942,14 @@ mod tests {
             }
             _ => panic!("missing"),
         }
-        match setdefault(None, TSVZ, "k", &strings(&["v"])) {
+        let (_d, empty) = open("");
+        match setdefault(&empty, "k", &strings(&["v"])) {
             Plan::Put { cells, .. } => assert_eq!(cells, strings(&["v"])),
-            _ => panic!("no store"),
+            _ => panic!("an empty store"),
         }
         let (_d, stopped) = open("#_on_corruption_#\tstop\na\t1\n\0\0c\t3\n");
         assert!(matches!(
-            setdefault(Some(&stopped), TSVZ, "n", &strings(&["v"])),
+            setdefault(&stopped, "n", &strings(&["v"])),
             Plan::Exit(1)
         ));
     }

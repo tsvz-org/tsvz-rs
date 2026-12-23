@@ -22,6 +22,19 @@ pub struct Guard<'f> {
     classic: Option<(u64, u64)>,
 }
 
+impl<'f> Guard<'f> {
+    /// The locked file.
+    pub(crate) fn file(&self) -> &'f File {
+        self.file
+    }
+
+    /// Whether this process loses the lock when it closes any other descriptor of the file: its
+    /// holder must then open none.
+    pub(crate) fn classic(&self) -> bool {
+        self.classic.is_some()
+    }
+}
+
 type Held = HashSet<(u64, u64)>;
 
 /// The files this process holds a classic lock on: POSIX record locks do not exclude two
@@ -99,6 +112,10 @@ const F_OFD_SETLKW: libc::c_int = 38;
 /// Lock (`on`) or unlock the whole file by its open file description: an open file description
 /// lock on Linux, `flock` elsewhere. Ok(false) when the kernel or file system has no such lock.
 fn own(file: &File, on: bool) -> io::Result<bool> {
+    #[cfg(test)]
+    if CLASSIC.with(|c| c.get()) {
+        return Ok(false);
+    }
     #[cfg(target_os = "linux")]
     {
         let (cmd, kind) = if on {
@@ -147,6 +164,32 @@ fn fcntl(fd: libc::c_int, cmd: libc::c_int, kind: libc::c_int) -> io::Result<()>
         if e.kind() != io::ErrorKind::Interrupted {
             return Err(e);
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// This thread takes classic locks only ([`Classic`]).
+    static CLASSIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, this thread finds no lock but a classic one, as on a system without the others:
+/// for tests.
+#[cfg(test)]
+pub(crate) struct Classic;
+
+#[cfg(test)]
+impl Classic {
+    pub(crate) fn here() -> Classic {
+        CLASSIC.with(|c| c.set(true));
+        Classic
+    }
+}
+
+#[cfg(test)]
+impl Drop for Classic {
+    fn drop(&mut self) {
+        CLASSIC.with(|c| c.set(false));
     }
 }
 

@@ -1,6 +1,7 @@
 //! One store's live state for its handler (§21.7–§21.9).
 //!
-//! The state follows the files: every write is appended by one writer thread and comes back
+//! The state follows the files: every write is appended by one writer thread, or while that has
+//! nothing to write by a `pop`, `popitem` or `setdefault` itself ([`ops::settle`]), and comes back
 //! through `Store::refresh`, like any other writer's (§21.1.2). A request that reads waits until
 //! every queued write is written, then refreshes, so it sees every write acknowledged before it
 //! and every record committed to the files before it (§21.8.1), and what it answers is what a
@@ -388,13 +389,6 @@ impl Out for Lines {
     }
 }
 
-/// A row as a response line.
-fn row_line(key: &str, cells: &[String]) -> String {
-    let mut out = Lines::default();
-    let _ = out.row(key, cells.iter().map(String::as_str));
-    out.0.pop().unwrap_or_default()
-}
-
 /// The record a request's KEY and VALUEs write: a marker line when the key is written as a
 /// marker key (§21.4.3), a tombstone when there are no values.
 fn record(raw: &str, key: &str, values: &[String]) -> Record {
@@ -685,7 +679,7 @@ impl Engine {
         match req.op.as_str() {
             "read" | "get" | "has" | "len" | "keys" => self.read(req),
             "set" | "append" | "delete" => self.write(req, bulk, arrived),
-            "pop" | "popitem" | "setdefault" => self.change(req, arrived, false),
+            "pop" | "popitem" | "setdefault" => self.change(req, false),
             "clear" | "scrub" => self.maintain(req.op == "clear"),
             "verify" => self.verify(),
             "parts" => self.parts(),
@@ -774,61 +768,60 @@ impl Engine {
         Engine::answer(result.map(|()| Response::status(0)), said)
     }
 
-    /// `pop`, `popitem` and `setdefault`; with `put_back`, the `setdefault` of a put-back.
-    fn change(&self, req: &Request, arrived: Instant, put_back: bool) -> Response {
+    /// `pop`, `popitem` and `setdefault`, made by this thread as one step for the programs that work
+    /// on the files too ([`ops::settle`]); with `put_back`, the `setdefault` of a put-back. The state
+    /// at hand says whether there is something to write, so that the files are compared once, under
+    /// the lock; where there is nothing, or much has come since, they are followed first.
+    fn change(&self, req: &Request, put_back: bool) -> Response {
+        let plan = |store: &Store| match req.op.as_str() {
+            "setdefault" => ops::setdefault(store, &req.args[0], &req.args[1..]),
+            "pop" => ops::pop(store, &req.args[0]),
+            _ => ops::popitem(store, req.args.first().map(String::as_str) == Some("first")),
+        };
         let (result, said) = self.locked(put_back, |st| {
-            self.fresh(st)?;
-            let plan = match (req.op.as_str(), &st.store) {
-                ("setdefault", store) => {
-                    ops::setdefault(store.as_ref(), self.format, &req.args[0], &req.args[1..])
-                }
-                (_, None) => return Ok((Response::failed(1, NO_STORE), None)),
-                ("pop", Some(store)) => ops::pop(store, &req.args[0]),
-                (_, Some(store)) => {
-                    ops::popitem(store, req.args.first().map(String::as_str) == Some("first"))
-                }
+            // Nothing is queued from here on: a write is queued under the state's mutex.
+            self.batcher.barrier();
+            let (start, written) = (Instant::now(), self.batcher.written());
+            let ready = |s: &Store| !s.far_behind() && !plan(s).records().is_empty();
+            if !st.store.as_ref().is_some_and(ready) {
+                self.follow(st)?;
+            }
+            if st.store.is_none() && req.op == "setdefault" {
+                Writer::open(&self.path)?.append(&[])?; // made as a command makes it
+                self.follow(st)?;
+            }
+            let Some(store) = &mut st.store else {
+                return Ok((Response::failed(1, NO_STORE), Vec::new()));
             };
-            Ok(match plan {
-                Plan::Exit(1) => (Response::failed(1, INCOMPLETE), None),
-                Plan::Exit(code) => (Response::status(code), None),
-                Plan::Show { key, cells } => (Engine::row(&key, &cells), None),
-                Plan::Take {
-                    key,
-                    cells,
-                    records,
-                    ..
-                } => {
-                    let queued = self.submit(st, arrived, &records, req.sync, true)?;
-                    (Engine::row(&key, &cells), queued)
-                }
-                Plan::Put {
-                    key, cells, record, ..
-                } => {
-                    // A put-back is answered, and said to be back, only once it is synced: else a
-                    // failed sync would leave the row in no file and in no log.
-                    let sync = req.sync || put_back;
-                    let queued = self.submit(st, arrived, &[record], sync, true)?;
-                    (Engine::row(&key, &cells), queued)
-                }
-            })
+            store.follow.own = self.batcher.own();
+            let writer = Writer::open(&self.path)?.warnings(self.log.clone());
+            let mut writer = writer.dirs(store.dirs);
+            // A put-back is answered, and said to be back, only once it is synced: else a failed
+            // sync would leave the row in no file and in no log.
+            let sync = req.sync || put_back;
+            let (done, appended) = ops::settle(store, &mut writer, sync, &plan)?;
+            self.seen(st, start, written);
+            let left = match appended {
+                Some(appended) => lock(&self.batcher.queue).landed(appended),
+                None => Vec::new(),
+            };
+            let response = match done {
+                Plan::Exit(1) => Response::failed(1, INCOMPLETE),
+                Plan::Exit(code) => Response::status(code),
+                Plan::Show { key, cells }
+                | Plan::Take { key, cells, .. }
+                | Plan::Put { key, cells, .. } => Response {
+                    lines: vec![ops::response_row(&key, &cells)],
+                    ..Response::status(0)
+                },
+            };
+            Ok((response, left))
         });
-        // The row is answered only once its write is made (TSVZ.py's handler).
-        let result = result.and_then(|(response, queued)| match queued {
-            Some(q) => self
-                .batcher
-                .wait(q.seq)
-                .map(|()| response)
-                .map_err(Error::Refused),
-            None => Ok(response),
+        let result = result.map(|(response, left)| {
+            self.batcher.sync_left(left);
+            response
         });
         Engine::answer(result, said)
-    }
-
-    fn row(key: &str, cells: &[String]) -> Response {
-        Response {
-            lines: vec![row_line(key, cells)],
-            ..Response::status(0)
-        }
     }
 
     fn maintain(&self, clear: bool) -> Response {
@@ -908,7 +901,7 @@ impl Engine {
     /// it and the next put-back reads it, and synced before it is answered: also once a stop has
     /// the engine refuse requests ([`Engine::refuse_requests`]); refused once it is closed.
     pub(crate) fn put_back(&self, req: &Request) -> Response {
-        self.change(req, Instant::now(), true)
+        self.change(req, true)
     }
 
     /// Make every acknowledged write durable (`stop`, §21.9.3), once the request the engine is on is
@@ -1055,6 +1048,28 @@ mod tests {
         assert_eq!(compared(&["get\tz"]), 1);
         let more: usize = (0..20).map(|_| compared(&own[..2])).sum();
         assert!(more <= 1, "{more}");
+    }
+
+    #[test]
+    fn a_pop_syncs_the_part_that_earlier_writes_went_to() {
+        // Its deletion goes to a part another program began: the writes acknowledged before it are
+        // in the part before, which gets no more, and must be on disk when a stop has answered.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, "a\t1\n").unwrap();
+        let e = engine(dir.path(), "s.tsvz");
+        assert_eq!(ask(&e, "--x-written\tset\tb\t2").status, 0);
+        assert_eq!(e.batcher.unsynced(), std::slice::from_ref(&p));
+        let next = dir.path().join("s.tsvz.1");
+        fs::write(&next, "c\t3\n").unwrap();
+        assert_eq!(ask(&e, "pop\ta").lines, ["a\t1"]);
+        assert_eq!(fs::read_to_string(&next).unwrap(), "c\t3\na\n");
+        assert_eq!(e.batcher.unsynced(), std::slice::from_ref(&next));
+        assert_eq!(lock(&e.batcher.queue).syncing, 0);
+        // A store that asks for it as the pop finds it: synced, and no longer listed.
+        append(&next, b"#_write_ack_#\tdisk\n");
+        assert_eq!(ask(&e, "pop\tb").lines, ["b\t2"]);
+        assert!(e.batcher.unsynced().is_empty());
     }
 
     #[test]

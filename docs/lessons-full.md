@@ -500,3 +500,22 @@ entries go last, in the same commit as the change:
   a late one.
 - Lesson: a reader that goes on from what it read compares all of that, or knows from its own writes under the lock that
   nobody else wrote; and a time says that nothing changed only once it is older than the clock's tick.
+
+## 2026-12-23 A pop is one step on the files too
+- Changed: `pop`, `popitem` and `setdefault`, on the files and in a handler, take the part's append lock, follow what was
+  appended since the last look, decide again, and write, all under it, as TSVZ.py 5.22's do; in a loose file of one column
+  the rows are read, chosen and taken out under the rewrite's lock. A `pop` on the files deletes its row before it prints it, and
+  puts back one that it cannot print, where 0.2.6 printed first. Through a handler, another client's request waits while a pop
+  is written. In a store that says `#_write_ack_# disk` the three are synced on the files too.
+- Why we had to change: workers that go on after a handler stops work on the files, and stay there when a handler starts
+  again. Of 7,500 rows, two on the files and two through a handler of 0.2.6 were given 569 twice; four `tsvz popitem` loops
+  222 of 1,200.
+- Original design was wrong because: it read, decided, and only then took the lock it wrote under, so what it decided was
+  of a file that others had changed since. Printing first kept the row from a kill, at the price of a row that two programs
+  hold.
+- What the lock does not answer by itself: a store read again by its name under the lock can be another file by then
+  (`mv` over it, a part begun), so the file that was read must be the one that is locked. A `setdefault` that reads its row back
+  from the file can find it taken: the answer is what the line it wrote reads as.
+- Lesson: decide under the lock you write under: look again there and decide again, where the file stands still, rather
+  than try until nothing moved; check that what you looked at is what you locked; and answer from what you decided, not
+  from a second look after the lock is gone.
