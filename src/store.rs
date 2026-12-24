@@ -869,16 +869,15 @@ impl Store {
             judge,
         };
         let mut framer = Framer::new();
-        let mut got = 0; // how many bytes were read
+        let mut got = 0; // where the part ended as it was read
         let mut known = (last && !self.options.once).then(blake3::Hasher::new);
         match part.codec {
             Some(codec) => {
                 let src = codec::Prefix {
                     src: &file,
                     len: within.unwrap_or(u64::MAX),
-                    read: 0.into(),
                 };
-                codec::read_items(codec, &src, keep, &mut |item| match item {
+                got = codec::read_items(codec, &src, keep, &mut |item| match item {
                     Item::Data(out) => framer.push(&out, &mut |l| feed.line(l)),
                     Item::CutShort { offset, out } => {
                         feed.damage();
@@ -900,7 +899,6 @@ impl Store {
                     }
                 })
                 .map_err(|e| Error::io(&part.path, e))?;
-                got = src.read.get();
             }
             None => {
                 let mut buf = vec![0u8; 1 << 20];
@@ -2546,6 +2544,35 @@ mod tests {
             let s = Store::open(&link, Options::default()).unwrap();
             assert_eq!(s.last_look().unwrap().size, held.len() as u64);
         }
+    }
+
+    #[test]
+    fn a_compressed_part_whose_end_went_back_while_it_was_read_is_read_again() {
+        // As on an SMB mount of a Linux client now and then: the first page read holds the last
+        // member, the read that decodes that member gives nothing, and nothing in the file's size
+        // and times tells afterwards.
+        let gz = |t: &[u8]| crate::codec::encode_member(Codec::Gzip, t).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let first = gz(b"a\t\xff\nb\t1\n"); // (warned of once this member is decoded)
+        let whole = [first.clone(), gz(b"b\n")].concat();
+        let p = write(dir.path(), "s.tsvz.gz", &whole);
+        let (at, old) = (p.clone(), first.len() as u64);
+        let options = Options {
+            warnings: Some(Arc::new(move |_| {
+                let part = fs::OpenOptions::new().write(true).open(&at).unwrap();
+                part.set_len(old).unwrap();
+            })),
+            ..Options::default()
+        };
+        let mut s = Store::open(&p, options).unwrap();
+        s.options.warnings = None;
+        assert!(s.get("b").is_some(), "its deletion was not read");
+        fs::write(&p, &whole).unwrap();
+        let now = Stamp::of(&fs::metadata(&p).unwrap());
+        let size = s.last_look().unwrap().size;
+        s.follow.stamps[0] = Some(Stamp { size, ..now });
+        assert_eq!(s.refresh().unwrap(), Refreshed::Reloaded);
+        assert!(s.get("b").is_none());
     }
 
     #[test]

@@ -150,6 +150,10 @@ Stores and the handler protocol need nothing, nor does the library's documented 
 - **A `#_write_ack_#` that another program writes straight to the file applies once a request that reads
   (`get`, `read`, `pop`) has come upon it**, as in TSVZ.py; the next `set` obeyed it before. One set through
   the handler (`tsvz set STORE '#_write_ack_#' disk`) applies at once, as before.
+- **A compressed store on an SMB mount of a Linux client**, where a file's size can go back for a moment
+  while the file is read: the rows after that are read at the next look. 0.2.7 took them for read, and a
+  `pop` could then be given a row that another had taken. What else can happen on such a mount is in
+  [docs/limitations.md](docs/limitations.md).
 - **A directory whose name looks like a part's no longer stops a store.** With a directory `s.tsvz.d`
   beside `s.tsvz` (`d` is a hexadecimal number) every write failed and a `read` exited 1. With a FIFO of
   such a name a read hung, and a `set` wrote its row into it, said it was done, and the row was gone. Only a
