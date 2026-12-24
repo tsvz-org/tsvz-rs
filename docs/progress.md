@@ -9,9 +9,9 @@ Open work lives here and nowhere else (RULES, "Long work: the progress file"). E
 ## Open work
 
 ### tsvz-rs 0.2.11 (after 0.2.10)
-- **Behind a `scrub` of a large `.bz2` or `.xz` store beside a busy writer, others wait for the compression:** its members could be compressed side by side. State: not started; xz's memory for each worker first. Entry: "Behind a `scrub` of a large `.bz2` or `.xz` store ...". From: the review of 0.2.10, 2026-12-24, a deferral, not asked.
-- **A `scrub` of a store of several parts can copy a healthy part and call it damaged,** where only an earlier part is. State: not started. Entry: "A `scrub` of a store of several parts can copy a healthy part and call it damaged". From: the re-review of 0.2.10, 2026-12-24, a deferral, not asked.
-- **A message that comes through a server names the store twice** (`tsvz: s.tsvz: s.tsvz: scrub skipped: ...`), and README's "Upgrading to 0.2.10" lacks a line: several scrubs at once no longer leave copies of a store that is whole. State: not started, two small ones. Where: src/cli/route.rs:240. From: the run on the Mac and the reading of the notes, 2026-12-24, not asked.
+- **Behind a `scrub` of a large `.bz2` or `.xz` store beside a busy writer, others wait for the compression:** its members could be compressed side by side. State: being built (feat/0211, 2026-12-24); xz's memory for each worker first. Entry: "Behind a `scrub` of a large `.bz2` or `.xz` store ...". From: the review of 0.2.10, 2026-12-24, a deferral, not asked.
+- **A `scrub` of a store of several parts can copy a healthy part and call it damaged,** where only an earlier part is. State: being built with it. Entry: "A `scrub` of a store of several parts can copy a healthy part and call it damaged". From: the re-review of 0.2.10, 2026-12-24, a deferral, not asked.
+- **A message that comes through a server names the store twice** (`tsvz: s.tsvz: s.tsvz: scrub skipped: ...`), and README's "Upgrading to 0.2.10" lacks a line: several scrubs at once no longer leave copies of a store that is whole. State: being built with it, two small ones. Where: src/cli/route.rs:240. From: the run on the Mac and the reading of the notes, 2026-12-24, not asked.
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited: the two of 0.2.11 above, and readers take no lock (TSVZ 5.3's read lock and gate), revisited when someone shares a file between tsvz-rs and another writer that rewrites it. The others there are known limitations, each with its approval.
