@@ -1,0 +1,9 @@
+# tsvz-rs 0.2.9: its rows
+
+As they stood in docs/progress.md at the release (2026-12-24), word for word; the row "0.2.8 on a real SMB mount" went on to 0.2.10.
+
+### tsvz-rs 0.2.9 (after 0.2.8)
+- **A file copied over a served store at the moment a write lands can cost that write,** and an append gives up after three tries where files are renamed over the store all the time. In 0.2.6 to 0.2.8. State: built on feat/029 (3bd47a6, 2026-12-24), reviewed, the edits taken (8a361d7), their re-review runs; the build found it worse than written: a write in the middle of the copy cuts lines out of the copy (321 of 400 at 5 MB with 0.2.8, none now), at the price of a wait beside a program that appends half lines without a pause. Where: `cut_torn_tail` and `append_batch` in src/write.rs: on an early end, look at the size again; nothing says why three tries. Entry: "A file copied over a served store at the moment a write lands can cost that write". From: 0.2.8's final review, 2026-12-23, a deferral, not asked.
+- **Rows shorter than a loose file's others are written as they are:** `tsvz set F.tsv x NEW` in a file of three columns; strict readers leave the row out and give the key's old one. TSVZ.py pads them from 5.24 on, in every writer, to what the file's first lines say. State: built on feat/029 (3bd47a6, 2026-12-24), reviewed, the edits taken (8a361d7), their re-review runs. From: TSVZ 5.24's build, 2026-12-23, not asked.
+- **A handler's `scrub` of a missing store answers `<path>: no such store`,** where the other requests say `no such store` alone, as the spec's 21.10.4 words it from TSVZ 5.24 on (a SHOULD: the conformance check warns). State: built on feat/029 (3bd47a6, 2026-12-24), reviewed, the edits taken (8a361d7), their re-review runs. From: TSVZ 5.24's final review, 2026-12-24, not asked.
+
