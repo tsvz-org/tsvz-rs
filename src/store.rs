@@ -299,7 +299,8 @@ pub(crate) struct Follow {
     /// nothing is compared. The handler sets it before each look, which takes it.
     pub own: Option<Stamp>,
     /// The last look came so soon after another program's write ([`Stamp::recent`]) that a later
-    /// one of the same size can have the same stamp: the next look compares, whatever that says.
+    /// one of the same size can have the same stamp, or it left its compare to the next: that one
+    /// compares, whatever the stamp says.
     pub racy: bool,
 }
 
@@ -354,9 +355,9 @@ impl Hold {
 /// How many times a store is read when an earlier part changes under the read.
 const READS: usize = 3;
 
-/// How much of what was appended is read and replayed at a time: a handler that was only written to
-/// has gigabytes to take in at its first read. Not less, as each piece asks for a compare of all that
-/// was read (0.2 s a GB) while another program goes on writing: this much is replayed in 0.09 to 0.6 s.
+/// How much of what was appended is held, and replayed, at a time: a handler that was only written to
+/// has gigabytes to take in at its first read. Little beside those, and so much that nearly every
+/// look takes one piece, which is replayed only once what was read before it is compared.
 const PIECE: u64 = 1 << 26;
 
 #[cfg(test)]
@@ -1319,7 +1320,15 @@ impl Store {
         // Now, not before the rest was read, so that a rewrite during that read shows too. An
         // append by this process cuts an unfinished line, so one is always compared.
         let own = own && held == 0 && Stamp::of(&file.metadata().map_err(io)?) == stamp;
-        if (!own || self.follow.racy) && !begins_with(file, read, &known).map_err(io)? {
+        // As far as it was read: where a read gave less than the size says, the next look goes on.
+        let size = offset + data.len() as u64;
+        // Of a look's pieces the first and the last ask for a compare, of all that was read before
+        // them. One between them leaves it to the next, or to the next look (`racy`): it would cost
+        // minutes for 10 GB while another program goes on writing.
+        let goes_on = (old.mtime, old.ctime) == (stamp.mtime, stamp.ctime);
+        let between = goes_on && read < size && size < stamp.size;
+        let compare = !own || self.follow.racy;
+        if compare && !between && !begins_with(file, read, &known).map_err(io)? {
             return Ok(None); // rewritten in place (§19.8)
         }
         let Some(new) = data.get(held..) else {
@@ -1331,10 +1340,8 @@ impl Store {
             // where one was, or is.
             return Ok(None);
         }
-        // As far as it was read: where a read gave less than the size says, the next look goes on.
-        let size = offset + data.len() as u64;
         self.follow.stamps[last] = Some(Stamp { size, ..stamp });
-        self.follow.racy = racy && !own;
+        self.follow.racy = if between { compare } else { racy && !own };
         if new.is_empty() {
             return Ok(Some(Refreshed::Unchanged));
         }
@@ -2870,6 +2877,61 @@ mod tests {
             assert_eq!((s.len(), &s.follow.tail[..]), (50, &b"torn"[..]));
             assert_eq!(s.refresh().unwrap(), Refreshed::Unchanged);
         }
+    }
+
+    #[test]
+    fn a_write_between_two_pieces_is_seen_at_the_last_by_one_more_compare() {
+        for rewrite in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = write(dir.path(), "s.tsvz", b"a\t1\n");
+            let _late = parts::RunAhead::by(5); // (no look comes right after a write)
+            let at = p.clone();
+            let options = Options {
+                // (called as the second piece is replayed)
+                warnings: Some(Arc::new(move |_| {
+                    if !rewrite {
+                        return append(&at, b"z\t1\n");
+                    }
+                    change(&at, 2, b"2");
+                    // (a coarse clock can give it the time of the write before)
+                    let f = fs::File::open(&at).unwrap();
+                    f.set_modified(std::time::UNIX_EPOCH).unwrap();
+                })),
+                ..Options::default()
+            };
+            let mut s = Store::open(&p, options).unwrap();
+            append(&p, &[&b"k\t1\n".repeat(30)[..], b"k\t\xff\n"].concat());
+            append(&p, &b"k\t2\n".repeat(200));
+            PIECES.with(|p| p.set(100));
+            let compared = COMPARED.with(|n| n.get());
+            let did = s.refresh().unwrap();
+            let compared = COMPARED.with(|n| n.get()) - compared;
+            PIECES.with(|p| p.set(PIECE));
+            assert_eq!(compared, 2, "{rewrite}");
+            let then = [Refreshed::Followed, Refreshed::Reloaded][usize::from(rewrite)];
+            assert_eq!(did, then);
+            s.refresh().unwrap();
+            let fresh = Store::open(&p, Options::default()).unwrap();
+            assert_eq!(rows(&s), rows(&fresh), "{rewrite}");
+        }
+    }
+
+    #[test]
+    fn a_compare_left_to_a_later_piece_is_made() {
+        // Where a coarse clock gave a rewrite, and the rows after it, the time of the last look.
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(dir.path(), "s.tsvz", b"a\t1\n");
+        let _late = parts::RunAhead::by(5); // (no look comes right after a write)
+        let mut s = Store::open(&p, Options::default()).unwrap();
+        change(&p, 2, b"2");
+        append(&p, &b"k\t1\n".repeat(3));
+        let now = Stamp::of(&fs::metadata(&p).unwrap());
+        s.follow.stamps[0] = Some(Stamp { size: 4, ..now });
+        PIECES.with(|p| p.set(4));
+        let did = s.refresh().unwrap();
+        PIECES.with(|p| p.set(PIECE));
+        assert_eq!(did, Refreshed::Reloaded);
+        assert_eq!(s.get("a").unwrap().to_vec(), ["2"]);
     }
 
     #[test]
