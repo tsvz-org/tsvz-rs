@@ -617,9 +617,9 @@ entries go last, in the same commit as the change:
   under the file's write lock, kept until the rewrite is done, as a `delete` in a file of one column already did. That program's next
   writes wait meanwhile, and TSVZ.py's reads of the file.
 - Why we had to change: up to three reads were made without the lock, and the file was rewritten only when nobody had written during
-  one. A `scrub` of 20 MB beside 10 rows a second gave up in 20 of 20 runs (`the store kept changing`), one of 200 MB beside a row a
-  second in 5 of 5, a `clear` of 200 MB beside 10 rows a second in 12 of 12; so did a server's, beside a program that writes to the
-  files itself. None of the same runs gives up now, and none lost a row.
+  one. A `scrub` of a `.tsvz` of 20 MB beside 10 rows a second gave up in 20 of 20 runs (`the store kept changing`), one of 200 MB beside
+  a row a second in 5 of 5, a `clear` of 200 MB beside 10 rows a second in 12 of 12; so did a server's, beside a program that writes to
+  the files itself. None of the same runs gives up now, and none lost a row.
 - Original design was wrong because: a read made again in the same way meets the same program at the same rate. A count of tries helps
   only against what happens once, and nothing said why it was three.
 - What it costs: a write that comes then waits for the read too, not for the rewrite alone: at 200 MB up to 1.9 s behind a `scrub`

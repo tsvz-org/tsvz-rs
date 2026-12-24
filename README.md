@@ -138,6 +138,23 @@ share a store: their file locks exclude each other. Where the specification leav
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
 
+## Upgrading to 0.2.10 from 0.2.9
+
+Stores and the handler protocol need nothing, nor does the library's documented API. Restart a running
+`tsvz serve` after upgrading.
+
+- **`scrub` and `clear` get through beside a program that keeps writing to the file**, with or without a
+  `tsvz serve`. 0.2.9 gave up (`the store kept changing`, exit 1) where a row came during each of three
+  reads: whenever a `.tsvz` of 20 MB got ten rows a second, or one of 200 MB a row a second, during a
+  `scrub`. Now, once a write overtook the first read, the file is read again under its lock, and other
+  programs' writes, and TSVZ.py's reads, wait until it is rewritten: at 200 MB up to 2 s for a `scrub`
+  (4 s compressed), under 1 s for a `clear`, on a fast disk. So a nightly `scrub` that always failed now
+  makes them wait. Beside a program that takes no lock (`>>`), or files moved over the store all the time,
+  both can still give up, with nothing written. A store of several parts, or one that only its server
+  writes to, never met this.
+- A write no longer keeps a CPU busy while a network mount goes on listing a part that is gone: it waits
+  10 ms before it looks again.
+
 ## Upgrading to 0.2.9 from 0.2.8
 
 Stores and the handler protocol need nothing, nor does the library's documented API. Restart a running
