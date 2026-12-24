@@ -96,9 +96,9 @@ when the command, or the handler, is killed at the wrong moment. Where one progr
 must not lose one: `get` it, use it, then `delete` it ([docs/limitations.md](docs/limitations.md)).
 
 After another program's append to a store that is not compressed, the next `get`, `pop` or other
-request that reads has the handler compare all it has read of it (30 ms for 100 MB; on an Apple
-silicon Mac 52 ms for 62 MB) before it goes on; a `set` asks for no compare, nor does a write of the
-handler's own. Let programs that append often to a big served store go through the handler.
+request that reads has the handler compare all it has read of it (100 MB in 20 ms, on an Apple silicon
+Mac in 10) before it goes on; a `set` asks for no compare, nor does a write of the handler's own. Let
+programs that append often to a big served store go through the handler.
 
 On a cifs (SMB) mount from a Linux client before 7.0, commands cannot reach `tsvz serve`: they warn
 and use the files, and `tsvz stop` fails (SIGTERM or `--x-idle-timeout` stops it). A command that
@@ -143,13 +143,16 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 Stores and the handler protocol need nothing, nor does the library's documented API. Restart a running
 `tsvz serve` after upgrading.
 
-- **Sets through `tsvz serve` are as fast again as in 0.2.6 beside a program that writes the file
-  directly.** 0.2.7 had slowed them, which its notes do not say: with a row appended directly to a 100 MB
-  store every 10 ms, one client made 24,000 sets a second with 0.2.6 and 200 with 0.2.7. With 0.2.8 it
-  makes over 100,000: a `set`, `append` or `delete` looks at no file.
+- **Beside a program that writes the file directly, sets through `tsvz serve` are fast again.** 0.2.7 had
+  slowed them, which its notes do not say: with a row appended directly to a 100 MB store every 10 ms, one
+  client made 24,000 sets a second with 0.2.6 and 200 with 0.2.7. With 0.2.8 it makes over 100,000: a
+  `set`, `append` or `delete` looks at no file.
 - **A `#_write_ack_#` that another program writes straight to the file applies once a request that reads
   (`get`, `read`, `pop`) has come upon it**, as in TSVZ.py; the next `set` obeyed it before. One set through
   the handler (`tsvz set STORE '#_write_ack_#' disk`) applies at once, as before.
+- **Gets and pops beside such a program wait less.** The compare that its writes cost them takes 20 ms for
+  100 MB (30 with 0.2.7), and on an Apple silicon Mac 10 (80): with 62 MB there and a row appended every
+  10 ms, one client got 128 gets a second, where 0.2.7 gave it 19.
 - **A compressed store on an SMB mount of a Linux client**, where a file's size can go back for a moment
   while the file is read: the rows after that are read at the next look. 0.2.7 took them for read, and a
   `pop` could then be given a row that another had taken. What else can happen on such a mount is in
@@ -169,7 +172,7 @@ Stores and the handler protocol need nothing, nor does the library's documented 
 directly, and one that workers take rows from without a server.** After another program's write the
 handler now compares all it has read of the store before it goes on, about 30 ms for 100 MB (on an Apple silicon Mac 52 ms for 62 MB); 0.2.6
 did not, and could answer with a row's old value for good. (Sets were slowed too, which this did not
-say: 0.2.8 ends that, above.) With a row appended directly to a 100 MB
+say: 0.2.8 ends that, and compares faster, above.) With a row appended directly to a 100 MB
 store every 10 ms, a client that pauses 2 ms after each answer got 20 to
 30 gets or pops a second (0.2.6: over 400), and an append could wait 80 ms (3 ms); with a row a second,
 nearly as many as before. Four `tsvz popitem` workers with 20 ms of work a row took 20 to 28 rows a

@@ -60,8 +60,8 @@ pub struct Options {
     /// compressed file's member is still decoded to its check before its lines are used (§16.6), a
     /// few MiB at a time when it passes the check.
     pub(crate) head: Option<u64>,
-    /// The store is read once: the digest a [`Store::refresh`] compares ([`Follow::known`]) is not
-    /// taken (of 100 MB in 16 to 22 ms, where a `get` takes 60).
+    /// The store is read once: what a [`Store::refresh`] compares ([`Follow::known`]) is not taken
+    /// (of 100 MB in 5 to 13 ms, where a `get` takes 60).
     pub(crate) once: bool,
 }
 
@@ -251,6 +251,33 @@ impl Sink for Table {
     }
 }
 
+/// Tells the bytes read of a part from others of the same length: both CRCs of §15. Their
+/// polynomials have no factor in common, so the two together are one check of 64 bits: it sees every
+/// change of up to 64 bits in a row, and misses about one in 2^64 of the others. Unlike a digest it can
+/// be met on purpose, which gains nothing for one who can write the file. It takes 9 ms for 100 MB on
+/// an Apple M4 and 18 on x86-64, the read included, where BLAKE3 (in Rust alone) takes 81 and 27,
+/// and SHA-256 39 and 46, three times that on an x86-64 without the instructions for it (measured
+/// 2026-12-23).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Known {
+    crc32: crc32fast::Hasher,
+    crc32c: u32,
+}
+
+impl Known {
+    fn update(&mut self, data: &[u8]) {
+        // (a piece at a time through both, so that the second finds it in the processor's first cache)
+        for piece in data.chunks(1 << 14) {
+            self.crc32.update(piece);
+            self.crc32c = crc32c::crc32c_append(self.crc32c, piece);
+        }
+    }
+
+    fn value(&self) -> (u32, u32) {
+        (self.crc32.clone().finalize(), self.crc32c)
+    }
+}
+
 /// What `refresh` (Task 16) needs to follow the files.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Follow {
@@ -264,10 +291,10 @@ pub(crate) struct Follow {
     pub line: u64,
     /// The bytes read after `offset`.
     pub tail: Vec<u8>,
-    /// The digest of all that was read of the last part, `tail` too (plain parts only): nothing
-    /// less tells an append from a rewrite in place that was appended to since. None where it was
-    /// not taken ([`Options::once`]).
-    pub known: Option<blake3::Hasher>,
+    /// What tells all that was read of the last part, `tail` too (plain parts only): nothing less
+    /// tells an append from a rewrite in place that was appended to since. None where it was not
+    /// taken ([`Options::once`]).
+    pub known: Option<Known>,
     /// The last part's stamp while only its reader's own appends came since the last look: then
     /// nothing is compared. The handler sets it before each look, which takes it.
     pub own: Option<Stamp>,
@@ -538,11 +565,11 @@ impl Feed<'_> {
     }
 }
 
-/// Whether `file` begins with the `len` bytes that `known` is the digest of.
-fn begins_with(file: &File, len: u64, known: &blake3::Hasher) -> std::io::Result<bool> {
+/// Whether `file` begins with the `len` bytes that `known` was taken of.
+fn begins_with(file: &File, len: u64, known: &Known) -> std::io::Result<bool> {
     #[cfg(test)]
     COMPARED.with(|n| n.set(n.get() + 1));
-    let mut digest = blake3::Hasher::new();
+    let mut now = Known::default();
     let mut buf = vec![0u8; len.min(1 << 20) as usize];
     let mut at = 0;
     while at < len {
@@ -550,14 +577,14 @@ fn begins_with(file: &File, len: u64, known: &blake3::Hasher) -> std::io::Result
         match file.read_at(&mut buf[..want], at) {
             Ok(0) => return Ok(false),
             Ok(n) => {
-                digest.update(&buf[..n]);
+                now.update(&buf[..n]);
                 at += n as u64;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
     }
-    Ok(digest.finalize() == known.finalize())
+    Ok(now.value() == known.value())
 }
 
 /// A store read from its files. It keeps its last part open, to follow what is appended to it
@@ -870,7 +897,7 @@ impl Store {
         };
         let mut framer = Framer::new();
         let mut got = 0; // where the part ended as it was read
-        let mut known = (last && !self.options.once).then(blake3::Hasher::new);
+        let mut known = (last && !self.options.once).then(Known::default);
         match part.codec {
             Some(codec) => {
                 let src = codec::Prefix {
@@ -1153,7 +1180,7 @@ impl Store {
     /// to the last part since the last read; read the whole store again when anything else
     /// changed — the part list, an earlier part, a compressed last part, a stopped read, or an
     /// in-place rewrite (the last part no longer begins with the bytes read of it, which are all
-    /// compared: about 0.3 s a GB).
+    /// compared: about 0.2 s a GB).
     pub fn refresh(&mut self) -> Result<Refreshed, Error> {
         match self.catch_up(None)? {
             Some(done) => Ok(done),
@@ -1200,7 +1227,7 @@ impl Store {
 
     /// Whether [`Store::refresh`] would take longer to read what the last part has more than to
     /// compare what was read of it (it does from about a tenth of that on: 100 MB are read in 0.13
-    /// to 0.9 s, by the rows' length, and compared in 0.03 s), or would read the store again: not
+    /// to 0.9 s, by the rows' length, and compared in 0.02 s), or would read the store again: not
     /// work for the time a lock is held.
     pub(crate) fn far_behind(&self) -> bool {
         let read = self.follow.offset + self.follow.tail.len() as u64;
@@ -2447,6 +2474,29 @@ mod tests {
     }
 
     #[test]
+    fn what_is_known_of_a_part_is_both_crcs_of_it() {
+        let known = |pieces: &[&[u8]]| {
+            let mut known = Known::default();
+            pieces.iter().for_each(|piece| known.update(piece));
+            known.value()
+        };
+        assert_eq!(known(&[b"123456789"]), (0xcbf4_3926, 0xe306_9283));
+        let long = b"k\tvalue\n".repeat(5000); // (more than `update` takes at a time)
+        let parts = [&long[..7], &long[7..20_000], &long[20_000..]];
+        assert_eq!(known(&parts), known(&[&long]));
+        // Two values of one CRC-32: the other CRC tells them apart.
+        let (old, new) = (&b"plumless"[..], &b"buckeroo"[..]);
+        assert_eq!(crc32fast::hash(old), crc32fast::hash(new));
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(dir.path(), "s.tsvz", &[b"a\t", old, b"\n"].concat());
+        let mut s = Store::open(&p, Options::default()).unwrap();
+        change(&p, 2, new);
+        append(&p, b"b\t1\n");
+        assert_eq!(s.refresh().unwrap(), Refreshed::Reloaded);
+        assert_eq!(s.get("a").unwrap().to_vec(), ["buckeroo"]);
+    }
+
+    #[test]
     fn a_rewrite_that_leaves_the_file_s_stamp_is_seen() {
         // Before Linux 6.13 the writes of up to 10 ms share one time: a stamp taken that soon after
         // a write does not say that no other followed it, nor does an own append that found it so.
@@ -2742,7 +2792,7 @@ mod tests {
                 let at = format!("{name}, round {round}, step {step}: {did:?}");
                 assert_eq!(rows(&s), rows(&fresh), "{at}");
                 let known = |s: &Store| {
-                    let known = s.follow.known.as_ref().map(blake3::Hasher::finalize);
+                    let known = s.follow.known.as_ref().map(Known::value);
                     (known, s.follow.offset, s.follow.line, s.follow.tail.clone())
                 };
                 assert_eq!(known(&s), known(&fresh), "{at}");
