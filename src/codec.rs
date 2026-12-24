@@ -530,8 +530,6 @@ impl Source for std::fs::File {
 pub(crate) struct Prefix<'a, S: ?Sized> {
     pub(crate) src: &'a S,
     pub(crate) len: u64,
-    /// How far `src` was read.
-    pub(crate) read: std::cell::Cell<u64>,
 }
 
 impl<S: Source + ?Sized> Source for Prefix<'_, S> {
@@ -541,9 +539,7 @@ impl<S: Source + ?Sized> Source for Prefix<'_, S> {
         if n == 0 {
             return Ok(0);
         }
-        let n = self.src.read_at(&mut buf[..n], offset)?;
-        self.read.set(self.read.get().max(offset + n as u64));
-        Ok(n)
+        self.src.read_at(&mut buf[..n], offset)
     }
 }
 
@@ -568,12 +564,15 @@ enum Verdict {
 /// less than three times `keep` whatever the member's size or ratio (a decoder is given room for
 /// `keep` more at a time, and fills what its buffer has spare, which `keep` bounds). Only a
 /// damaged member's bytes, which run to the next member start (rule 2), are held whole.
+/// Returns where the part ended as it was read: the offset at which a read gave nothing
+/// (meaningless once `each` stopped). A page read before can have reached past it, where a file
+/// system shows a size and then an older one for a moment (an SMB mount).
 pub(crate) fn read_items<S: Source + ?Sized>(
     codec: Codec,
     src: &S,
     keep: usize,
     each: &mut dyn FnMut(Item<'_>) -> bool,
-) -> io::Result<()> {
+) -> io::Result<u64> {
     let mut page = vec![0u8; PAGE];
     let mut buf = Vec::new();
     let mut pos = 0u64;
@@ -582,18 +581,18 @@ pub(crate) fn read_items<S: Source + ?Sized>(
             pos = past_zeros(src, pos, &mut page)?; // padding before a member
         }
         let verdict = match judge(codec, src, pos, keep, &mut page, &mut buf)? {
-            None => return Ok(()), // the part ends here
+            None => return Ok(pos), // the part ends here
             Some(v) => v,
         };
         if let Verdict::Complete(len, kept) = verdict {
             if kept {
                 if !each(Item::Data(Cow::Borrowed(&buf))) {
-                    return Ok(());
+                    return Ok(pos);
                 }
             } else {
                 match redecode(codec, src, pos, len, keep, &mut page, &mut buf, each)? {
                     Redone::Whole => {}
-                    Redone::Stopped => return Ok(()),
+                    Redone::Stopped => return Ok(pos),
                     // The bytes ended sooner than they did a moment ago (a failed batch cut back
                     // from the active part, which a reader holds no lock against): what was given
                     // is what is left of the member, and its unfinished line goes.
@@ -603,7 +602,7 @@ pub(crate) fn read_items<S: Source + ?Sized>(
                             out: Cow::Borrowed(&[]),
                         };
                         if !each(cut) || !each(Item::Break) {
-                            return Ok(());
+                            return Ok(pos);
                         }
                     }
                 }
@@ -611,19 +610,25 @@ pub(crate) fn read_items<S: Source + ?Sized>(
             pos += len.max(1);
             continue;
         }
-        // A damaged member's bytes run to the next member start, complete or not (rule 2).
-        let following = find_magic(src, pos + 1, codec.magic(), &mut page)?;
+        // A damaged member's bytes run to the next member start, complete or not (rule 2), which is
+        // looked for in the bytes as they are read, once: a second read could give more of the part.
+        let magic = codec.magic();
         let mut region = Vec::new();
-        let end = following.unwrap_or(u64::MAX);
-        let mut at = pos;
-        while at < end {
-            let want = PAGE.min((end - at).try_into().unwrap_or(PAGE));
-            let n = src.read_at(&mut page[..want], at)?;
+        let (mut at, mut following) = (pos, None);
+        while following.is_none() {
+            let n = src.read_at(&mut page, at)?;
             if n == 0 {
                 break;
             }
+            // (past the member's own start, and from where one that ends in this page can begin)
+            let from = region.len().saturating_sub(magic.len() - 1).max(1);
             region.extend_from_slice(&page[..n]);
             at += n as u64;
+            let rest = region.get(from..).unwrap_or_default();
+            if let Some(i) = memchr::memmem::find(rest, magic) {
+                region.truncate(from + i);
+                following = Some(pos + (from + i) as u64);
+            }
         }
         if codec == Codec::Gzip {
             region.truncate(gzip_keep(&region));
@@ -640,16 +645,16 @@ pub(crate) fn read_items<S: Source + ?Sized>(
             },
         };
         if !each(item) {
-            return Ok(());
+            return Ok(pos);
         }
         // The member's unfinished last line goes with it (a break after it, where another member
         // follows or not).
         if !each(Item::Break) {
-            return Ok(());
+            return Ok(pos);
         }
         match following {
             Some(next) => pos = next,
-            None => return Ok(()),
+            None => return Ok(at),
         }
     }
 }
@@ -781,27 +786,6 @@ fn redecode<S: Source + ?Sized>(
         at += n as u64;
     }
     Ok(if len == 0 { Redone::Whole } else { Redone::Cut })
-}
-
-/// Where `magic` next begins at or after `from`, read a page at a time.
-fn find_magic<S: Source + ?Sized>(
-    src: &S,
-    from: u64,
-    magic: &[u8],
-    page: &mut [u8],
-) -> io::Result<Option<u64>> {
-    let overlap = magic.len() - 1;
-    let mut at = from;
-    loop {
-        let n = src.read_at(page, at)?;
-        if let Some(i) = memchr::memmem::find(&page[..n], magic) {
-            return Ok(Some(at + i as u64));
-        }
-        if n <= overlap {
-            return Ok(None);
-        }
-        at += (n - overlap) as u64;
-    }
 }
 
 /// A compressed part's bytes as items for the framer (§16.6), one at a time: `each` gets every
@@ -1150,11 +1134,83 @@ mod tests {
                 let src = Prefix {
                     src: &part[..],
                     len: u64::MAX,
-                    read: 0.into(),
                 };
-                read_items(codec, &src, usize::MAX, &mut |_| true).unwrap();
-                assert_eq!(src.read.get(), part.len() as u64, "{codec:?}");
+                let end = read_items(codec, &src, usize::MAX, &mut |_| true).unwrap();
+                assert_eq!(end, part.len() as u64, "{codec:?}");
             }
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_part_is_where_its_last_read_gave_nothing_not_the_furthest_any_gave() {
+        // On an SMB mount of a Linux client a file's size goes back for a moment: a page read from
+        // its start holds the last member, and the read that decodes that member gives nothing. A
+        // stamp up to where the first reached would never have the rows after it read.
+        struct Back<'a>(&'a [u8], usize);
+        impl Source for Back<'_> {
+            fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+                let end = if offset == 0 { self.0.len() } else { self.1 };
+                self.0[..end].read_at(buf, offset)
+            }
+        }
+        for codec in codecs() {
+            let first = fixture(codec, b"a\t1\n");
+            let part = [first.clone(), fixture(codec, b"a\n")].concat();
+            let mut got = Vec::new();
+            let end = read_items(codec, &Back(&part, first.len()), usize::MAX, &mut |item| {
+                got.push(item.into_owned());
+                true
+            });
+            assert_eq!(got, [Item::Data(b"a\t1\n".to_vec().into())], "{codec:?}");
+            assert_eq!(end.unwrap(), first.len() as u64, "{codec:?}");
+        }
+    }
+
+    #[test]
+    fn a_part_whose_size_goes_back_during_any_read_is_never_said_to_be_read_whole() {
+        // The reads numbered `from` to `to` see the part as it was before its last three members
+        // came, the first of them longer than a page: whenever that is, the end said is the part's
+        // own only where the last member was given.
+        struct Flicker<'a> {
+            data: &'a [u8],
+            old: usize,
+            reads: std::cell::Cell<usize>,
+            during: std::ops::Range<usize>,
+        }
+        impl Source for Flicker<'_> {
+            fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+                let nth = self.reads.replace(self.reads.get() + 1);
+                let back = self.during.contains(&nth);
+                self.data[..if back { self.old } else { self.data.len() }].read_at(buf, offset)
+            }
+        }
+        for codec in codecs() {
+            let first = fixture(codec, b"a\t1\n");
+            let big = fixture(codec, &noise(8_000));
+            assert!(big.len() > PAGE, "{codec:?}");
+            let (next, last) = (fixture(codec, b"z\t1\n"), fixture(codec, b"a\n"));
+            let part = [first.clone(), big, next, last].concat();
+            let mut whole = 0;
+            for from in 0..16 {
+                for to in from..16 {
+                    let src = Flicker {
+                        data: &part,
+                        old: first.len(),
+                        reads: 0.into(),
+                        during: from..to,
+                    };
+                    let mut given = false;
+                    let end = read_items(codec, &src, usize::MAX, &mut |item| {
+                        given = item == Item::Data(b"a\n".to_vec().into());
+                        true
+                    });
+                    if end.unwrap() == part.len() as u64 {
+                        assert!(given, "{codec:?}, {from}..{to}");
+                        whole += 1;
+                    }
+                }
+            }
+            assert!(whole >= 16, "{codec:?}: {whole}"); // (those that saw no older size at least)
         }
     }
 

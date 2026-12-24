@@ -1,7 +1,7 @@
 //! A store's parts in replay order (§17).
 
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use crate::Error;
@@ -53,9 +53,11 @@ impl Stamp {
 
 /// The parts of the store at `store`, in replay order (§17.3): the unnumbered file when it
 /// exists, then the numbered parts `<store-without-codec>.<ordinal>[.<codec>]` by ordinal
-/// value. `.rotated` parts and unknown codec suffixes are skipped (§19.5). A missing
-/// directory gives no parts; a store path that is a directory, or a directory that cannot be
-/// listed, or cannot be entered and lists no numbered part, is an error.
+/// value. `.rotated` parts and unknown codec suffixes are skipped (§19.5), and so is what is no
+/// file (§17.2), such as a directory, at a numbered name or the store's own; a numbered link that
+/// leads nowhere is a part. A missing directory gives no parts. It is an error where no numbered
+/// part is listed and the store path is a directory, a FIFO or a socket, or cannot be looked at;
+/// and where the parts' directory cannot be listed.
 pub fn list(store: &Path) -> Result<Vec<Part>, Error> {
     list_linked(store).map(|(parts, _)| parts)
 }
@@ -71,19 +73,10 @@ pub(crate) fn list_linked(store: &Path) -> Result<(Vec<Part>, bool), Error> {
         .to_str()
         .ok_or_else(|| Error::BadPath(store.to_path_buf()))?;
     let (base, codec) = name::split_codec(text);
-    // Whether the named file is there. A look that fails otherwise (in a directory one may not
-    // enter) says nothing of it.
-    let named = match std::fs::metadata(store) {
-        Ok(meta) if meta.is_dir() => {
-            return Err(Error::io(store, ErrorKind::IsADirectory.into()));
-        }
-        Ok(meta) => Ok(meta.is_file()),
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(false),
-        Err(e) => Err(Error::io(store, e)),
-    };
+    let named = std::fs::metadata(store);
     if name::format_of(store).is_some_and(|f| !f.strict) {
         // A loose file is one file (§20.2.4): numbered siblings such as rotated logs are not parts.
-        let parts = if named? {
+        let parts = if is_part0(store, named, true)? {
             vec![Part {
                 path: store.to_path_buf(),
                 ordinal: None,
@@ -126,6 +119,17 @@ pub(crate) fn list_linked(store: &Path) -> Result<(Vec<Part>, bool), Error> {
             if n.rotated {
                 continue;
             }
+            // Only a file is a part (§17.2), not a directory or a FIFO of such a name. A link whose
+            // target cannot be looked at is one that cannot be read.
+            let kind = match entry.file_type() {
+                Ok(link) if link.is_symlink() => {
+                    std::fs::metadata(entry.path()).map(|m| m.file_type())
+                }
+                kind => kind,
+            };
+            if kind.is_ok_and(|k| !k.is_file()) {
+                continue;
+            }
             numbered.push((name::ordinal_key(&n.ordinal), entry_name.to_string(), n));
         }
     }
@@ -135,14 +139,7 @@ pub(crate) fn list_linked(store: &Path) -> Result<(Vec<Part>, bool), Error> {
         Ok(meta) => meta.file_type().is_symlink(),
         Err(e) => e.kind() != ErrorKind::NotFound,
     };
-    let part0 = match named {
-        Ok(there) => there,
-        Err(e) if numbered.is_empty() => return Err(e),
-        // Listed beside other parts: a read that cannot open it is incomplete, and appends go to
-        // the last part.
-        Err(_) => true,
-    };
-    if part0 {
+    if is_part0(store, named, numbered.is_empty())? {
         parts.push(Part {
             path: store.to_path_buf(),
             ordinal: None,
@@ -161,6 +158,34 @@ pub(crate) fn list_linked(store: &Path) -> Result<(Vec<Part>, bool), Error> {
         });
     }
     Ok((parts, linked))
+}
+
+/// Whether the store's own, unnumbered name is a part, from the look `named` at what is there, a
+/// link followed; `alone`: no numbered part is beside it. Only a file is one (§17.2). A directory,
+/// a FIFO or a socket can be no store either: alone it is the error, and it is never opened (a
+/// FIFO's open may wait, or take a row that is then in no file). A device, such as /dev/null, is no
+/// part and is written to all the same. A look that fails (in a directory one may not enter) says
+/// nothing of what is there.
+fn is_part0(
+    store: &Path,
+    named: std::io::Result<std::fs::Metadata>,
+    alone: bool,
+) -> Result<bool, Error> {
+    let why = match named {
+        Ok(meta) if alone && meta.is_dir() => ErrorKind::IsADirectory.into(),
+        Ok(meta) if alone && (meta.file_type().is_fifo() || meta.file_type().is_socket()) => {
+            std::io::Error::other("not a regular file")
+        }
+        Ok(meta) => return Ok(meta.is_file()),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(false);
+        }
+        Err(e) if alone => e,
+        // Listed beside other parts: a read that cannot open it is incomplete, and appends go to
+        // the last part.
+        Err(_) => return Ok(true),
+    };
+    Err(Error::io(store, why))
 }
 
 /// The part appends go to: the store's last part in replay order, or the store path itself
@@ -739,6 +764,78 @@ mod tests {
     fn relative_store_path_keeps_relative_part_paths() {
         let parts = list(std::path::Path::new("no-such-dir-xyz/s.tsvz")).unwrap();
         assert!(parts.is_empty());
+    }
+
+    #[test]
+    fn only_a_file_or_a_link_to_one_is_a_part() {
+        use std::os::unix::fs::symlink;
+        // `s.tsvz.d` beside `s.tsvz`: every write went to the directory, and a FIFO took them.
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        fs::write(at("s.tsvz"), "a\t1\n").unwrap();
+        fs::write(at("far"), "b\t2\n").unwrap();
+        fs::create_dir(at("s.tsvz.d")).unwrap();
+        symlink(dir.path(), at("s.tsvz.e")).unwrap();
+        let fifo = std::ffi::CString::new(at("s.tsvz.f").to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(names(&list(&at("s.tsvz")).unwrap()), ["s.tsvz"]);
+        // A link counts as what it points to; one to nothing is a part that cannot be read.
+        symlink("far", at("s.tsvz.1")).unwrap();
+        symlink("gone", at("s.tsvz.2")).unwrap();
+        assert_eq!(
+            names(&list(&at("s.tsvz")).unwrap()),
+            ["s.tsvz", "s.tsvz.1", "s.tsvz.2"]
+        );
+    }
+
+    #[test]
+    fn the_stores_own_name_is_part_0_only_where_a_file_is() {
+        use std::os::unix::fs::symlink;
+        // A directory `s.tsvz` beside `s.tsvz.1` made every operation fail; a FIFO alone took a
+        // `set`'s row, which was then in no file.
+        let make = |kind: &str, at: &Path| match kind {
+            "dir" => fs::create_dir(at).unwrap(),
+            "socket" => drop(std::os::unix::net::UnixListener::bind(at).unwrap()),
+            _ => {
+                let c = std::ffi::CString::new(at.as_os_str().as_encoded_bytes()).unwrap();
+                // SAFETY: mkfifo reads the NUL-terminated path.
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            }
+        };
+        for (kind, why) in [
+            ("dir", "is a directory"),
+            ("fifo", "not a regular file"),
+            ("socket", "not a regular file"),
+        ] {
+            for (name, linked) in [("s.tsvz", false), ("s.tsvz", true), ("s.tsv", false)] {
+                let dir = tempfile::tempdir().unwrap();
+                let store = dir.path().join(name);
+                if linked {
+                    make(kind, &dir.path().join("t"));
+                    symlink("t", &store).unwrap();
+                } else {
+                    make(kind, &store);
+                }
+                // Alone, it is no store, and says why.
+                let err = list(&store).unwrap_err().to_string();
+                assert!(err.contains(why), "{kind} {name} {linked}: {err}");
+                fs::write(dir.path().join(format!("{name}.1")), "b\t2\n").unwrap();
+                if name == "s.tsvz" {
+                    let parts = list(&store).unwrap();
+                    assert_eq!(names(&parts), ["s.tsvz.1"], "{kind} {linked}");
+                    assert_eq!(active(&store).unwrap(), parts[0]);
+                } else {
+                    // A loose file's numbered siblings are not its parts (§20.2.4).
+                    assert!(list(&store).is_err(), "{kind}");
+                }
+            }
+        }
+        // A device, such as /dev/null, is no part either, and is written to as it was.
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("s.tsvz");
+        symlink("/dev/null", &store).unwrap();
+        assert!(list(&store).unwrap().is_empty());
     }
 
     #[test]

@@ -529,3 +529,35 @@ entries go last, in the same commit as the change:
 - Lesson: decide under the lock you write under: look again there and decide again, where the file stands still, rather
   than try until nothing moved; check that what you looked at is what you locked; and answer from what you decided, not
   from a second look after the lock is gone.
+
+## 2026-12-23 Only a file is a part
+- Changed: a name with a part's form (`s.tsvz.d`) is a part only where a regular file is there, or a symbolic link to one, as the
+  specification's §17.2 says since TSVZ 5.23. A look that fails leaves it a part, which cannot be read.
+- Why we had to change: a directory `s.tsvz.d` beside `s.tsvz` was the store's last part: every write failed there and a read
+  exited 1. A FIFO of such a name hung a read, and a `set` wrote its row into it and exited 0: the row was in
+  no file.
+- Original design was wrong because: any hexadecimal number is an ordinal, and so are names that people give (`d`, `bad`,
+  `2026`); the name alone was taken for proof that a part is there.
+- A link that leads nowhere stays a part: left out, a store with a part on a disk that is not mounted would read as whole,
+  without that part's rows, and without a word.
+- What it costs: nothing for most file systems, whose listing says what each name is; one look for a link.
+- At the store's own name too: a directory `s.tsvz` beside `s.tsvz.1` failed every operation, and a `set` into a
+  FIFO `s.tsvz` with no numbered part exited 0 with its row in no file. There the path was taken for the store's before
+  anyone asked what stands at it. One function says it now, for every operation, before the path is opened.
+- Lesson: a name is not enough to take a thing for a store's: look at what it is, and let a look that fails keep it.
+
+## 2026-12-23 A `set` looks at no file
+- Changed: a handler answers a `set`, `append` or `delete` from the state it holds. A `#_write_ack_#` or `#_member_size_#` that
+  another program writes straight to the file applies once a request that reads has come upon it, as in TSVZ.py; before, the next
+  `set` obeyed it. One set through the handler applies at once, as before.
+- Why we had to change: each `set` asked the system for every part's stamp, and since 0.2.7 a write of another program found so had
+  all that was read of the store compared: with a row appended directly to a 100 MB store every 10 ms, one client made 200
+  sets a second, where 0.2.6 made 24,000. And the first findings of two of 0.2.7's three review rounds were in that look: the
+  handler's own batch under way taken for another program's, then `set`s that waited for another client's sync.
+- Original design was wrong because: a `set` needs nothing of the files but two advisory markers (§12.4.3), and to have them
+  exact it made the look that a read makes. Each guard that made the look cheaper (one look for the requests that waited
+  together, the stamp of its own appends, a batch under way that is not judged) was a state more to get wrong.
+- What stays: the handler follows the files past a `#_write_ack_#` that it queued itself, as its batch may have failed, and where
+  it holds no state (the store was missing at the last read), as an empty state would relax a store that says `disk`.
+- Lesson: a request that needs nothing of a shared thing asks nothing of it: to have an advisory value exact at every request is
+  paid by every request, and each guard that makes the look cheaper is a state that can be wrong.

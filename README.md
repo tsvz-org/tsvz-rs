@@ -95,9 +95,10 @@ put back, or, where it cannot be, printed on standard error, and the command exi
 when the command, or the handler, is killed at the wrong moment. Where one program takes the rows and
 must not lose one: `get` it, use it, then `delete` it ([docs/limitations.md](docs/limitations.md)).
 
-After another program's append to a store that is not compressed, the handler compares all it has
-read of it (30 ms for 100 MB; on an Apple silicon Mac 52 ms for 62 MB) before it goes on; after its own it compares nothing. Let programs that
-append often to a big served store go through the handler.
+After another program's append to a store that is not compressed, the next `get`, `pop` or other
+request that reads has the handler compare all it has read of it (100 MB in 20 ms, on an Apple silicon
+Mac in 10) before it goes on; a `set`, `append` or `delete` asks for none, and the handler's own
+writes bring none. Let programs that append often to a big served store go through the handler.
 
 On a cifs (SMB) mount from a Linux client before 7.0, commands cannot reach `tsvz serve`: they warn
 and use the files, and `tsvz stop` fails (SIGTERM or `--x-idle-timeout` stops it). A command that
@@ -120,10 +121,10 @@ for (key, row) in store.iter() {
 
 Appends take the same kind of file lock as TSVZ.py (an open-file-description lock on Linux,
 `flock` on macOS), and the two exclude each other. Where the system refuses it (Linux before
-3.15, or a file system without it), it is a classic POSIX lock, which a multi-threaded process
-(`tsvz serve`, or a program that reads while it appends) loses for a moment when one thread
-closes another descriptor of the file: a record it or a TSVZ.py writer appends then could be
-lost ([docs/limitations.md](docs/limitations.md)).
+3.15, or a file system without it), it is a classic POSIX lock, which a program that reads in one
+thread while it appends in another loses for a moment when it closes another descriptor of the file:
+a record it or a TSVZ.py writer appends then could be lost
+([docs/limitations.md](docs/limitations.md)).
 
 Build without the command line and C libraries with
 `default-features = false, features = ["bzip2"]` (gzip and all digests are always in).
@@ -137,6 +138,38 @@ share a store: their file locks exclude each other. Where the specification leav
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
 
+## Upgrading to 0.2.8 from 0.2.7
+
+Stores and the handler protocol need nothing, nor does the library's documented API. Restart a running
+`tsvz serve` after upgrading.
+
+- **A `#_write_ack_#` that another program writes straight to the file applies only once a request that
+  reads (`get`, `read`, `pop` and the like) has come upon it**, as in TSVZ.py; 0.2.7's next `set` obeyed it.
+  Beside clients that only write, a `disk` written that way is not obeyed until something reads. Set it
+  through the server (`tsvz set STORE '#_write_ack_#' disk`): that applies at once, as before.
+- **Beside a program that writes the file directly, sets through `tsvz serve` are fast again.** 0.2.7 had
+  slowed them, which its notes do not say: with a row appended directly to a 100 MB store every 10 ms, one
+  client made 24,000 sets a second with 0.2.6 and 200 with 0.2.7. With 0.2.8 it makes over 100,000: a
+  `set`, `append` or `delete` looks at no file. The next request that reads takes in everything written
+  since the last one, so after many sets it takes longer, and the other requests wait for it. It holds
+  64 MB of that at a time; 0.2.7 held all of it.
+- **Gets and pops beside such a program wait less.** The compare that its writes cost them takes 20 ms for
+  100 MB (30 with 0.2.7), and on an Apple silicon Mac 10 (80): with 62 MB there and a row appended every
+  10 ms, one client got 128 gets a second, where 0.2.7 gave it 19.
+- **A compressed store on an SMB mount of a Linux client**, where a file's size can go back for a moment
+  while the file is read: the rows after that are read at the next look. 0.2.7 took them for read, and a
+  `pop` could then be given a row that another had taken. What else can happen on such a mount is in
+  [docs/limitations.md](docs/limitations.md).
+- **A directory whose name looks like a part's no longer stops a store.** With a directory `s.tsvz.d`
+  beside `s.tsvz` (`d` is a hexadecimal number) every write failed and a `read` exited 1. With a FIFO of
+  such a name a read hung, and a `set` wrote its row into it, said it was done, and the row was gone. Only a
+  file, or a link to one, is a part now, as [§17.2](https://tsvz.org/spec#s17.2) says since TSVZ 5.23. A
+  numbered part that is a link leading nowhere is still a part that cannot be read, as its rows may be on
+  a disk that is not mounted. So too at the store's own name: a directory `s.tsvz` beside `s.tsvz.1` no
+  longer makes every command fail, and a FIFO `s.tsvz` with no numbered part, into which a `set` wrote a
+  row that was then gone, is an error now (`not a regular file`) and is not opened, also where a program
+  reads from it (a loose `x.tsv` that is a link to `/dev/stdout`, say).
+
 ## Upgrading to 0.2.7 from 0.2.6
 
 Stores and the handler protocol need nothing, nor does the library's documented API.
@@ -144,7 +177,8 @@ Stores and the handler protocol need nothing, nor does the library's documented 
 **Slower than 0.2.6, on a big store that is not compressed: a served one that another program appends to
 directly, and one that workers take rows from without a server.** After another program's write the
 handler now compares all it has read of the store before it goes on, about 30 ms for 100 MB (on an Apple silicon Mac 52 ms for 62 MB); 0.2.6
-did not, and could answer with a row's old value for good. With a row appended directly to a 100 MB
+did not, and could answer with a row's old value for good. (Sets were slowed too, which this did not
+say: 0.2.8 ends that, and compares faster, above.) With a row appended directly to a 100 MB
 store every 10 ms, a client that pauses 2 ms after each answer got 20 to
 30 gets or pops a second (0.2.6: over 400), and an append could wait 80 ms (3 ms); with a row a second,
 nearly as many as before. Four `tsvz popitem` workers with 20 ms of work a row took 20 to 28 rows a
