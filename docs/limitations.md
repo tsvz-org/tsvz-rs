@@ -83,7 +83,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   mounts". Asked for: no.
 
 ### A file copied over a served store at the moment a write lands can cost that write
-- Kind: deferred
+- Kind: known limitation
 - What the operator sees: `cp new.tsvz s.tsvz`, a copy that writes into the file (not `mv`), while programs write to the store.
   (1) A write made before the copy is done can be gone, though it was answered, as is all that was written before the copy began: of 400
   writes sent one at a time in the middle of a copy of 5 MB 60 were, at 50 MB 10 to 18 of 40 (0.2.8: 367 and 39), in a compressed store 87
@@ -97,8 +97,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   such a copy; onto a link, it replaces the link.) Or stop the programs that write for as long as the copy takes.
 - Why: the copy takes no lock. An append waits where the file ends in the middle of a line; it cannot tell a copy that has written nothing
   yet, or whole lines by chance, from a store that is as it should be. The end of a compressed file is not looked at.
-- Revisit when: 0.2.10, unless this is accepted as a known limitation (proposed 2026-12-24: nothing more is planned for it).
-- Noted: 2026-12-23, found by the final review of 0.2.8; a deferral, not asked.
+- Revisit when: someone loses rows this way.
+- Approved: chief's decision C1213, 2026-12-24, not the user's words. To undo, the user says: "wait longer behind a torn end, for the copy that
+  stands still".
 
 ### A `pop` or `popitem` through a handler can lose its row when a process is killed at the wrong moment
 - Kind: known limitation
