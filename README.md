@@ -96,7 +96,7 @@ when the command, or the handler, is killed at the wrong moment. Where one progr
 must not lose one: `get` it, use it, then `delete` it ([docs/limitations.md](docs/limitations.md)).
 
 After another program's append to a store that is not compressed, the handler compares all it has
-read of it (30 ms for 100 MB, some 80 ms on an Apple silicon Mac) before it goes on; after its own it compares nothing. Let programs that
+read of it (30 ms for 100 MB; on an Apple silicon Mac 52 ms for 62 MB) before it goes on; after its own it compares nothing. Let programs that
 append often to a big served store go through the handler.
 
 On a cifs (SMB) mount from a Linux client before 7.0, commands cannot reach `tsvz serve`: they warn
@@ -143,7 +143,7 @@ Stores and the handler protocol need nothing, nor does the library's documented 
 
 **Slower than 0.2.6, on a big store that is not compressed: a served one that another program appends to
 directly, and one that workers take rows from without a server.** After another program's write the
-handler now compares all it has read of the store before it goes on, about 30 ms for 100 MB (some 80 ms on an Apple silicon Mac); 0.2.6
+handler now compares all it has read of the store before it goes on, about 30 ms for 100 MB (on an Apple silicon Mac 52 ms for 62 MB); 0.2.6
 did not, and could answer with a row's old value for good. With a row appended directly to a 100 MB
 store every 10 ms, a client that pauses 2 ms after each answer got 20 to
 30 gets or pops a second (0.2.6: over 400), and an append could wait 80 ms (3 ms); with a row a second,

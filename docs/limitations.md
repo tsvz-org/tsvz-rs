@@ -72,9 +72,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   (15 to 27 of 3,000). Where one host makes a file shorter (a `scrub`, a `clear`, a `pop` in a file of one column) while
   another waits to append, a gap of NUL bytes can stay in the file, which readers skip; TSVZ.py can lose a set there. A
   `pop` beside other workers can fail with `Permission denied`: run it again. 0.2.6 gave 1,398 of 3,000 rows twice. On
-  NFS, from one host, no row was lost or given twice.
-- The way out: let one program write, or keep the store on a local disk or on NFS. A handler does not help there (the
-  entry above).
+  NFS, from one host, no row was given twice, and none was lost but where a command that had waited for a minute was
+  killed; two hosts were not tried.
+- The way out: let one program write, or keep the store on a local disk or on NFS. A handler helps only where commands
+  reach it (the entry above).
 - Why: each step would have to ask the server for the file's size and bytes again. 0.2.7 asks for the file's end under the
   lock, which ended most of it.
 - Revisit when: someone shares a store on such a mount. The compressed store's case is taken up in 0.2.8.
