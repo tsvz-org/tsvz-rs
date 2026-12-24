@@ -2215,3 +2215,60 @@ fn a_store_on_a_file_system_without_hard_links_is_still_scrubbed() {
         "no temporary file left"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_scrub_compresses_a_store_on_several_cores() {
+    // Beside a busy writer it compresses with the store locked: on one core, others waited up to 30 s
+    // for 100 MB in `.xz` (0.2.10). Its four members take long enough here for its threads to be seen.
+    // With a limit on the address space, however large, it uses one: each thread takes 64 MiB of it in glibc,
+    // and an encoder without room aborts.
+    use std::os::unix::process::CommandExt;
+    if std::thread::available_parallelism().map_or(1, |cores| cores.get()) == 1 {
+        eprintln!("skipped: one core");
+        return;
+    }
+    let mut x: u64 = 1;
+    let mut rows = String::from("#_member_size_#\t262144\n");
+    for i in 0..36_000 {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        rows.push_str(&format!("k{i:06}\t{x:020}\n"));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (code, _, err) = run_in(dir.path(), &["set", "s.tsvz.xz", "-"], rows.as_bytes());
+    assert_eq!(code, 0, "{err}");
+    for limited in [false, true] {
+        let mut scrub = tsvz();
+        scrub.current_dir(dir.path()).args(["scrub", "s.tsvz.xz"]);
+        if limited {
+            // SAFETY: the closure runs in the forked child, before exec, and calls only setrlimit.
+            unsafe {
+                scrub.pre_exec(|| {
+                    let limit = libc::rlimit {
+                        rlim_cur: 1 << 36,
+                        rlim_max: libc::RLIM_INFINITY,
+                    };
+                    match libc::setrlimit(libc::RLIMIT_AS, &limit) {
+                        0 => Ok(()),
+                        _ => Err(std::io::Error::last_os_error()),
+                    }
+                })
+            };
+        }
+        let mut scrub = scrub.spawn().unwrap();
+        let threads = format!("/proc/{}/task", scrub.id());
+        let mut most = 0;
+        let status = loop {
+            most = most.max(fs::read_dir(&threads).map_or(0, Iterator::count));
+            if let Some(status) = scrub.try_wait().unwrap() {
+                break status;
+            }
+        };
+        assert!(status.success());
+        assert_eq!(most > 1, !limited, "{most} threads");
+    }
+    let (_, len, _) = records(dir.path(), &["len", "s.tsvz.xz"]);
+    assert_eq!(len, "36000\n");
+}

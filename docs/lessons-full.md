@@ -649,7 +649,7 @@ entries go last, in the same commit as the change:
 ## 2026-12-24 The handler's messages leave the store's name to the client
 - Changed: the message of a request that failed no longer begins with the store's path.
 - Why we had to change: the command line names the store before every message, so a refusal through a handler named it twice
-  (`tsvz: s.tsvz: s.tsvz: scrub skipped: ...`), the second time as `serve` was given it. TSVZ.py's handler answers without it.
+  (`tsvz: s.tsvz: s.tsvz: scrub skipped: ...`), the second time as `serve` was given it. TSVZ.py's handler answers a refusal without it.
 - Original design was wrong because: the handler sent the library's error as it is, which names the file for a program that has only
   the error.
 - Lesson: in an answer, leave out what the one who asked said in the question.

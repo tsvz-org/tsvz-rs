@@ -143,6 +143,12 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 Stores, the handler protocol and the library's documented API need nothing. Restart a running `tsvz serve`
 after upgrading.
 
+- **Behind a `scrub` of a large compressed store beside a busy writer, other programs wait less:** the store is
+  compressed on every core, not on one. For 100 MB of text on 32 cores and a fast disk they wait up to 4 s in
+  `.bz2` and in `.xz` (0.2.10 in the same runs: 8 and 21 s) and 1 s in `.gz` (2 s); on 4 cores 5 s in `.bz2` and
+  7 s in `.xz`. A large `set -` or `append -` is compressed so too. Each core takes 11 MB of memory meanwhile in
+  `.xz`, 5 MB in `.bz2`; what else a `scrub` takes is a quarter less (370 MB for 100 MB of text). Under
+  `ulimit -v` it uses one core, as before.
 - **A `scrub` of a store of several parts keeps a copy (`<part>.damaged-<time>`) only of a part that is damaged.**
   Where only an earlier part was, it copied the healthy one that it compacts into and called that damaged, at every
   scrub where the parts stay (`#_rotate_#` is `keep`, the default).

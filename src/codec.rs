@@ -2,6 +2,8 @@
 
 use std::borrow::Cow;
 use std::io;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::name::Codec;
 
@@ -830,7 +832,14 @@ pub fn encode_member(codec: Codec, data: &[u8]) -> Option<Vec<u8>> {
         }
         #[cfg(feature = "xz")]
         Codec::Xz => {
-            let mut e = liblzma::write::XzEncoder::new(Vec::new(), 6);
+            use liblzma::stream::{Check, Filters, LzmaOptions, Stream};
+            // `xz -6`, but its dictionary of 8 MiB is no larger than the data, which can use no more:
+            // an encoder at work holds some 11 MiB for 1 MiB of data then, and not 23.
+            let mut options = LzmaOptions::new_preset(6).ok()?;
+            options.dict_size(data.len().clamp(4096, 8 << 20) as u32);
+            let mut filters = Filters::new();
+            let stream = Stream::new_stream_encoder(filters.lzma2(&options), Check::Crc64).ok()?;
+            let mut e = liblzma::write::XzEncoder::new_stream(Vec::new(), stream);
             e.write_all(data).ok()?;
             e.finish().ok()
         }
@@ -848,9 +857,11 @@ pub fn encode_member(codec: Codec, data: &[u8]) -> Option<Vec<u8>> {
 
 /// `payload` (whole records ending in `\n`) as members of at most `member_size` uncompressed
 /// bytes each, ending at record boundaries; a single longer record is a member of its own
-/// (§16.7). None when this build does not include the codec.
+/// (§16.7). None when this build does not include the codec. Several members are compressed side by
+/// side, on every core, each as it is alone, and put together in order: the bytes do not depend on
+/// how many cores there are.
 pub fn encode_members(codec: Codec, payload: &[u8], member_size: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut members = Vec::new();
     let mut start = 0;
     while start < payload.len() {
         let mut end = start;
@@ -865,10 +876,52 @@ pub fn encode_members(codec: Codec, payload: &[u8], member_size: usize) -> Optio
                 break;
             }
         }
-        out.extend(encode_member(codec, &payload[start..end])?);
+        members.push(&payload[start..end]);
         start = end;
     }
+    let done: Vec<OnceLock<Vec<u8>>> = members.iter().map(|_| OnceLock::new()).collect();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(bytes) = members.get(i).and_then(|m| encode_member(codec, m)) else {
+                return; // no member is left, or none can be compressed
+            };
+            let _ = done[i].set(bytes);
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..workers(members.len()) {
+            // Where the system gives no more threads, those there are do the work.
+            if std::thread::Builder::new().spawn_scoped(s, work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    let mut out = Vec::with_capacity(done.iter().filter_map(OnceLock::get).map(Vec::len).sum());
+    for bytes in done {
+        out.extend(bytes.into_inner()?);
+    }
     Some(out)
+}
+
+/// How many members are compressed at once: one on each core. One alone where the address space is
+/// limited (`ulimit -v`, as some batch systems set it): each thread takes 64 MiB of it for itself in
+/// glibc, so an encoder would find no room (a `.bz2` of 100 MiB, 32 cores and 1.5 GB: aborted).
+fn workers(members: usize) -> usize {
+    if members < 2 {
+        return members; // a `set`, most often
+    }
+    // SAFETY: an all-zero rlimit is valid, and getrlimit only writes to it.
+    let limited = unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        libc::getrlimit(libc::RLIMIT_AS, &mut limit) == 0 && limit.rlim_cur != libc::RLIM_INFINITY
+    };
+    if limited {
+        return 1;
+    }
+    std::thread::available_parallelism().map_or(1, |cores| members.min(cores.get()))
 }
 
 #[cfg(test)]
@@ -1527,6 +1580,21 @@ mod tests {
     }
 
     #[test]
+    fn members_compressed_side_by_side_come_in_order_each_as_it_is_alone() {
+        // Members that take unlike times: the first is by far the largest, so later ones are done before it.
+        let rows = |n: usize, v: usize| format!("k{n:03}\t{}\n", "v\\w".repeat(v));
+        let pieces: Vec<String> = (0..80).map(|i| rows(i, 20_000 >> (i % 20))).collect();
+        for codec in codecs() {
+            let alone: Vec<u8> = pieces
+                .iter()
+                .flat_map(|p| encode_member(codec, p.as_bytes()).unwrap())
+                .collect();
+            let all = encode_members(codec, pieces.concat().as_bytes(), 1).unwrap();
+            assert!(all == alone, "{codec:?}");
+        }
+    }
+
+    #[test]
     fn a_record_longer_than_the_size_is_its_own_member() {
         let payload = [b"short\n".to_vec(), vec![b'x'; 1000], b"\nend\n".to_vec()].concat();
         let all = encode_members(Codec::Gzip, &payload, 100).unwrap();
@@ -1626,8 +1694,9 @@ mod tests {
         assert_eq!(member(Codec::Xz, &data), Member::Bad);
         assert!(matches!(decode_alone(Codec::Xz, &data), Alone::Corrupt(_)));
         let grown = vm_peak_kib() - before;
+        // (glibc reserves 64 MiB for each thread that another test starts meanwhile: 2 GiB on 32 cores)
         assert!(
-            grown < 2 * 1024 * 1024,
+            grown < 3 * 1024 * 1024,
             "decoding 18 bytes reserved {grown} KiB"
         );
     }

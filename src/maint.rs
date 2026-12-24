@@ -14,7 +14,7 @@ use crate::name::Codec;
 use crate::parts::{self, Stamp};
 use crate::replay::{DEFAULT_MEMBER_SIZE, Markers, Policy, SPEC_VERSION};
 use crate::write::Writer;
-use crate::{Error, Options, Scope, Store, Warning, codec, lock};
+use crate::{Error, Options, Row, Scope, Store, Warning, codec, lock};
 
 /// What a clear or scrub did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,18 +85,33 @@ fn preamble(out: &mut String, m: &Markers, d: u8, compensate: bool, version: boo
     }
 }
 
+/// The cells of `row`, resolved and padded with empty ones to the width of the final defaults.
+fn padded<'r>(row: Row<'r>, m: &Markers) -> impl Iterator<Item = &'r str> + use<'r> {
+    let short = m.defaults.len().saturating_sub(row.len());
+    row.cells().chain(std::iter::repeat_n("", short))
+}
+
+/// Write one row: its key, then its cells ([`padded`]).
+fn row_line(out: &mut String, key: &str, row: Row<'_>, m: &Markers, d: u8) {
+    escape::encode_into(out, key, d, true);
+    for c in padded(row, m) {
+        out.push(d as char);
+        escape::encode_into(out, c, d, false);
+    }
+    out.push('\n');
+}
+
 /// Whether a written row reads back the same under the final markers (§19.4).
-fn round_trips(key: &str, cells: &[String], m: &Markers) -> bool {
+fn round_trips(key: &str, row: Row<'_>, m: &Markers) -> bool {
     if m.strip
         && std::iter::once(key)
-            .chain(cells.iter().map(String::as_str))
+            .chain(padded(row, m))
             .any(|c| c.ends_with([' ', '\t']))
     {
         return false;
     }
     !(m.fill_empty
-        && cells
-            .iter()
+        && padded(row, m)
             .enumerate()
             .any(|(j, c)| c.is_empty() && m.defaults.get(j).is_some_and(|d| !d.is_empty())))
 }
@@ -108,30 +123,15 @@ fn round_trips(key: &str, cells: &[String], m: &Markers) -> bool {
 pub(crate) fn snapshot(s: &Store) -> String {
     let d = s.format().delimiter;
     let m = s.markers();
-    let rows: Vec<(&str, Vec<String>)> = s
-        .iter()
-        .map(|(k, r)| {
-            let mut cells = r.to_vec();
-            if cells.len() < m.defaults.len() {
-                cells.resize(m.defaults.len(), String::new());
-            }
-            (k, cells)
-        })
-        .collect();
     let mut out = String::new();
     if let Some(h) = s.header() {
         out.push_str(h);
         out.push('\n');
     }
-    let compensate = !rows.iter().all(|(k, cells)| round_trips(k, cells, m));
+    let compensate = !s.iter().all(|(k, row)| round_trips(k, row, m));
     preamble(&mut out, m, d, compensate, true);
-    for (k, cells) in &rows {
-        escape::encode_into(&mut out, k, d, true);
-        for c in cells {
-            out.push(d as char);
-            escape::encode_into(&mut out, c, d, false);
-        }
-        out.push('\n');
+    for (k, row) in s.iter() {
+        row_line(&mut out, k, row, m, d);
     }
     if compensate {
         if m.strip {
@@ -183,16 +183,7 @@ fn restating_snapshot(s: &Store, deleted: &[String]) -> String {
     }
     out.push('\n');
     for (key, row) in s.iter() {
-        let mut cells = row.to_vec();
-        if cells.len() < m.defaults.len() {
-            cells.resize(m.defaults.len(), String::new());
-        }
-        escape::encode_into(&mut out, key, d, true);
-        for c in &cells {
-            out.push(d as char);
-            escape::encode_into(&mut out, c, d, false);
-        }
-        out.push('\n');
+        row_line(&mut out, key, row, m, d);
     }
     marker_line(&mut out, d, "#_strip_trailing_whites_#", flag(m.strip));
     marker_line(
@@ -935,13 +926,12 @@ fn attempt(
         expect.ctime = stamp(&target.path).map_or(expect.ctime, |now| now.ctime);
     }
     between();
-    let written = stored(
-        &target.path,
-        &content,
-        target.codec,
-        s.markers().member_size,
-    )
-    .and_then(|raw| rewrite(&target.path, &raw, expect, held, recovery.as_deref(), None));
+    // The rows go now that the content holds them: what follows takes room for an encoder on each core
+    // and for the old bytes.
+    let (markers, recovered, stopped) = (s.markers().clone(), s.damaged(), s.stopped().is_some());
+    drop(s);
+    let written = stored(&target.path, &content, target.codec, markers.member_size)
+        .and_then(|raw| rewrite(&target.path, &raw, expect, held, recovery.as_deref(), None));
     if let (Some(old), true) = (narrowed, put_mode_back(&written)) {
         let _ = std::fs::set_permissions(&target.path, std::fs::Permissions::from_mode(old));
     }
@@ -956,13 +946,13 @@ fn attempt(
     };
     if multi {
         // A part whose damage was recovered is never deleted: rename instead (§19.5).
-        let action = match s.markers().rotate {
-            "delete" if s.damaged() => "rename",
+        let action = match markers.rotate {
+            "delete" if recovered => "rename",
             action => action,
         };
         rotate(others, action)?;
     }
-    Ok(Step::Done(if s.stopped().is_some() {
+    Ok(Step::Done(if stopped {
         Outcome::Partial { backup: copy }
     } else if written {
         Outcome::Written
