@@ -11,7 +11,7 @@ readme = "README.md"
 keywords = ["tsv", "key-value", "append-only", "log", "cli"]
 categories = ["command-line-utilities", "database", "parser-implementations"]
 # The plans, specs and the progress file are working documents: they stay in the repository.
-exclude = ["docs/superpowers/", "docs/progress.md"]
+exclude = ["docs/superpowers/", "docs/progress*"]
 
 [features]
 default = ["cli", "bzip2", "xz", "zstd"]
