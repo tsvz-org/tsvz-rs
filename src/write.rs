@@ -594,13 +594,15 @@ impl Writer {
             meanwhile("listed");
             let file = match options.open(path) {
                 Ok(file) => file,
-                // Gone since the listing: listed again. A link that leads nowhere is still there.
+                // Gone since the listing: listed again, not at once, as a network file system can go on
+                // listing it for a while. A link that leads nowhere is still there.
                 Err(e)
                     if e.kind() == io::ErrorKind::NotFound
                         && !create
                         && !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) =>
                 {
                     meanwhile("gone");
+                    std::thread::sleep(HOLD_STILL);
                     continue;
                 }
                 Err(e) => return Err(io(e)),
@@ -616,9 +618,9 @@ impl Writer {
                 continue;
             }
             if !names(path, &file) {
-                // A file put at the name meanwhile is for the next turn. Putting it there moves its change
-                // time, so where both stamps stay for longer than a tick of that clock, nothing was put
-                // there: the name opens another file than its `stat` describes (on macOS a link to
+                // A file put at the name meanwhile is for the next turn. Moving or linking it there moves
+                // its change time, so where both stamps stay for longer than a tick of that clock, none
+                // was: the name opens another file than its `stat` describes (on macOS a link to
                 // /dev/stdout: two devices), and no further turn would find it otherwise.
                 let named = std::fs::metadata(path).ok().map(|m| parts::Stamp::of(&m));
                 let seen = [stamp(&file).ok(), named];

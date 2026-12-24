@@ -592,7 +592,8 @@ entries go last, in the same commit as the change:
   (an SMB mount can go on with an old size for as long as the file is open), and a name that leads elsewhere than to the file it
   opens while neither file changes for 10 ms (on macOS `stat` of a link to `/dev/stdout` and `fstat` of what it opens give two
   devices; the first build lacked this one and went round there without end). The files' inode numbers would not tell it: a program
-  can put the same two files at a name in turn, and a number is used again. Their change times do.
+  can put the same two files at a name in turn, and a number is used again. Their change times do,
+  where the files are moved or linked there.
 - Lesson: before you cut off or give up on what looks left behind, look twice with some time between; a second try at once lands in the
   middle of what made it necessary. A loop that only others can prolong needs no count, but every state that lasts needs an answer.
 
