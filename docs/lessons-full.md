@@ -592,7 +592,8 @@ entries go last, in the same commit as the change:
   (an SMB mount can go on with an old size for as long as the file is open), and a name that leads elsewhere than to the file it
   opens while neither file changes for 10 ms (on macOS `stat` of a link to `/dev/stdout` and `fstat` of what it opens give two
   devices; the first build lacked this one and went round there without end). The files' inode numbers would not tell it: a program
-  can put the same two files at a name in turn, and a number is used again. Their change times do.
+  can put the same two files at a name in turn, and a number is used again. Their change times do,
+  where the files are moved or linked there.
 - Lesson: before you cut off or give up on what looks left behind, look twice with some time between; a second try at once lands in the
   middle of what made it necessary. A loop that only others can prolong needs no count, but every state that lasts needs an answer.
 
@@ -610,3 +611,27 @@ entries go last, in the same commit as the change:
   newline first is gone for it.
 - Lesson: that your own reader reads back what you wrote proves nothing about a file that others read: read it back with the
   strictest reader that any of its other owners has.
+
+## 2026-12-24 A scrub or a clear that a write overtook reads again under the lock
+- Changed: where another program writes to a one-part store or a loose file while a `scrub` or a `clear` reads it, the next read is made
+  under the file's write lock, kept until the rewrite is done, as a `delete` in a file of one column already did. That program's next
+  writes wait meanwhile, and TSVZ.py's reads of the file.
+- Why we had to change: up to three reads were made without the lock, and the file was rewritten only when nobody had written during
+  one. A `scrub` of a `.tsvz` of 20 MB beside 10 rows a second gave up in 20 of 20 runs (`the store kept changing`), one of 200 MB beside
+  a row a second in 5 of 5, a `clear` of 200 MB beside 10 rows a second in 12 of 12; so did a server's, beside a program that writes to
+  the files itself. None of the same runs gives up now, and none lost a row.
+- Original design was wrong because: a read made again in the same way meets the same program at the same rate. A count of tries helps
+  only against what happens once, and nothing said why it was three.
+- What it costs: a write that comes then waits for the read too, for a scrub's recovery copy, and in a compressed store for the
+  compression, not for the rewrite alone: at 200 MB of text up to 1.9 s behind a `scrub` (`.gz` 3.7) and 0.6 s behind a `clear`
+  (`.gz` 0.8). At 100 MB of text it was 7 s behind a `scrub` in `.bz2` and 15 s in `.xz`, 3 s and 2 s behind a `clear` (at 20 MB 1.4 s and
+  4.6 s, 0.4 s and 0.3 s). A server's clients have always waited as long, for the whole scrub. The first read still holds nobody back.
+- What it does not end: a program that takes no lock, files moved over the name faster than one is read, a system with only a classic
+  lock (it goes with the first close of a read), an SMB mount that keeps reads out under a lock.
+- What to watch: whatever takes the lock itself waits for good once its caller holds it. Two steps would have, the copy of a damaged part
+  and a clear's deletions when a part had been added meanwhile; each has a test that hangs then. And the read goes by the file's name,
+  the copy and the rewrite by the locked file: a damaged file moved to the name once the lock was taken was read, the locked one copied in its
+  place, and the next try took that copy for its own and rewrote the damaged file. Now a part is copied only while it is as it was read,
+  as it is rewritten only then; that also ends the copies of a part that was not damaged but in the middle of another scrub's rewrite.
+- Lesson: when an optimistic try is overtaken, make the next one under the lock, not the same try again: what overtook it once comes at
+  a rate.

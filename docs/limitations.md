@@ -67,20 +67,21 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: such a client goes on for a second with the size it has of a file, under a lock too (measured
   on RHEL 8's 4.18 and Samba 4.19). Where several programs write one store there, a row can be written over another's, and
-  two `pop`s can be given the same row: with 0.2.7 from two hosts (2 to 6 of 900), and from one host in a compressed store
-  (15 to 27 of 3,000). Where one host makes a file shorter (a `scrub`, a `clear`, a `pop` in a file of one column) while
-  another waits to append, a gap of NUL bytes can stay in the file, which readers skip; TSVZ.py can lose a set there. A
-  `pop` beside other workers can fail with `Permission denied`: run it again. 0.2.6 gave 1,398 of 3,000 rows twice. On
+  two `pop`s can be given the same row: with 0.2.9 from two hosts in a plain store (43 of 91,800), no longer from one host in
+  a compressed store (none of 42,000, where 0.2.7 gave 31). Where one host makes a file shorter (a `scrub`, a `clear`, a `pop`
+  in a file of one column) while another appends, a gap of NUL bytes can stay in the file, which readers skip; a `set` made
+  beside such a `pop` can be lost although it was answered (20 of 79,511; TSVZ.py can lose one too). A `set` or `pop` there
+  can take up to 15 s. A `pop` beside other workers can fail with `Permission denied`: run it again. 0.2.6 gave 1,398 of
+  3,000 rows twice. On
   NFS, from one host, no row was given twice, and none was lost but where a command that had waited for a minute was
   killed; two hosts were not tried.
 - The way out: let one program write, or keep the store on a local disk or on NFS. A handler helps only where commands
   reach it (the entry above).
 - Why: each step would have to ask the server for the file's size and bytes again. 0.2.7 asks for the file's end under the
   lock, which ended most of it.
-- Revisit when: someone shares a store on such a mount. 0.2.8 mends one cause of the compressed store's case; its count
-  has not been taken again on a real mount.
-- Approved: chief's decision C1181, 2026-12-23, not the user's words. To undo, the user says: "make stores safe on SMB
-  mounts". Asked for: no.
+- Revisit when: someone shares a store on such a mount.
+- Approved: chief's decisions C1181, 2026-12-23, and C1251, 2026-12-24 (the lost `set` and the wait), not the user's words. To undo, the
+  user says: "make stores safe on SMB mounts", or "look for the cause of the lost set". Asked for: no.
 
 ### A file copied over a served store at the moment a write lands can cost that write
 - Kind: known limitation
@@ -150,6 +151,37 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: somebody's store is cut this way, or the specification gets a mark that says a part is being rewritten.
 - Approved: chief's decision C1131, 2026-12-23, not the user's words. To undo, the user says: "a read must fail when a
   scrub was cut".
+
+### A `scrub` or `clear` beside a program whose writes no lock holds back can give up, or lose a row
+- Kind: known limitation
+- What the operator sees: no lock holds back a program that takes none (`>>`), nor, on a cifs (SMB) mount of a Linux client before 7.0,
+  any program while a `scrub` or `clear` reads. Where such a write comes during each of three reads of a one-part store or a loose file,
+  both exit 1 (`the store kept changing`) and rewrite nothing. A row that `>>` writes while the file is being rewritten is lost, and
+  nothing says so (measured: 1 of 59 rows in one of two runs, scrubs in a loop at 20 MB; 0.2.9 the same).
+- The way out: write with `tsvz set` or `append`; on such a mount, or with `>>`, stop the writers for the scrub.
+- Why: a rewrite in place cannot see an append that takes no lock.
+- Revisit when: somebody's nightly `scrub` fails this way, or loses a row.
+- Approved: chief's decision C1252, 2026-12-24, not the user's words. To undo, the user says: "no entry for it".
+
+### Behind a `scrub` of a large `.bz2` or `.xz` store beside a busy writer, other programs wait for the compression
+- Kind: deferred
+- What the operator sees: where a write overtook a `scrub`'s first read, other programs' writes, and TSVZ.py's reads, wait until the
+  store is read again, compressed and rewritten: for 100 MB of text up to 10 s in `.bz2` and 30 s in `.xz` (0.2.10; `.gz` 4 s at 200 MB).
+  0.2.9 read and compressed again with nobody held back, and gave up, with nothing written, where a write came each of three times.
+- The way out: keep such a store in `.gz` or `.zst`, or scrub it when nobody writes.
+- Why: the file is compressed under its lock, on one core. Compressing before the lock is what lost the race in 0.2.9; its members could be
+  compressed side by side, for which xz's memory for each worker needs a look first.
+- Revisit when: 0.2.11.
+- Noted: 2026-12-24, found by the review of 0.2.10; a deferral, not asked.
+
+### A `scrub` of a store of several parts can copy a healthy part and call it damaged
+- Kind: deferred
+- What the operator sees: where a `scrub` compacts the older parts of a store into the last of them in place, and only an earlier one is damaged,
+  the copy `<part>.damaged-<time>` is of that last part, which is whole, and the warning calls it damaged. No bytes are lost: the
+  damaged part is renamed, not removed. 0.2.9 and before do the same.
+- Why: the copy is made of the part that is rewritten, whichever part the damage was found in.
+- Revisit when: 0.2.11.
+- Noted: 2026-12-24, found by the re-review of 0.2.10; a deferral, not asked.
 
 ### A loose scrub does not follow a TSVZ.py reader given a one-column header for a multi-column file
 - Kind: known limitation

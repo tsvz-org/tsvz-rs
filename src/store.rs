@@ -44,6 +44,8 @@ pub struct Options {
     /// The delimiter of a loose file (`-d`): one ASCII character other than a line break, else
     /// the open is refused; ignored for strict variants (§5.1).
     pub delimiter: Option<u8>,
+    /// Told each warning. It must not write to the store: a `scrub` or `clear` can call it with the
+    /// file locked, and the callback's write would then wait for ever.
     pub warnings: Option<WarnFn>,
     /// Skip a part that cannot be opened or read, or whose codec this build lacks (§16.5),
     /// with a warning, instead of failing: the store then holds what could be read, and
