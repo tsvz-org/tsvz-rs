@@ -42,11 +42,10 @@ with only `a` in the file they name no row (TSVZ.py's `get` reaches `a`:
 [docs/silent-choices.md](docs/silent-choices.md)); a blank at its end goes. Writes encode cells as
 TSVZ.py's do, and refuse a line that would not read back as its cells (a key such as `#tag`,
 a cell holding `</sep/>`), saying why; a `delete` of a key no row can have writes nothing and is
-no failure. A row of fewer cells than the file's first row gets empty ones to as many, as TSVZ.py's do. An
-append ends an unterminated last line first, in a
-compressed file too (TSVZ.py's joins the compressed one's). A rewrite writes each
-line it keeps as the file has it, but for three things: the key a one-column `delete` puts where the
-line that set the column count went, and the empty line 1 and blank `#_defaults_#` line a `clear`
+no failure. A row that holds a value and has fewer cells than the file's first row gets empty ones to as
+many, as from TSVZ.py 5.24. An append ends an unterminated last line first, in a compressed file too
+(TSVZ.py's joins the compressed one's). A rewrite writes each line it keeps as the file has it, but for
+three things: the key a one-column `delete` puts where the line that set the column count went, and the empty line 1 and blank `#_defaults_#` line a `clear`
 may write before the defaults it keeps. `scrub` keeps the lines a read of the whole file depends on, for both
 command lines and for TSVZ.py's library reads that take their column count and defaults from the file, strict
 or not, given no header or one, but one that counts one column where the command line counts more (a key's
@@ -144,26 +143,21 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 Stores and the handler protocol need nothing, nor does the library's documented API. Restart a running
 `tsvz serve` after upgrading.
 
-- **A row with fewer cells than the first row (header, `#_defaults_#` line) of a loose file is written
-  with empty cells to that line's count**, as TSVZ.py's writers do from 5.24 on: in a file of three
-  columns, `tsvz set F.tsv x NEW` writes `x<TAB>NEW<TAB>`, and `append`, `setdefault` and a Rust `Writer`
-  do the same. 0.2.8 wrote `x<TAB>NEW`, which TSVZ.py's strict readers (`readTabularFile()` by default, a
-  `TSVZedLite`, `--x-strict`) leave out, giving the key's old row with only a warning. A wider row stays
-  whole, and a deletion line as it was; a comment on line 1 says no count. Short rows that are in a file
-  stay as they are: set them again. Each append reads the file down to its first row: under 1 µs
-  more in a plain, `.gz` or `.xz` file (one to a plain file takes 5), 4 to 30 more where 200 comment lines
-  come first, 0.08 ms in a `.zst` and 2 ms in a `.bz2`, whose blocks decode whole. A `.tsvz` store is as
-  before.
-- **Writes and `cp new.tsvz s.tsvz` over the store no longer spoil each other as they did.** A write that
-  came in the middle of the copy could cut lines out of it (at 5 MB, 321 of 400 did), or fail (`failed to
-  fill whole buffer`). Now it waits until the file ends where a line does, or has not changed for 10 ms. A
-  write that comes before the copy is done can still be gone with what the store held
-  ([docs/limitations.md](docs/limitations.md)): `mv` the new file into place instead. The same wait, 10 ms
-  once, comes before the first write behind a line that a killed program left unfinished. Beside a program
-  that appends to the store directly and without a pause, in blocks that end within a line, a write takes
-  0.2 s in the median and at times over 1 s, and a server's reads wait for it: before, each such write broke
-  some of that program's lines.
-- **A write goes on for as long as other programs move files into the store's place** (`mv new
+- **A short row written to a loose file gets empty cells up to the count of the file's first row** (a
+  header, a `#_defaults_#` line; comment lines do not count), as from TSVZ.py 5.24: in a file of three
+  columns `tsvz set F.tsv x NEW` writes `x<TAB>NEW<TAB>`, as do `append`, `setdefault` and a Rust `Writer`.
+  0.2.8 wrote `x<TAB>NEW`, which TSVZ.py's strict readers (`readTabularFile()` by default, a `TSVZedLite`,
+  `--x-strict`) leave out, giving the key's old row. Short rows already in a file stay: set them again. An
+  append takes 0.08 ms longer to a `.zst` file and 2 ms to a `.bz2`.
+- **A write no longer cuts lines out of a `cp new.tsvz s.tsvz` under way** over a store that is not
+  compressed, nor fails beside it (`failed to fill whole buffer`): it waits until the file ends where a line
+  does, or has not changed for 10 ms. A copy that comes slower, as over a network, can still lose lines, and
+  a write made before a copy is done can still be answered and then gone: copy the new file beside the
+  store, then `mv` it into place ([docs/limitations.md](docs/limitations.md)). Beside a program that
+  appends to the store directly and without a pause, in blocks that end within a line, a write waits too,
+  and a server's reads and its stop with it: 0.2 s in the median for lines of 50 bytes, about 2 s for lines
+  of 1,000. Where that program pauses for longer than 10 ms, a write breaks the line it is at, as before.
+- **A `set` or `append` goes on for as long as other programs move files into the store's place** (`mv new
   s.tsvz`); it gave up after three tries (`the active part kept changing`).
 - `tsvz scrub` of a missing store through a handler says `no such store` without the path before it, as
   the other requests do (§21.10.4 of the specification since TSVZ 5.24).

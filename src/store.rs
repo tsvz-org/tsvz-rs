@@ -541,6 +541,9 @@ pub(crate) fn first_count(
         true => loose::count(&["\u{feff}".as_bytes(), raw].concat(), d),
         false => loose::count(raw, d),
     };
+    if size == 0 {
+        return Ok(None); // (nor has a terminal, `s.tsv -> /dev/tty`, a start to seek to)
+    }
     let mut cells = None;
     file.seek(SeekFrom::Start(0))?;
     let framer = first_lines(codec, &mut file.take(size), COUNT_HINT, &mut |l| {

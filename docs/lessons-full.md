@@ -586,9 +586,10 @@ entries go last, in the same commit as the change:
   nothing said why three times.
 - What does not do: to look again at once. The batch then lands in the middle of the copy that made the second look necessary, and the
   copy goes on over it: 161 of 200 forced writes to a store of 5 MB were answered and gone, where each had been refused before.
-- What ends the turns without a count: another turn follows only a change that another program made within the last one, some tens of
-  microseconds. What stays as it is does not change, so it has to be known for an answer: a link that leads nowhere, and the same
-  end twice (an SMB mount can go on with an old size for as long as the file is open).
+- What ends the turns without a count: past the second look, another turn follows only a change that another program made since the
+  last one. A program that goes on ending the file within a line holds an append for as long as it does, as one that kept the lock
+  would. What stays as it is does not change, so it has to be known for an answer: a link that leads nowhere, and the same end twice
+  (an SMB mount can go on with an old size for as long as the file is open).
 - Lesson: before you cut off or give up on what looks left behind, look twice with some time between; a second try at once lands in the
   middle of what made it necessary. A loop that only others can prolong needs no count, but every state that lasts needs an answer.
 

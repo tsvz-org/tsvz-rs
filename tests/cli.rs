@@ -2069,9 +2069,16 @@ fn a_multi_part_clear_is_synced_before_it_answers() {
 #[test]
 fn a_write_that_fails_part_way_leaves_nothing_of_its_batch() {
     // A batch answered as failed must not be partly in the file: a refused bulk set would
-    // leave some of its rows, and a pop whose batch failed would lose its row.
+    // leave some of its rows, and a pop whose batch failed would lose its row. Behind a torn end too,
+    // which it has cut off by then.
+    for text in ["k\tv\n", "k\tv\ntorn"] {
+        a_write_fails_part_way(text);
+    }
+}
+
+fn a_write_fails_part_way(text: &str) {
     use std::os::unix::process::CommandExt;
-    let dir = store("k\tv\n");
+    let dir = store(text);
     let mut input = String::new();
     for i in 0..100 {
         input.push_str(&format!("r{i}\t{}\n", "x".repeat(20)));

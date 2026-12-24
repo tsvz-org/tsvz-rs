@@ -546,11 +546,11 @@ impl Writer {
         // Each turn takes the store's active part, locks it, and writes where that part is still the
         // active one (none was started meanwhile, §17.7), its name still leads to the locked file (it
         // was not rotated away, nor another file put in its place) and the file holds still
-        // ([`last_line`]). There is no count of turns: another one follows only a change that another
-        // program made within this one, so the first turn in which none does is the last, and what
-        // would stay as it is, however often it was looked at, is an answer (a link that leads nowhere,
-        // an end that is as the turn before found it). Only a store with no part yet is created: a
-        // part's name is never made anew once it has gone.
+        // ([`last_line`]). There is no count of turns: past the second look at an end, another one follows
+        // only a change that another program made since the last, and what would stay as it is, however
+        // often it was looked at, is an answer (a link that leads nowhere, an end that is as the turn
+        // before found it). So an append waits as long as others go on, as it does for the lock. Only a
+        // store with no part yet is created: a part's name is never made anew once it has gone.
         let mut unsettled: Option<End> = None;
         loop {
             // Sampled before the listing, so that a name made meanwhile shows as a change.
@@ -623,7 +623,8 @@ impl Writer {
                         None => return Ok(Turn::Nothing),
                     },
                 };
-                // Where the last whole line ends: what a failed write is cut back to.
+                // Where the batch goes: what a failed write is cut back to. As the last look finds it, not
+                // `before`: a program that takes no lock can have appended while a pop decided.
                 let mut start = before.size;
                 // Whether what is appended goes behind bytes that end no line.
                 let mut open = part.codec.is_some() && before.size > 0;
@@ -642,11 +643,11 @@ impl Writer {
                         ))
                     })?;
                     open = line < size;
+                    start = if self.format.strict { line } else { size };
                     if open && self.format.strict {
                         // An uncommitted tail would join the first appended record, so it is cut
                         // first, as TSVZ.py does in a store (§4.3).
                         file.set_len(line).map_err(io)?;
-                        start = line;
                         cut = Some(Warning {
                             part: path.to_path_buf(),
                             offset: Some(line),
@@ -665,7 +666,7 @@ impl Writer {
                     None => {
                         let d = self.format.delimiter;
                         let rows = loose::as_wide(&batch.payload, d, || {
-                            first_count(&file, before.size, part.codec, d).map_err(io)
+                            first_count(&file, start, part.codec, d).map_err(io)
                         })?;
                         // A newline first, read as nothing, in a file that this append creates: line 1,
                         // empty, as TSVZ.py writes it (a program that reads the file with a header
@@ -674,7 +675,7 @@ impl Writer {
                         // line as a row, and ends it before it appends. The last line of a compressed
                         // one is not decoded to be looked at, so there it is always written, but not for
                         // an append of nothing (0.2.2's first build added a member of a newline to each).
-                        let lead = if before.size == 0 {
+                        let lead = if start == 0 {
                             create
                         } else {
                             open && !(part.codec.is_some() && rows.is_empty())
@@ -1229,7 +1230,9 @@ mod tests {
             w = w.warnings(Some(std::sync::Arc::new(move |_: &Warning| {
                 *count.lock().unwrap() += 1
             })));
+            let begun = std::time::Instant::now();
             w.append(&[Record::from_args("d", &["4".into()])]).unwrap();
+            assert!(begun.elapsed() >= 2 * HOLD_STILL, "{name}: no wait");
             let got = fs::read_to_string(&p).unwrap();
             assert_eq!(got, "a\t1\nb\thalfway\nc\t3\nd\t4\n", "{name}");
             assert_eq!(*warned.lock().unwrap(), 0, "{name}");
@@ -1244,9 +1247,13 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join(name);
             fs::write(&p, "a\t1\n").unwrap();
-            let q = p.clone();
+            let (q, mut looks) = (p.clone(), 0);
             another_program(move |at| match at {
-                "sized" => fs::write(&q, "").unwrap(),
+                "sized" => {
+                    looks += 1;
+                    assert!(looks < 3, "looked at without end");
+                    fs::write(&q, "").unwrap()
+                }
                 "waited" => fs::write(&q, "a\t1\n").unwrap(),
                 _ => {}
             });
@@ -1591,6 +1598,7 @@ mod tests {
         fs::write(&p, "a\t1\n").unwrap();
         std::os::unix::fs::symlink(dir.path().join("nowhere"), dir.path().join("s.tsvz.1"))
             .unwrap();
+        another_program(|at| assert_ne!(at, "gone", "listed again, without end"));
         let err = Writer::open(&p)
             .unwrap()
             .append(&[Record::from_args("b", &["2".into()])])
