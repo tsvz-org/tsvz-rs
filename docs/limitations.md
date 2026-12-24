@@ -64,6 +64,23 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   the user's words. To undo, the user says: "move the lock so that a read on a Windows share never fails", or "make tsvz
   serve reachable on a Windows share mounted by an older Linux".
 
+### On a Linux client's cifs (SMB) mount, programs that write a store at once can lose a row or be given one twice
+- Kind: known limitation
+- What the operator sees: such a client goes on for a second with the size it has of a file, under a lock too (measured
+  on RHEL 8's 4.18 and Samba 4.19). Where several programs write one store there, a row can be written over another's, and
+  two `pop`s can be given the same row: with 0.2.7 from two hosts (2 to 6 of 900), and from one host in a compressed store
+  (15 to 27 of 3,000). Where one host makes a file shorter (a `scrub`, a `clear`, a `pop` in a file of one column) while
+  another waits to append, a gap of NUL bytes can stay in the file, which readers skip; TSVZ.py can lose a set there. A
+  `pop` beside other workers can fail with `Permission denied`: run it again. 0.2.6 gave 1,398 of 3,000 rows twice. None
+  of it was seen on NFS.
+- The way out: let one program write, or keep the store on a local disk or on NFS. A handler does not help there (the
+  entry above).
+- Why: each step would have to ask the server for the file's size and bytes again. 0.2.7 asks for the file's end under the
+  lock, which ended most of it.
+- Revisit when: someone shares a store on such a mount. The compressed store's case is taken up in 0.2.8.
+- Approved: chief's decision C1181, 2026-12-23, not the user's words. To undo, the user says: "make stores safe on SMB
+  mounts". Asked for: no.
+
 ### A `pop` or `popitem` through a handler can lose its row when a process is killed at the wrong moment
 - Kind: known limitation
 - What the operator sees: the handler deletes the row, then writes its answer, the row's only copy. (1) The handler
