@@ -82,6 +82,18 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1181, 2026-12-23, not the user's words. To undo, the user says: "make stores safe on SMB
   mounts". Asked for: no.
 
+### A file copied over a served store at the moment a write lands can cost that write
+- Kind: deferred
+- What the operator sees: `cp new.tsvz s.tsvz`, a copy that writes into the file (not `mv`), while `tsvz serve` appends to it. Where the
+  copy cuts the file between two looks of one append, the batch under way is not written: the server says so on standard
+  error (`failed to fill whole buffer`), and ends with exit code 1. Forced 30,000 times a run: 2 to 44 times, with 0.2.6 and
+  0.2.7 too. And where programs go on renaming other files over the store, an append gives up after three tries (`the active part kept
+  changing`; seen once in 114,000).
+- The way out: stop the server, or put the new file in place with `mv`, before or after the writes that matter.
+- Why: the append asks for the size and then reads the last byte; no lock keeps out a program that takes none.
+- Revisit when: 0.2.9.
+- Noted: 2026-12-23, found by the final review of 0.2.8; a deferral, not asked.
+
 ### A `pop` or `popitem` through a handler can lose its row when a process is killed at the wrong moment
 - Kind: known limitation
 - What the operator sees: the handler deletes the row, then writes its answer, the row's only copy. (1) The handler
