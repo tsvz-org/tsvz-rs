@@ -561,3 +561,13 @@ entries go last, in the same commit as the change:
   it holds no state (the store was missing at the last read), as an empty state would relax a store that says `disk`.
 - Lesson: a request that needs nothing of a shared thing asks nothing of it: to have an advisory value exact at every request is
   paid by every request, and each guard that makes the look cheaper is a state that can be wrong.
+
+## 2026-12-24 Every request words a missing store alike
+- Changed: a handler's `scrub` of a store without a part answers `no such store`, as its other requests do and as the
+  specification's §21.10.4 says since TSVZ 5.24. It answered `<path>: no such store`, and so did a `pop` whose store went away
+  while it was made.
+- Why we had to change: a client tells a missing store from one that could not be read by these words, and nothing else.
+- Original design was wrong because: each request that expected a missing store turned the error into the words by itself. The two
+  that passed another part's error on did not.
+- Lesson: an answer that programs go by is worded in the one place that makes every answer, not by each request that expects to
+  give it.
