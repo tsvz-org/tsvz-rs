@@ -149,9 +149,10 @@ Stores and the handler protocol need nothing, nor does the library's documented 
   0.2.8 wrote `x<TAB>NEW`, which TSVZ.py's strict readers (`readTabularFile()` by default, a `TSVZedLite`,
   `--x-strict`) leave out, giving the key's old row. Short rows already in a file stay: set them again. An
   append to a loose `.zst` file takes 0.08 ms longer, to a loose `.bz2` one 2 ms.
-- **A write no longer cuts lines out of a local `cp new.tsvz s.tsvz` under way** over a store that is not
-  compressed, nor fails beside it (`failed to fill whole buffer`): it waits until the file ends where a line
-  does, or has not changed for 10 ms. A copy that comes slower, as over a network, can still lose lines, and
+- **A write hardly ever cuts lines out of a local `cp new.tsvz s.tsvz` under way** over a store that is not
+  compressed (in 1 of some 2,400 copies), and no longer fails beside it (`failed to fill whole buffer`): it
+  waits until the file ends where a line does, or has not changed for 10 ms. A copy that comes slower, as
+  over a network, can still lose lines, and
   a write made before a copy is done can still be answered and then gone. So copy the new file beside the
   store, give it the store's owner and mode, then `mv` it into place (the commands:
   [docs/limitations.md](docs/limitations.md)). If you have copied over a store that programs were writing

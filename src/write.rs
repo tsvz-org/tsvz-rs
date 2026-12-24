@@ -1854,11 +1854,16 @@ mod tests {
         for name in ["s.tsvz", "s.tsv", "s.tsvz.gz"] {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join(name);
-            // SAFETY: the name ends in a NUL, and the descriptor is this test's alone.
+            // SAFETY: the name ends in a NUL, and the descriptor is this test's alone. (Asked for by its
+            // number: glibc before 2.27, as on CentOS 7, has no `memfd_create`, and no test would link.)
             let mut f = unsafe {
-                let fd = libc::memfd_create(c"s".as_ptr(), libc::MFD_ALLOW_SEALING);
+                let fd = libc::syscall(
+                    libc::SYS_memfd_create,
+                    c"s".as_ptr(),
+                    libc::MFD_ALLOW_SEALING,
+                );
                 assert!(fd >= 0, "{}", io::Error::last_os_error());
-                File::from_raw_fd(fd)
+                File::from_raw_fd(fd as i32)
             };
             std::os::unix::fs::symlink(format!("/proc/self/fd/{}", f.as_raw_fd()), &p).unwrap();
             f.write_all(b"a\t1\n").unwrap();

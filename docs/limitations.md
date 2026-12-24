@@ -92,9 +92,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   copies; 0.2.8 damaged most of 5 and 50 MB); one from a network or a slow disk does all the time: at 10 MB a second in blocks of 256 KiB
   each write damaged the copy, as with 0.2.8.
 - The way out: copy the new file beside the store, with the store's owner and mode, then `mv` it over the store:
-  `cp -p s.tsvz s.tsvz.new && cp new.tsvz s.tsvz.new && mv s.tsvz.new s.tsvz`. With another owner, as after a plain `cp` and `mv` by root,
-  a server that runs as its own user can no longer write: a `set` is still answered, and lost. (A `mv` from another file system is itself
-  such a copy; onto a link, it replaces the link.) Or stop the programs that write for as long as the copy takes.
+  `cp -p s.tsvz s.tsvz.new && cp new.tsvz s.tsvz.new && mv s.tsvz.new s.tsvz`. Where the store is a link, give these commands the file
+  it leads to: a `mv` onto a link replaces the link. With another owner, as after a plain `cp` and `mv` by root, a server that runs as
+  its own user can no longer write: a `set` is still answered, and lost. (A `mv` from another file system is itself such a copy.) Or
+  stop the programs that write for as long as the copy takes.
 - Why: the copy takes no lock. An append waits where the file ends in the middle of a line; it cannot tell a copy that has written nothing
   yet, or whole lines by chance, from a store that is as it should be. The end of a compressed file is not looked at.
 - Revisit when: someone loses rows this way.
