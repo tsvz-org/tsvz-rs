@@ -319,6 +319,22 @@ fn serve_answers_until_stop_and_leaves_nothing_behind() {
 }
 
 #[test]
+fn a_handler_serves_the_numbered_parts_beside_a_directory_of_the_stores_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = dir.path().join("s.tsvz");
+    fs::create_dir(&s).unwrap();
+    fs::write(dir.path().join("s.tsvz.1"), "a\t1\n").unwrap();
+    let mut served = Served::start(&s, &[]);
+    assert_eq!(ask(&s, "get\ta").lines, ["a\t1"]);
+    assert_eq!(ask(&s, "set\tb\t2").status, 0);
+    assert_eq!(ask(&s, "get\tb").lines, ["b\t2"]);
+    assert_eq!(ask(&s, "stop").status, 0);
+    assert_eq!(served.wait(), 0, "{}", served.stderr());
+    let part = dir.path().join("s.tsvz.1");
+    assert_eq!(fs::read_to_string(part).unwrap(), "a\t1\nb\t2\n");
+}
+
+#[test]
 fn a_quiet_handler_still_reports_writes_that_fail() {
     // -q prints errors only, and a write that fails is one.
     let dir = tempfile::tempdir().unwrap();

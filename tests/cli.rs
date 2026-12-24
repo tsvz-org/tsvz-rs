@@ -1801,6 +1801,118 @@ fn a_store_in_a_directory_one_may_not_enter_is_not_called_missing() {
     assert!(code == 1 && err.contains("no such store"), "{code} {err}");
 }
 
+/// Whether the file at `path` was opened since this call (inotify, so Linux only).
+#[cfg(target_os = "linux")]
+fn opens(path: &Path) -> impl FnOnce() -> bool {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: inotify_init1 returns a new descriptor, which `watch` then owns; the path is
+    // NUL-terminated.
+    let watch = unsafe {
+        let fd = libc::inotify_init1(libc::IN_NONBLOCK);
+        assert!(fd >= 0);
+        assert!(libc::inotify_add_watch(fd, c.as_ptr(), libc::IN_OPEN) >= 0);
+        fs::File::from_raw_fd(fd)
+    };
+    move || (&watch).read(&mut [0; 4096]).is_ok()
+}
+
+#[test]
+fn a_fifo_at_the_stores_name_is_never_opened_and_takes_no_row() {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Alone, with no numbered part: `set` wrote its row into it and exited 0, and the row was in no
+    // file; a compressed one waited for a reader for good.
+    for (name, linked) in [
+        ("s.tsvz", false),
+        ("s.tsvz", true),
+        ("s.tsvz.gz", false),
+        ("s.tsv", false),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let pipe = d.path().join(if linked { "pipe" } else { name });
+        let c = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: mkfifo reads the NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        if linked {
+            std::os::unix::fs::symlink("pipe", d.path().join(name)).unwrap();
+        }
+        // A reader held here, so that no open to write waits and what is written stays to be seen.
+        let mut held = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&pipe)
+            .unwrap();
+        #[cfg(target_os = "linux")]
+        let opened = opens(&pipe);
+        for op in [
+            &["set", "k", "v"][..],
+            &["append", "k", "v"],
+            &["delete", "k"],
+            &["setdefault", "k", "v"],
+            &["clear"],
+            &["scrub"],
+            &["pop", "k"],
+            &["popitem"],
+            &["read"],
+            &["get", "k"],
+            &["has", "k"],
+            &["len"],
+            &["keys"],
+            &["verify"],
+            &["parts"],
+            &["serve"],
+        ] {
+            if op == ["serve"] && name == "s.tsv" {
+                continue; // a loose file is not served
+            }
+            let args = [&op[..1], &[name], &op[1..]].concat();
+            let (code, out, err) = records(d.path(), &args);
+            assert_eq!((code, out.as_str()), (1, ""), "{args:?}: {err}");
+            assert!(err.contains("not a regular file"), "{args:?}: {err}");
+        }
+        #[cfg(target_os = "linux")]
+        assert!(!opened(), "{name} {linked}: the FIFO was opened");
+        assert_eq!(
+            held.read(&mut [0; 64]).unwrap(),
+            0,
+            "{name}: written into it"
+        );
+    }
+}
+
+#[test]
+fn a_directory_at_the_stores_name_leaves_its_numbered_parts_the_store() {
+    // A directory `s.tsvz` beside `s.tsvz.1` made every operation fail; it is no part (§17.2).
+    let d = tempfile::tempdir().unwrap();
+    fs::create_dir(d.path().join("s.tsvz")).unwrap();
+    fs::write(d.path().join("s.tsvz.1"), "a\t1\n").unwrap();
+    assert_eq!(
+        records(d.path(), &["get", "s.tsvz", "a"]),
+        (0, "a\t1\n".into(), String::new())
+    );
+    for op in [
+        &["set", "s.tsvz", "b", "2"][..],
+        &["append", "s.tsvz", "c", "3"],
+        &["delete", "s.tsvz", "c"],
+        &["setdefault", "s.tsvz", "d", "4"],
+        &["pop", "s.tsvz", "a"],
+        &["popitem", "s.tsvz"],
+        &["scrub", "s.tsvz"],
+    ] {
+        let (code, _, err) = records(d.path(), op);
+        assert_eq!(code, 0, "{op:?}: {err}");
+    }
+    assert_eq!(records(d.path(), &["read", "s.tsvz"]).1, "b\t2\n");
+    assert_eq!(records(d.path(), &["clear", "s.tsvz"]).0, 0);
+    assert_eq!(
+        records(d.path(), &["read", "s.tsvz"]),
+        (0, String::new(), String::new())
+    );
+    assert!(d.path().join("s.tsvz").is_dir());
+}
+
 #[test]
 fn a_backup_left_in_another_group_loses_its_group_bits() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
