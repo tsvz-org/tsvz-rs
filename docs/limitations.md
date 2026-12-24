@@ -71,26 +71,28 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   (`lost the handler`), naming no row, and the row is gone. (2) The client is killed after the answer was written and
   before it used it: the row is gone. Where the answer cannot be written, the handler puts the row back with
   `setdefault`; where a row written for its key since stays in its place, or the put-back cannot be written, the row
-  taken is printed on `serve`'s standard error.
+  taken is printed on `serve`'s standard error. (3) On the files, without a handler, the command is killed, or cut by a
+  Ctrl-C, after it deleted the row and before it printed it (from 0.2.7 on it deletes first, so that no two commands are
+  given the same row).
 - The way out, where one program takes the rows: `get` the row, use it, then `delete` it.
 - Why: a program killed just after its `pop` has lost the row too, so a kill can always cost one. A client's
   acknowledgement was measured (2026-12-23, prototypes for TSVZ 5.21): it needs a new exchange in both tools, helps
   new clients only, and gives some rows twice.
 - Revisit when: someone runs a job queue on `pop` and loses a row to a kill.
-- Approved: chief's decision C1092, 2026-12-23, not the user's words. To undo, the user says: "a pop through tsvz
-  serve must never lose its row to a kill".
+- Approved: chief's decisions C1092 and C1172 (on the files), 2026-12-23, not the user's words. To undo, the user says:
+  "a pop through tsvz serve must never lose its row to a kill".
 
 ### A `delete` made while a handler puts a popped row back is undone
 - Kind: known limitation
-- What the operator sees: a routed `pop` or `popitem` whose answer cannot be written, or whose row the command cannot
-  print, gets its row put back. A `delete` or `clear` of that key made between the pop and the put-back is not kept: the
-  row comes back.
+- What the operator sees: a `pop` or `popitem` whose answer the handler cannot write, or whose row the command cannot
+  print (with a handler or on the files), gets its row put back. A `delete` or `clear` of that key made between the pop
+  and the put-back is not kept: the row comes back.
 - Why: the put-back is a `setdefault`, which keeps a row written since but cannot tell a key deleted since from the one
   the pop itself deleted.
 - Revisit when: someone meets it. The plan until 0.2.5 was the client's acknowledgement (the entry above), which would
   have left no put-back.
-- Approved: chief's decision C1106, 2026-12-23, not the user's words. To undo, the user says: "a delete must hold while a
-  popped row is put back".
+- Approved: chief's decisions C1106 and C1172 (on the files), 2026-12-23, not the user's words. To undo, the user says:
+  "a delete must hold while a popped row is put back".
 
 ### A `scrub` killed while it rewrites a part in place can leave a store whose reads miss rows
 - Kind: known limitation
