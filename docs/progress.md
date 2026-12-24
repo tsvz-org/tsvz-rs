@@ -8,12 +8,13 @@ Open work lives here and nowhere else (RULES, "Long work: the progress file"). E
 
 ## Open work
 
-### tsvz-rs 0.2.10 (after 0.2.9)
-- **An append spins at full CPU while a part is listed but cannot be opened** (a listing that a network mount keeps; shown with a stand-in, no real case known): 1.94 s of CPU in 2 s, 0.008 with a sleep of 10 ms. In 0.2.9 alone: 0.2.8 gave an error at once. State: one line, on feat/0210 (e5a1cc0, 2026-12-24) with two wordings; its tests passed in the review, CI's steps and the Mac are owed. From: 0.2.9's last review, 2026-12-24, not asked.
-- **`scrub` and `clear` of a one-part store give up beside a program that keeps writing to it** ("the store kept changing", exit 1): a store of 20 MB with ten rows a second, or one of 200 MB with one a second, was never scrubbed (20 of 20; measured 2026-12-24, beside a `tsvz serve` with a direct writer too), so a nightly `scrub` there always failed. State: built (feat/0210, 6809fa3, 2026-12-24): once a write overtook the first read, the next is made under the file's lock, and other writers wait until the store is rewritten (at 200 MB up to 2 s, in `.gz` 4 s, in `.bz2` and `.xz` far longer: a deferral to 0.2.11, "Behind a `scrub` of a large ..."). Its first and final review is in and its mend taken: a damaged part is copied only while it is as it was read. In its re-review, the Mac runs; then CI's steps, chief's OK for the push. A delete never gave up. Files moved over the store's name faster than it is read stay as they are. From: 0.2.9's last fix, 2026-12-24, not asked.
+### tsvz-rs 0.2.11 (after 0.2.10)
+- **Behind a `scrub` of a large `.bz2` or `.xz` store beside a busy writer, others wait for the compression:** its members could be compressed side by side. State: not started; xz's memory for each worker first. Entry: "Behind a `scrub` of a large `.bz2` or `.xz` store ...". From: the review of 0.2.10, 2026-12-24, a deferral, not asked.
+- **A `scrub` of a store of several parts can copy a healthy part and call it damaged,** where only an earlier part is. State: not started. Entry: "A `scrub` of a store of several parts can copy a healthy part and call it damaged". From: the re-review of 0.2.10, 2026-12-24, a deferral, not asked.
+- **A message that comes through a server names the store twice** (`tsvz: s.tsvz: s.tsvz: scrub skipped: ...`), and README's "Upgrading to 0.2.10" lacks a line: several scrubs at once no longer leave copies of a store that is whole. State: not started, two small ones. Where: src/cli/route.rs:240. From: the run on the Mac and the reading of the notes, 2026-12-24, not asked.
 
 ### Standing rows
-- **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited: readers take no lock (TSVZ 5.3's read lock and gate), revisited when someone shares a file between tsvz-rs and another writer that rewrites it. The others there are known limitations, each with its approval.
+- **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited: the two of 0.2.11 above, and readers take no lock (TSVZ 5.3's read lock and gate), revisited when someone shares a file between tsvz-rs and another writer that rewrites it. The others there are known limitations, each with its approval.
 
 ## Standing decisions
 The user's rulings on how the cas repos are worked, one line each; a line changes only on the user's word. The cas monorepo's CLAUDE.md holds the same list, with how to reach the test machines.
@@ -27,7 +28,16 @@ The user's rulings on how the cas repos are worked, one line each; a line change
 - macOS (2026-11-11): tests run on the user's own always-on Mac, as a standard user made for them, never with sudo.
 
 ## Questions waiting for the user
-- Decided and answered questions (Q4 to Q14 and the C numbers of 0.1.4 to 0.2.6), and the Calls to confirm of 0.2.2 to 0.2.7, are in docs/progress/questions-decided.md (moved there word for word on 2026-12-23). Q15 and Q16 of 0.2.9 and 0.2.10 were decided on 2026-12-24 too (C1251, C1252). None is open.
+- Decided and answered questions (Q4 to Q14 and the C numbers of 0.1.4 to 0.2.6), and the Calls to confirm of 0.2.2 to 0.2.8, are in docs/progress/questions-decided.md (moved there word for word on 2026-12-23). Q15 and Q16 of 0.2.9 and 0.2.10 were decided on 2026-12-24 too (C1251, C1252). None is open.
+- **Calls to confirm from 0.2.10 (released 2026-12-24; no answer needed unless you would reverse one):**
+  - (1) A `scrub` or `clear` that used to give up beside a busy writer now holds the others back instead: once a write overtook its first read, the next read and the rewrite are made under the file's lock. At 200 MB of text others wait up to 2 s (`.gz` 4 s), at 100 MB up to 10 s in `.bz2` and 30 s in `.xz`; TSVZ.py's reads wait too. A `scrub` that nobody overtakes holds others back no longer than before.
+  - (2) Accepted by chief, not by you: a `scrub` or `clear` beside a program that writes without the lock (`>>`) can still give up, and a row that `>>` writes while the file is being rewritten is lost without a word, in every version so far (C1252; to undo: "no entry for it"); the entry on SMB mounts has the figures of a real mount and one loss more, an answered `set` beside a `pop` in a file of one column from another machine (C1251; to undo: "look for the cause of the lost set").
+  - (3) For programs that use the library: a `warnings` callback must not write to the store. A `scrub` or `clear` can call it with the file locked now, and that write would wait for ever. README and the notes say it.
+  - (4) Left out, as it would reverse a pick of yours ("Both (Recommended)", 2026-11-17): a rewrite that makes the one copy of a damaged part itself takes some 67 lines out, but a `scrub` that is tried again then keeps one copy and not one for each try. If you want the smaller code, say so.
+  - (5) The first build could rewrite a damaged file and keep a copy of another one; the review found it before the release. Several scrubs at once no longer leave copies of a store that is whole.
+  - (6) Deferred to 0.2.11, two of them with their entries: a `.bz2` or `.xz` store compressed on several cores, so that others wait less; a `scrub` of a store of several parts can copy a healthy part and call it damaged; two small ones.
+  - (7) Reviews with fewer readers than the rule asks: two outside second opinions were out (their plans' limits).
+  - (8) Agents' rule slips, nothing in the repo or on a machine affected: foreground waits, and a wrong image name for which Docker asked its public registry (nothing was pulled).
 - **Calls to confirm from 0.2.9 (released 2026-12-24; no answer needed unless you would reverse one):**
   - (1) A write that meets a file ending within a line lets go of the lock and looks again after 10 ms, until the end is the same twice. It ends a real loss (a write in the middle of a local `cp` cut lines out of the copy: most copies of 5 MB in forced tries with 0.2.8), at a price: beside a program that appends to the store directly and without a pause, in blocks that end within a line, a write, a server's reads and its stop wait, up to seconds. The main session's call, after five readers and a review; a smaller rule was looked for and not found.
   - (2) Accepted by chief, not by you: what a `cp` over a store in use can still lose (C1213; to undo: "wait longer behind a torn end, for the copy that stands still").
@@ -39,15 +49,5 @@ The user's rulings on how the cas repos are worked, one line each; a line change
   - (8) 0.2.8's change for compressed stores was run on a real SMB mount on 2026-12-24: no row twice from one host (none of 42,000, where 0.2.7 gave 31).
   - (9) Reviews with fewer readers than the rule asks: two outside second opinions were out (their plans' limits).
   - (10) Rule slips. The main session named `/dev/stdout` as the target of a pointless `cp` (checked at once: no device node changed), and an agent did the same once. Others, nothing in the repo or on a machine affected: heredocs, short foreground sleeps, `$(` inside double quotes, a container outside the queue.
-- **Calls to confirm from 0.2.8 (released 2026-12-24; no answer needed unless you would reverse one):**
-  - (1) 0.2.7 had slowed sets through a server beside a program that writes the file directly (24,000 a second to 200 at 100 MB), and its notes did not say so: it was found after that release. 0.2.8 ends it and says it. 0.2.7 was also published before its last CI run had reported; that run was green.
-  - (2) A `set` looks at no file any more, as TSVZ.py's. The price: a `#_write_ack_#` that another program writes straight to the file applies only once a request that reads has come upon it.
-  - (3) The compare of what was read before uses two checksums (CRC-32 and CRC-32C) in place of BLAKE3: it is there to notice another program's write, not an attacker's; a miss needs both to agree by chance.
-  - (4) Only a file, or a link to one, is a part of a store; a FIFO or a directory at the store's own name is an error. Writing to a loose `x.tsv` that is a link to `/dev/stdout` is that error too, where the rows went to a program before.
-  - (5) A handler's rows with one empty cell more or less than the files after a failed read (a row of 0.2.8): not an issue, closed; every value is the same and the spec lets a reader do so.
-  - (6) Deferred to 0.2.9, with its entry: a file copied over a served store at the moment a write lands can cost that write, as in 0.2.6 and 0.2.7.
-  - (7) What 0.2.8 changes for a compressed store on an SMB mount was tried in a stand-in for such a mount (no row given twice), not yet on a real one; the entry says so.
-  - (8) Reviews with fewer readers than the rule asks: two outside second opinions were out (their plans' limits).
-  - (9) Rule slips, nothing in the repo or on a machine affected: heredocs, short foreground sleeps.
 ## Closed
 - Closed rows, one line each, newest first: docs/progress-closed.md.
