@@ -551,10 +551,10 @@ impl Engine {
             return Ok(None);
         }
         // Another program's `#_write_ack_#` applies once a request that reads has come upon it: to
-        // look for one here would cost each `set` a stat of every part, and a compare of all that was
-        // read of the last after that program's every write. The files are followed only past one of
-        // ours that is written, or has failed (they say which), and where no state is at hand: the
-        // store was missing, or could not be read again after a `scrub`.
+        // look for one here would cost each `set` a stat of every part and, each time that program
+        // wrote, a compare of all that was read of the last. The files are followed only past a
+        // marker of ours that is written or has failed, as they say which, and where no state is at
+        // hand: the store was missing, or could not be read again after a `scrub`.
         let landed = |seq| seq <= lock(&self.batcher.queue).written;
         if st.store.is_none() || st.queued_ack.is_some_and(landed) {
             let _ = self.fresh(st);
