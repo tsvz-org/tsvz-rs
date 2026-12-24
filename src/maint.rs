@@ -2682,11 +2682,19 @@ mod tests {
             assert_eq!(files(dir.path()), ["s.tsvz", "s.tsvz.1"], "{why}");
             assert_eq!(fs::read_to_string(&p).unwrap(), prefix);
         }
-        // A part that cannot be read at all is an error, and nothing is written either.
+        // A part that can be looked at and not read is an error, and nothing is written either.
+        // SAFETY: geteuid only reads the process's user id.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root reads every file");
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
         fs::write(&p, "a\t1\n").unwrap();
-        std::os::unix::fs::symlink("s.tsvz.1", dir.path().join("s.tsvz.1")).unwrap();
+        let shut = dir.path().join("s.tsvz.1");
+        fs::write(&shut, "x\t9\n").unwrap();
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
         fs::write(dir.path().join("s.tsvz.4"), "b\t2\n").unwrap();
         assert!(matches!(scrub(&p, &opts()), Err(Error::Io { .. })));
         assert_eq!(files(dir.path()), ["s.tsvz", "s.tsvz.1", "s.tsvz.4"]);

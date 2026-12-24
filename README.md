@@ -144,8 +144,9 @@ Stores and the handler protocol need nothing, nor does the library's documented 
 - **A directory whose name looks like a part's no longer stops a store.** With a directory `s.tsvz.d`
   beside `s.tsvz` (`d` is a hexadecimal number) every write failed and a `read` exited 1. With a FIFO of
   such a name a read hung, and a `set` wrote its row into it, said it was done, and the row was gone. Only a
-  file, or a link to one, is a part now, as [§17.2](https://tsvz.org) says since TSVZ 5.23. A link that
-  leads nowhere is still a part that cannot be read, as its rows may be on a disk that is not mounted.
+  file, or a link to one, is a part now, as [§17.2](https://tsvz.org) says since TSVZ 5.23. A
+  numbered part that is a link leading nowhere is still a part that cannot be read, as its rows may be on
+  a disk that is not mounted.
 
 ## Upgrading to 0.2.7 from 0.2.6
 

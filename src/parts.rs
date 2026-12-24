@@ -53,7 +53,8 @@ impl Stamp {
 
 /// The parts of the store at `store`, in replay order (§17.3): the unnumbered file when it
 /// exists, then the numbered parts `<store-without-codec>.<ordinal>[.<codec>]` by ordinal
-/// value. `.rotated` parts and unknown codec suffixes are skipped (§19.5). A missing
+/// value. `.rotated` parts and unknown codec suffixes are skipped (§19.5), and so is what is no
+/// file (§17.2), such as a directory; a numbered link that leads nowhere is a part. A missing
 /// directory gives no parts; a store path that is a directory, or a directory that cannot be
 /// listed, or cannot be entered and lists no numbered part, is an error.
 pub fn list(store: &Path) -> Result<Vec<Part>, Error> {
