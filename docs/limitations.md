@@ -153,14 +153,23 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### Behind a `scrub` of a large `.bz2` or `.xz` store beside a busy writer, other programs wait for the compression
 - Kind: deferred
-- What the operator sees: where a write overtook a `scrub`'s first read, other programs' writes wait until the store is read again,
-  compressed and rewritten: for 100 MB of text up to 7 s in `.bz2` and 15 s in `.xz` (0.2.10; `.gz` 4 s at 200 MB). 0.2.9 gave up instead,
-  with nothing written.
+- What the operator sees: where a write overtook a `scrub`'s first read, other programs' writes, and TSVZ.py's reads, wait until the
+  store is read again, compressed and rewritten: for 100 MB of text up to 10 s in `.bz2` and 30 s in `.xz` (0.2.10; `.gz` 4 s at 200 MB).
+  0.2.9 read and compressed again with nobody held back, and gave up, with nothing written, where a write came each of three times.
 - The way out: keep such a store in `.gz` or `.zst`, or scrub it when nobody writes.
 - Why: the file is compressed under its lock, on one core. Compressing before the lock is what lost the race in 0.2.9; its members could be
   compressed side by side, for which xz's memory for each worker needs a look first.
 - Revisit when: 0.2.11.
 - Noted: 2026-12-24, found by the review of 0.2.10; a deferral, not asked.
+
+### A `scrub` of a store of several parts can copy a healthy part and call it damaged
+- Kind: deferred
+- What the operator sees: where a `scrub` compacts the older parts of a store into the last of them in place, and only an earlier one is damaged,
+  the copy `<part>.damaged-<time>` is of that last part, which is whole, and the warning calls it damaged. No bytes are lost: the
+  damaged part is renamed, not removed. 0.2.9 and before do the same.
+- Why: the copy is made of the part that is rewritten, whichever part the damage was found in.
+- Revisit when: 0.2.11.
+- Noted: 2026-12-24, found by the re-review of 0.2.10; a deferral, not asked.
 
 ### A loose scrub does not follow a TSVZ.py reader given a one-column header for a multi-column file
 - Kind: known limitation

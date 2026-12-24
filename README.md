@@ -140,19 +140,17 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 
 ## Upgrading to 0.2.10 from 0.2.9
 
-Stores and the handler protocol need nothing, nor does the library's documented API. Restart a running
-`tsvz serve` after upgrading.
+Stores and the handler protocol need nothing. A library's `warnings` callback must not write to the store:
+a `scrub` or `clear` can now call it with the file locked. Restart a running `tsvz serve` after upgrading.
 
 - **`scrub` and `clear` get through beside a program that keeps writing to the file**, on the files and
   through this tool's `tsvz serve` (TSVZ.py 5.26's can still give up). 0.2.9 gave up (`the store kept
-  changing`, exit 1) where a row came during each of three reads: whenever a `.tsvz` of 20 MB got ten rows a
-  second, or one of 200 MB a row a second, during a `scrub`. Now, once a write overtook the first read, the
-  file is read again under its lock, and other programs' writes, and TSVZ.py's reads, wait until it is
-  rewritten. **So a nightly `scrub` that always failed now makes them wait:** for 200 MB of text on a fast
-  disk up to 2 s (`.gz` 4 s, `.bz2` some 15 s, `.xz` 30 to 45 s, as it is compressed again), and behind a
-  `clear` under 1 s (`.bz2` and `.xz` 4 to 6 s). Beside a program that takes no lock (`>>`), files moved over
-  the store all the time, or on an SMB mount of a Linux client before 7.0, both can still give up, with
-  nothing written. A store of several parts, or one that only its server writes to, never met this.
+  changing`, exit 1) where a row came during each of three reads. Now, once a write overtook the first read,
+  the file is read again under its lock. **Other programs' writes, and TSVZ.py's reads, then wait until it
+  is rewritten:** on a fast disk up to 2 s for 200 MB of text (`.gz` 4 s), and for 100 MB up to 10 s in
+  `.bz2` and 30 s in `.xz`; behind a `clear` up to 3 s. Beside a program that takes no lock (`>>`), or on an
+  SMB mount of a Linux client before 7.0, both can still give up; and a row that `>>` writes while the file
+  is being rewritten is lost, as before.
 - A write no longer keeps a CPU busy while a network mount goes on listing a part that is gone: it waits
   10 ms before it looks again.
 

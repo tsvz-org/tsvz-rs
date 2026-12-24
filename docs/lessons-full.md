@@ -630,7 +630,7 @@ entries go last, in the same commit as the change:
   lock (it goes with the first close of a read), an SMB mount that keeps reads out under a lock.
 - What to watch: whatever takes the lock itself waits for good once its caller holds it. Two steps would have, the copy of a damaged part
   and a clear's deletions when a part had been added meanwhile; each has a test that hangs then. And the read goes by the file's name,
-  the copy and the rewrite by the locked file: a damaged file moved to the name between the two was read, the locked one copied in its
+  the copy and the rewrite by the locked file: a damaged file moved to the name once the lock was taken was read, the locked one copied in its
   place, and the next try took that copy for its own and rewrote the damaged file. Now a part is copied only while it is as it was read,
   as it is rewritten only then; that also ends the copies of a part that was not damaged but in the middle of another scrub's rewrite.
 - Lesson: when an optimistic try is overtaken, make the next one under the lock, not the same try again: what overtook it once comes at
