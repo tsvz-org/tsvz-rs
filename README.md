@@ -138,7 +138,8 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 
 ## Upgrading to 0.2.8 from 0.2.7
 
-Stores and the handler protocol need nothing, nor does the library's documented API.
+Stores and the handler protocol need nothing, nor does the library's documented API. Restart a running
+`tsvz serve` after upgrading.
 
 - **A directory whose name looks like a part's no longer stops a store.** With a directory `s.tsvz.d`
   beside `s.tsvz` (`d` is a hexadecimal number) every write failed and a `read` exited 1. With a FIFO of
