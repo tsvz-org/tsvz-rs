@@ -5,7 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::escape::{self, is_marker_key};
 use crate::name::{self, Format};
@@ -372,6 +372,11 @@ fn last_line(file: &File) -> io::Result<End> {
 /// at most (of 100 MB: 5 ms in the median copy, 52 at most). And no shorter with more looks: each is a
 /// chance to come upon the end of a line in the middle of the copy (1 ms apart, 10 of 200 writes were lost
 /// under a copy of 5 MB, and none 10 ms apart).
+///
+/// Also how long a name has to lead elsewhere than to the file that it opens, with neither file changed,
+/// for that to be how the name is ([`Writer::append_batch`]): no shorter than a tick of the clock that file
+/// times are taken from (10 ms at most; a file system that keeps whole seconds is not covered), so that a
+/// file put at the name since shows a newer time.
 const HOLD_STILL: Duration = Duration::from_millis(10);
 
 /// How a turn of an append ended ([`Writer::append_batch`]).
@@ -549,9 +554,13 @@ impl Writer {
         // ([`last_line`]). There is no count of turns: past the second look at an end, another one follows
         // only a change that another program made since the last, and what would stay as it is, however
         // often it was looked at, is an answer (a link that leads nowhere, an end that is as the turn
-        // before found it). So an append waits as long as others go on, as it does for the lock. Only a
-        // store with no part yet is created: a part's name is never made anew once it has gone.
+        // before found it, a name that opens another file than it names). So an append waits as long as
+        // others go on, as it does for the lock. Only a store with no part yet is created: a part's name
+        // is never made anew once it has gone.
         let mut unsettled: Option<End> = None;
+        // Where the name did not lead to the file that it opened: the stamps of that file and of what the
+        // name led to, and since when they have been so.
+        let mut elsewhere: Option<([Option<parts::Stamp>; 2], Instant)> = None;
         loop {
             // Sampled before the listing, so that a name made meanwhile shows as a change.
             let dir = self.dirs.stamp(&self.store);
@@ -603,7 +612,29 @@ impl Writer {
             // symbolic link (its target is elsewhere); else listed again.
             let unchanged = !linked && dir.is_some() && parts::DirStamp::of(&self.store) == dir;
             let active = unchanged || parts::active(&self.store)?.path == part.path;
-            if !active || !names(path, &file) {
+            if !active {
+                continue;
+            }
+            if !names(path, &file) {
+                // A file put at the name meanwhile is for the next turn. Putting it there moves its change
+                // time, so where both stamps stay for longer than a tick of that clock, nothing was put
+                // there: the name opens another file than its `stat` describes (on macOS a link to
+                // /dev/stdout: two devices), and no further turn would find it otherwise.
+                let named = std::fs::metadata(path).ok().map(|m| parts::Stamp::of(&m));
+                let seen = [stamp(&file).ok(), named];
+                match elsewhere {
+                    Some((before, since)) if before == seen => {
+                        if since.elapsed() >= HOLD_STILL {
+                            return Err(Error::Refused(format!(
+                                "{}: the file that this name opens is not the one that its stat describes; nothing was written",
+                                path.display()
+                            )));
+                        }
+                        drop(guard);
+                        std::thread::sleep(HOLD_STILL);
+                    }
+                    _ => elsewhere = Some((seen, Instant::now())),
+                }
                 continue;
             }
             // The warning of a cut tail is sent once the lock is let go, whatever else happened:
@@ -1299,6 +1330,115 @@ mod tests {
                     "{name}"
                 );
             }
+        }
+    }
+
+    /// Put a link to `target` at `name`, in one step.
+    fn relink(target: &Path, name: &Path) {
+        let new = name.with_extension("new");
+        std::os::unix::fs::symlink(target, &new).unwrap();
+        fs::rename(&new, name).unwrap();
+    }
+
+    #[test]
+    fn a_name_that_opens_another_file_than_it_names_is_an_error() {
+        // On macOS `stat` of a link to /dev/stdout and `fstat` of the file that it opens give two devices,
+        // so no turn finds the name to lead to its file: an append went round without end. Here a link
+        // leads to one file as it is opened and to another as it is looked at, and neither file changes.
+        for name in ["s.tsvz", "s.tsv"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(name);
+            let (opened, looked) = (dir.path().join("opened"), dir.path().join("looked"));
+            fs::write(&opened, "a\t1\n").unwrap();
+            fs::write(&looked, "b\t2\n").unwrap();
+            relink(&opened, &p);
+            let (q, one, other, mut turns) = (p.clone(), opened.clone(), looked.clone(), 0);
+            another_program(move |at| match at {
+                "listed" => relink(&one, &q),
+                "opened" => {
+                    turns += 1;
+                    assert!(turns < 10, "goes round without end");
+                    relink(&other, &q);
+                }
+                _ => {}
+            });
+            let done = Writer::open(&p)
+                .unwrap()
+                .append(&[Record::from_args("c", &["3".into()])]);
+            let e = done.unwrap_err().to_string();
+            assert!(e.contains("not the one that its stat"), "{name}: {e}");
+            assert_eq!(fs::read_to_string(&opened).unwrap(), "a\t1\n", "{name}");
+            assert_eq!(fs::read_to_string(&looked).unwrap(), "b\t2\n", "{name}");
+        }
+    }
+
+    #[test]
+    fn an_append_goes_on_while_two_files_take_turns_at_the_store_s_name() {
+        // Links to the same two files, renamed over the store in turn: each turn can open the file that the
+        // one before opened and find the name at the other, as where a name never leads to what it opens.
+        // Their change times tell the two apart.
+        for name in ["s.tsvz", "s.tsv"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(name);
+            let (a, b, new) = (
+                dir.path().join("a"),
+                dir.path().join("b"),
+                dir.path().join("t"),
+            );
+            fs::write(&a, "").unwrap();
+            fs::write(&b, "").unwrap();
+            fs::hard_link(&a, &p).unwrap();
+            let (q, one, other, mut left) = (p.clone(), a.clone(), b.clone(), 10);
+            let put = move |file: &Path| {
+                fs::hard_link(file, &new).unwrap();
+                fs::rename(&new, &q).unwrap();
+                let _ = fs::remove_file(&new); // (renamed onto a link of the same file, it stays)
+            };
+            another_program(move |at| match at {
+                "listed" if left > 0 => put(&one),
+                "opened" if left > 0 => {
+                    left -= 1;
+                    put(&other);
+                }
+                _ => {}
+            });
+            Writer::open(&p)
+                .unwrap()
+                .append(&[Record::from_args("c", &["3".into()])])
+                .unwrap();
+            assert_eq!(fs::read_to_string(&b).unwrap(), "c\t3\n", "{name}");
+            assert_eq!(fs::read_to_string(&a).unwrap(), "", "{name}");
+        }
+    }
+
+    /// The fault itself: Linux has no such name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_append_to_a_link_to_an_open_descriptor_is_an_error() {
+        use std::os::fd::AsRawFd;
+        for name in ["s.tsvz", "s.tsv"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (real, p) = (dir.path().join("real"), dir.path().join(name));
+            fs::write(&real, "a\t1\n").unwrap();
+            let held = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&real)
+                .unwrap();
+            std::os::unix::fs::symlink(format!("/dev/fd/{}", held.as_raw_fd()), &p).unwrap();
+            let mut turns = 0;
+            another_program(move |at| {
+                if at == "opened" {
+                    turns += 1;
+                    assert!(turns < 10, "goes round without end");
+                }
+            });
+            let done = Writer::open(&p)
+                .unwrap()
+                .append(&[Record::from_args("c", &["3".into()])]);
+            let e = done.unwrap_err().to_string();
+            assert!(e.contains("not the one that its stat"), "{name}: {e}");
+            assert_eq!(fs::read_to_string(&real).unwrap(), "a\t1\n", "{name}");
         }
     }
 
