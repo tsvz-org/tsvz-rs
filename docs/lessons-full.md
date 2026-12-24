@@ -542,3 +542,19 @@ entries go last, in the same commit as the change:
   without that part's rows, and without a word.
 - What it costs: nothing for most file systems, whose listing says what each name is; one look for a link.
 - Lesson: a name is not enough to take a thing for a store's: look at what it is, and let a look that fails keep it.
+
+## 2026-12-23 A `set` looks at no file
+- Changed: a handler answers a `set`, `append` or `delete` from the state it holds. A `#_write_ack_#` or `#_member_size_#` that
+  another program writes straight to the file applies once a request that reads has come upon it, as in TSVZ.py, where the next
+  `set` obeyed it before. One set through the handler applies at once, as before.
+- Why we had to change: each `set` asked the system for every part's stamp, and since 0.2.7 a write of another program found so had
+  all that was read of the store compared: with a row appended directly to a 100 MB store every 10 ms, one client made 200
+  sets a second, where 0.2.6 made 24,000. And the first findings of two of 0.2.7's three review rounds were in that look: the
+  handler's own batch under way taken for another program's, then `set`s that waited for another client's sync.
+- Original design was wrong because: a `set` needs nothing of the files but two advisory markers (§12.4.3), and to have them
+  exact it made the look that a read makes. Each guard that made the look cheaper (one look for the requests that waited
+  together, the stamp of its own appends, a batch under way that is not judged) was a state more to get wrong.
+- What stays: the handler follows the files past a `#_write_ack_#` that it queued itself, as its batch may have failed, and where
+  it holds no state (the store was missing at the last read), as an empty state would relax a store that says `disk`.
+- Lesson: a request that needs nothing of a shared thing asks nothing of it: to have an advisory value exact at every request is
+  paid by every request, and each guard that makes the look cheaper is a state that can be wrong.

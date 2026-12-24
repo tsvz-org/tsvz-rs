@@ -667,7 +667,7 @@ impl Store {
     }
 
     /// Whether every part but the last is as it was when it was opened.
-    pub(crate) fn earlier_parts_kept(&self) -> bool {
+    fn earlier_parts_kept(&self) -> bool {
         #[cfg(test)]
         if TORN.with(|t| t.replace(t.get().saturating_sub(1))) > 0 {
             return false;
@@ -1091,7 +1091,7 @@ impl Store {
     /// the directory is as the last check found it and old enough for its timestamp to show a
     /// change; else they are listed, and the directory's timestamp recorded when they are,
     /// unless part 0 was a symbolic link in that listing.
-    pub(crate) fn same_parts(&mut self) -> Result<bool, Error> {
+    fn same_parts(&mut self) -> Result<bool, Error> {
         // Where the directory's timestamp is kept (parts::DirTrust), the same device, inode and
         // timestamp, not too recent when last listed, mean the same names; elsewhere (a union
         // file system shows one branch's; network ones lag) it is listed.
@@ -1195,10 +1195,9 @@ impl Store {
         Ok(Refreshed::Reloaded)
     }
 
-    /// The last part, and its stamp at the last look: its bytes up to then at least were read.
-    pub(crate) fn last_look(&self) -> Option<(PathBuf, Stamp)> {
-        let at = self.follow.stamps.last().copied().flatten()?;
-        Some((self.parts.last()?.path.clone(), at))
+    /// The last part's stamp at the last look: its bytes up to then at least were read.
+    pub(crate) fn last_look(&self) -> Option<Stamp> {
+        self.follow.stamps.last().copied().flatten()
     }
 
     /// Whether [`Store::refresh`] would take longer to read what the last part has more than to
@@ -1218,7 +1217,7 @@ impl Store {
     /// since `file` was opened, or a part begun after it.
     pub(crate) fn ends_in(&self, file: &File) -> Result<bool, Error> {
         let meta = file.metadata().map_err(|e| Error::io(&self.path, e))?;
-        Ok(self.last_look().is_some_and(|(_, at)| at.ino == meta.ino()))
+        Ok(self.last_look().is_some_and(|at| at.ino == meta.ino()))
     }
 
     /// Replay what was appended to the last part, whose stamp is now `stamp`; None when it changed
@@ -2465,7 +2464,7 @@ mod tests {
                     drop(clock);
                     clock = parts::Stopped::after(&p, 1_000_000);
                 }
-                s.follow.own = s.last_look().map(|(_, at)| at); // as a handler notes each look
+                s.follow.own = s.last_look(); // as a handler notes each look
                 let did = [Refreshed::Followed, Refreshed::Unchanged][look];
                 assert_eq!(s.refresh().unwrap(), did);
             }
@@ -2500,7 +2499,7 @@ mod tests {
             let p = write(dir.path(), "s.tsvz", b"a\t1\nb\t1\n");
             let _late = parts::RunAhead::by(5); // no look comes right after a write
             let mut s = Store::open(&p, Options::default()).unwrap();
-            let (_, look) = s.last_look().unwrap();
+            let look = s.last_look().unwrap();
             // (a file system that keeps whole seconds)
             std::thread::sleep(std::time::Duration::from_millis(1100));
             let written = fs::metadata(&p).unwrap().modified().unwrap();
@@ -2539,13 +2538,13 @@ mod tests {
         stamp.size += 4;
         let did = s.follow_append(stamp, false, None).unwrap();
         assert_eq!(did, Some(Refreshed::Unchanged));
-        assert_ne!(s.last_look().unwrap().1, stamp);
+        assert_ne!(s.last_look().unwrap(), stamp);
         // Nor does the first read take it (here of a file of sysfs, which says 4,096 bytes).
         let link = dir.path().join("sys.tsvz");
         std::os::unix::fs::symlink("/sys/kernel/uevent_seqnum", &link).unwrap();
         if let Ok(held) = fs::read(&link) {
             let s = Store::open(&link, Options::default()).unwrap();
-            assert_eq!(s.last_look().unwrap().1.size, held.len() as u64);
+            assert_eq!(s.last_look().unwrap().size, held.len() as u64);
         }
     }
 
@@ -2666,7 +2665,7 @@ mod tests {
             let _late = owns.then(|| parts::RunAhead::by(5));
             let mut s = Store::open(&p, Options::default()).unwrap();
             for step in 0..25 {
-                let mut own = s.last_look().map(|(_, at)| at);
+                let mut own = s.last_look();
                 for act in 0..1 + below(2) {
                     let text: String = (0..1 + below(4)).map(|_| line(&mut below)).collect();
                     if owns && below(3) > 0 {
