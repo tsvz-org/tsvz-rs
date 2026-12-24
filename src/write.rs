@@ -1325,7 +1325,11 @@ mod tests {
                     }
                 });
                 let mut w = Writer::open(&p).unwrap();
+                let begun = Instant::now();
                 w.append(&[Record::from_args("c", &["3".into()])]).unwrap();
+                // Each time that it was gone: a mount can go on listing it, and would keep a CPU busy.
+                let waited = begun.elapsed() >= 10 * HOLD_STILL;
+                assert!(waited || !moved_away, "{name}: no wait");
                 assert_eq!(
                     read(&p),
                     [("c".to_string(), vec!["3".to_string()])],

@@ -434,12 +434,15 @@ fn match_owner(copy: &File, part: &std::fs::Metadata) -> io::Result<()> {
 
 /// Copy a damaged part's bytes to `<part>.damaged-<local time>` (`.1`, `.2`, … when taken) and
 /// sync it, before a rewrite drops the damage (§4.10, §16.6), as TSVZ.py does; under the part's lock,
-/// `held` ([`lock_to_read`]) or one taken here.
+/// `held` ([`lock_to_read`]) or one taken here. None, and no copy, where the part no longer has the
+/// stamp it had before it was read: the damage can be another file's, put at the name since it was
+/// locked, or none, where another scrub was rewriting the part under the read.
 fn backup(
     path: &Path,
+    expect: Stamp,
     held: Option<&lock::Guard<'_>>,
     options: &Options,
-) -> Result<PathBuf, Error> {
+) -> Result<Option<PathBuf>, Error> {
     let io = |e: io::Error| Error::io(path, e);
     let opened;
     let (mut file, own) = match held {
@@ -450,12 +453,15 @@ fn backup(
         }
     };
     let part = file.metadata().map_err(io)?;
+    if Stamp::of(&part) != expect {
+        return Ok(None);
+    }
     let target = copy_damaged(path, &part, &mut file)?;
     // Told once a lock taken here is let go: a callback that opens the part would release a classic
     // one (docs/limitations.md), which a held one never is.
     drop(own);
     tell_kept(path, &target, options);
-    Ok(target)
+    Ok(Some(target))
 }
 
 /// Write the bytes of the damaged part at `path` (`part`, its metadata), read from `bytes`, to a
@@ -823,11 +829,15 @@ fn attempt(
     }
     let mut copy = None;
     if s.damaged() || s.stopped().is_some() {
+        let read = before[before.len() - 1];
         copy = match backed_up.last() {
-            Some((at, path)) if *at == before[before.len() - 1] => Some(path.clone()),
+            Some((at, path)) if *at == read => Some(path.clone()),
             _ => {
-                let path = read!(backup(&target.path, held.as_ref(), options), Step::Again);
-                backed_up.push((before[before.len() - 1], path.clone()));
+                let made = backup(&target.path, read, held.as_ref(), options);
+                let Some(path) = read!(made, Step::Again) else {
+                    return Ok(Step::Again(None)); // the part changed under the read
+                };
+                backed_up.push((read, path.clone()));
                 Some(path)
             }
         };
@@ -1933,8 +1943,28 @@ mod tests {
         options.warnings = Some(std::sync::Arc::new(move |_: &Warning| {
             sink.lock().unwrap().push(lock::locked_elsewhere(&part))
         }));
-        backup(&p, None, &options).unwrap();
+        backup(&p, stamp(&p).unwrap(), None, &options).unwrap();
         assert_eq!(*seen.lock().unwrap(), [false], "locked while it was sent");
+    }
+
+    #[test]
+    fn a_damaged_part_is_copied_only_as_it_was_read() {
+        // A damaged file moved over the store once a scrub had locked the one there: the copy would be
+        // made through the lock, of the wrong file, and the next try, which finds the damaged file as it
+        // was, would take that copy for its own and rewrite it. And a part that another scrub was
+        // rewriting under the read is not damaged: a copy of it would say so.
+        let dir = tempfile::tempdir().unwrap();
+        let (p, new) = (dir.path().join("s.tsvz"), dir.path().join("new"));
+        fs::write(&p, "a\t1\n").unwrap();
+        fs::write(&new, "b\t1\n\0\0c\t3\n").unwrap();
+        let file = open_to_rewrite(&p).unwrap();
+        let held = lock::lock(&file).unwrap();
+        fs::rename(&new, &p).unwrap();
+        let moved = stamp(&p).unwrap();
+        assert_eq!(backup(&p, moved, Some(&held), &opts()).unwrap(), None);
+        fs::write(&p, "b\t1\nc\t3\n").unwrap();
+        assert_eq!(backup(&p, moved, None, &opts()).unwrap(), None);
+        assert_eq!(files(dir.path()), ["s.tsvz"], "no copy");
     }
 
     /// Append `text` to `p` as a program does that takes no lock.
