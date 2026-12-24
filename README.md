@@ -147,7 +147,9 @@ Stores and the handler protocol need nothing, nor does the library's documented 
   such a name a read hung, and a `set` wrote its row into it, said it was done, and the row was gone. Only a
   file, or a link to one, is a part now, as [§17.2](https://tsvz.org) says since TSVZ 5.23. A
   numbered part that is a link leading nowhere is still a part that cannot be read, as its rows may be on
-  a disk that is not mounted.
+  a disk that is not mounted. So too at the store's own name: a directory `s.tsvz` beside `s.tsvz.1` no
+  longer makes every command fail, and a FIFO with no numbered part, into which a `set` wrote a row that
+  was then gone, is an error now (`not a regular file`) and is not opened.
 
 ## Upgrading to 0.2.7 from 0.2.6
 
