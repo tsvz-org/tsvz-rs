@@ -1741,6 +1741,62 @@ mod tests {
 
     /// A key is named as a reader names its cell: the encoding trimmed, then decoded (a line break
     /// or a delimiter at its end stays, a blank goes); None for a key no row can have.
+    #[cfg(feature = "cli")]
+    #[test]
+    fn every_row_of_a_one_column_file_has_lines_that_go_with_it() {
+        // Else a `pop` of it would find none to take out, and go round for ever: a `-d e` file can
+        // hold a row (`#_d`, of a `#_defaults_#` line) whose key alone would be a comment.
+        use crate::{Options, Scope, Store};
+        let bits = [
+            "#",
+            "#_defaults_#",
+            "a",
+            " ",
+            "\r",
+            "\0",
+            "\u{b}",
+            "\u{85}",
+            "\u{feff}",
+            "\u{fffd}",
+            "<LF>",
+            "<sep>",
+            "</LF/>",
+            "</sep/>",
+            "e",
+            "\t",
+            "\n",
+            "\n",
+            "\n",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f.tsv");
+        let mut rows = 0;
+        for _ in 0..4000 {
+            let some: String = (0..below(12)).map(|_| bits[below(bits.len())]).collect();
+            let text = ["k\n", &some].concat();
+            std::fs::write(&p, &text).unwrap();
+            let d = b"\t,e/"[below(4)];
+            let options = Options {
+                delimiter: Some(d),
+                scope: Scope::KeysOnly,
+                ..Options::default()
+            };
+            for (key, _) in Store::open(&p, options).unwrap().iter() {
+                rows += 1;
+                let left = without(&text, d, &[key]);
+                assert!(matches!(left, Some(Some(_))), "{key:?} of {text:?} at {d}");
+            }
+        }
+        assert!(rows > 4500, "{rows}");
+    }
+
     #[test]
     fn a_key_is_named_as_a_reader_names_its_cell() {
         for (key, d, named) in [

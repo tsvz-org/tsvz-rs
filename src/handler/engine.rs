@@ -1,6 +1,7 @@
 //! One store's live state for its handler (§21.7–§21.9).
 //!
-//! The state follows the files: every write is appended by one writer thread and comes back
+//! The state follows the files: every write is appended by one writer thread, or while that has
+//! nothing to write by a `pop`, `popitem` or `setdefault` itself ([`ops::settle`]), and comes back
 //! through `Store::refresh`, like any other writer's (§21.1.2). A request that reads waits until
 //! every queued write is written, then refreshes, so it sees every write acknowledged before it
 //! and every record committed to the files before it (§21.8.1), and what it answers is what a
@@ -19,7 +20,7 @@ use crate::maint::{self, Outcome};
 use crate::name::{self, Format};
 use crate::ops::{self, Out, Plan};
 use crate::parts::Stamp;
-use crate::write::{Record, Writer};
+use crate::write::{Appended, Record, Writer};
 use crate::{Error, Options, Scope, Store, WarnFn, Warning, escape, parts};
 
 /// The message of a read operation on a store that does not exist (§20.2.2).
@@ -56,11 +57,10 @@ struct Queue {
     outcomes: HashMap<u64, Result<(), String>>,
     /// The last batch's error, until a batch is written again.
     failing: Option<String>,
-    /// The part the last batch went to and its stamp just after; None before the first batch
-    /// and after a failed one.
+    /// The last part, and its stamp while nothing but this handler's own appends came since the
+    /// store last followed it: set by each follow, and moved on by each append that found the part
+    /// so. None once an append found that another writer wrote.
     own: Option<(PathBuf, Stamp)>,
-    /// How many batches found their part changed since the last one: other writers wrote.
-    foreign: u64,
     /// Each part a batch was appended to without an fsync since, by path and inode, with the
     /// file it was appended through.
     unsynced: Vec<(PathBuf, u64, File)>,
@@ -75,7 +75,34 @@ struct Queue {
     closing: bool,
 }
 
-/// The single appender of the store (§18.3): each turn appends everything queued as one batch.
+impl Queue {
+    /// Note an append of this handler's. The files of other parts that await an fsync are given
+    /// back, for [`Batcher::sync_left`]: they get no more of our appends, so that open files do not
+    /// pile up until stop.
+    fn landed(&mut self, appended: Appended) -> Vec<(PathBuf, u64, File)> {
+        let ours = self.own.take().is_some_and(|(_, at)| at == appended.before);
+        self.own = ours.then(|| (appended.part.clone(), appended.after));
+        self.failing = None;
+        let (part, ino) = (appended.part, appended.after.ino);
+        let listed = |(p, i, _): &(PathBuf, u64, File)| *p == part && *i == ino;
+        let (this, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unsynced)
+            .into_iter()
+            .partition(listed);
+        if !appended.synced {
+            // (a durable append's fdatasync covers the file)
+            self.unsynced = this;
+            if self.unsynced.is_empty() {
+                self.unsynced.push((part, ino, appended.file));
+            }
+        }
+        // Counted until they are synced, so that a flush (stop) waits for them.
+        self.syncing += usize::from(!others.is_empty());
+        others
+    }
+}
+
+/// The store's writer thread (§18.3): each turn appends everything queued as one batch. A `pop`,
+/// `popitem` or `setdefault` appends itself, once nothing is queued ([`Engine::change`]).
 struct Batcher {
     store: PathBuf,
     queue: Mutex<Queue>,
@@ -117,25 +144,60 @@ impl Batcher {
         }
     }
 
-    /// The last sequence number written (or failed), and the count of batches that found
-    /// other writers' data.
-    fn progress(&self) -> (u64, u64) {
-        let q = lock(&self.queue);
-        (q.written, q.foreign)
+    /// The last sequence number written (or failed).
+    fn written(&self) -> u64 {
+        lock(&self.queue).written
     }
 
-    /// Whether the files may hold data of other writers that the last follow, which saw
-    /// `foreign` such batches, did not: none when every batch since found its part as the last
-    /// one left it, and the part and the directory are still so.
-    fn others_wrote(&self, foreign: u64) -> bool {
-        let (count, own) = {
-            let q = lock(&self.queue);
-            (q.foreign, q.own.clone())
-        };
-        count != foreign
-            || own.is_none_or(|(part, at)| {
-                std::fs::metadata(&part).map_or(true, |m| Stamp::of(&m) != at)
-            })
+    /// The store followed the files to `look` ([`Store::last_look`]), in a look begun when `written`
+    /// was the last sequence number written: a batch written since noted itself what it found.
+    fn followed(&self, written: u64, look: Option<(PathBuf, Stamp)>) {
+        let mut q = lock(&self.queue);
+        if q.written == written {
+            q.own = look;
+        }
+    }
+
+    /// The last part's stamp while the store has seen all but this handler's own appends.
+    fn own(&self) -> Option<Stamp> {
+        lock(&self.queue).own.as_ref().map(|(_, at)| *at)
+    }
+
+    /// Whether the last part may hold data of other writers that the last follow did not see (asked
+    /// under the state's mutex, so that nothing is queued meanwhile). While a batch of this handler's
+    /// is queued or being written, the part's stamp does not tell: the batch does once it is written
+    /// ([`Queue::landed`]). It is not waited for, as it may be in its fsync.
+    fn others_wrote(&self) -> bool {
+        let q = lock(&self.queue);
+        let (own, busy) = (q.own.clone(), q.written < q.submitted);
+        drop(q);
+        let moved = |(part, at)| std::fs::metadata(&part).map_or(true, |m| Stamp::of(&m) != at);
+        own.is_none_or(|own| !busy && moved(own))
+    }
+
+    /// Sync the files [`Queue::landed`] gave back, without holding the queue, so that no request
+    /// waits for it. A failure is kept for the next flush to answer.
+    fn sync_left(&self, left: Vec<(PathBuf, u64, File)>) {
+        if left.is_empty() {
+            return;
+        }
+        let synced = sync(&left);
+        drop(left);
+        let mut q = lock(&self.queue);
+        q.syncing -= 1;
+        if let Err(e) = synced {
+            let message = format!("fsync failed: {e}");
+            q.lost.get_or_insert_with(|| message.clone());
+            q.sync_error.get_or_insert(message.clone());
+            if let Some(errors) = &self.errors {
+                errors(&Warning {
+                    part: self.store.clone(),
+                    offset: None,
+                    message,
+                });
+            }
+        }
+        self.changed.notify_all();
     }
 
     /// Wait until everything queued so far is written (§21.8.1).
@@ -217,38 +279,13 @@ impl Batcher {
             });
             let mut q = lock(&self.queue);
             q.written = last;
-            let mut left_behind = Vec::new();
+            let mut left = Vec::new();
             let outcome = result.as_ref().map(|_| ()).map_err(|e| e.to_string());
             for e in batch.iter().filter(|e| e.waited) {
                 q.outcomes.insert(e.seq, outcome.clone());
             }
             match result {
-                Ok(appended) => {
-                    let ours = q
-                        .own
-                        .as_ref()
-                        .is_some_and(|(part, at)| *part == appended.part && *at == appended.before);
-                    if !ours {
-                        q.foreign += 1;
-                    }
-                    let (part, ino) = (appended.part.clone(), appended.after.ino);
-                    let listed = |(p, i, _): &(PathBuf, u64, File)| *p == part && *i == ino;
-                    // Parts other than this one get no more of our batches: they are synced
-                    // and let go below, so that open files do not pile up until stop.
-                    let (this, others): (Vec<_>, Vec<_>) = std::mem::take(&mut q.unsynced)
-                        .into_iter()
-                        .partition(listed);
-                    left_behind = others;
-                    if !durable {
-                        // A durable batch's fdatasync covers the file; else it stays listed.
-                        q.unsynced = this;
-                        if q.unsynced.is_empty() {
-                            q.unsynced.push((part, ino, appended.file));
-                        }
-                    }
-                    q.own = Some((appended.part, appended.after));
-                    q.failing = None;
-                }
+                Ok(appended) => left = q.landed(appended),
                 Err(e) => {
                     q.own = None;
                     let message = e.to_string();
@@ -269,34 +306,9 @@ impl Batcher {
                     q.failing = Some(message);
                 }
             }
-            // Synced without holding the queue, so that requests are not held up by it; counted
-            // meanwhile, so that a flush (stop) waits for it. A failure is kept for the next
-            // flush to answer.
-            let leaving = !left_behind.is_empty();
-            if leaving {
-                q.syncing += 1;
-            }
             self.changed.notify_all();
             drop(q);
-            if leaving {
-                let synced = sync(&left_behind);
-                drop(left_behind);
-                let mut q = lock(&self.queue);
-                q.syncing -= 1;
-                if let Err(e) = synced {
-                    let message = format!("fsync failed: {e}");
-                    q.lost.get_or_insert_with(|| message.clone());
-                    q.sync_error.get_or_insert(message);
-                    if let Some(errors) = &self.errors {
-                        errors(&Warning {
-                            part: self.store.clone(),
-                            offset: None,
-                            message: format!("fsync failed: {e}"),
-                        });
-                    }
-                }
-                self.changed.notify_all();
-            }
+            self.sync_left(left);
         }
         let unsynced = std::mem::take(&mut lock(&self.queue).unsynced);
         if let Err(e) = sync(&unsynced) {
@@ -349,12 +361,11 @@ struct State {
     /// The last `#_member_size_#` value queued, with its sequence number: until the store follows
     /// the files past it, it governs later writes.
     queued_member_size: Option<(u64, u64)>,
-    /// The last sequence number written when the store last followed the files, and the
-    /// writer's count of batches that found other writers' data then.
+    /// The last sequence number written when the store last followed the files.
     reflected: u64,
-    foreign: u64,
     /// When the last follow, or check that found the files as the store last read them, began:
-    /// every write committed before then is in the state.
+    /// every write committed before then is in the state, but one made while a batch of this
+    /// handler's was under way ([`Batcher::others_wrote`]).
     checked: Option<Instant>,
 }
 
@@ -384,13 +395,6 @@ impl Out for Lines {
         self.0.push(n.to_string());
         Ok(())
     }
-}
-
-/// A row as a response line.
-fn row_line(key: &str, cells: &[String]) -> String {
-    let mut out = Lines::default();
-    let _ = out.row(key, cells.iter().map(String::as_str));
-    out.0.pop().unwrap_or_default()
 }
 
 /// The record a request's KEY and VALUEs write: a marker line when the key is written as a
@@ -455,7 +459,10 @@ impl Engine {
         let store = Store::open(path, Engine::options(&said, &log))?;
         let batcher = Arc::new(Batcher {
             store: path.to_path_buf(),
-            queue: Mutex::new(Queue::default()),
+            queue: Mutex::new(Queue {
+                own: store.last_look(),
+                ..Queue::default()
+            }),
             changed: Condvar::new(),
             log: log.clone(),
             errors,
@@ -475,7 +482,6 @@ impl Engine {
                 queued_ack: None,
                 queued_member_size: None,
                 reflected: 0,
-                foreign: 0,
                 checked: None,
             }),
             batcher,
@@ -549,27 +555,34 @@ impl Engine {
     /// Follow the files as they are now, without waiting for queued writes.
     fn follow(&self, st: &mut State) -> Result<(), Error> {
         let start = Instant::now();
-        let (written, foreign) = self.batcher.progress(); // what the files hold at least
-        let reopened = match &mut st.store {
-            Some(store) => match store.refresh() {
-                Ok(_) => {
-                    (st.reflected, st.foreign) = (written, foreign);
-                    st.checked = Some(start);
-                    return Ok(());
+        let written = self.batcher.written(); // what the files hold at least
+        let followed = match st.store.take() {
+            Some(mut store) => {
+                store.follow.own = self.batcher.own();
+                let refreshed = store.refresh();
+                if !matches!(refreshed, Err(Error::Missing(_))) {
+                    st.store = Some(store);
                 }
-                Err(Error::Missing(_)) => None,
-                Err(e) => return Err(e),
-            },
-            None => match Store::open(&self.path, Engine::options(&st.said, &self.log)) {
-                Ok(store) => Some(store),
-                Err(Error::Missing(_)) => None,
-                Err(e) => return Err(e),
-            },
+                refreshed.map(|_| ())
+            }
+            None => Store::open(&self.path, Engine::options(&st.said, &self.log))
+                .map(|store| st.store = Some(store)),
         };
-        st.store = reopened;
-        (st.reflected, st.foreign) = (written, foreign);
-        st.checked = Some(start);
+        match followed {
+            Ok(()) | Err(Error::Missing(_)) => {}
+            Err(e) => return Err(e),
+        }
+        self.seen(st, start, written);
         Ok(())
+    }
+
+    /// Note that the state is the files' as they were at `start`, when `written` was the last
+    /// sequence number written.
+    fn seen(&self, st: &mut State, start: Instant, written: u64) {
+        let look = st.store.as_ref().and_then(Store::last_look);
+        self.batcher.followed(written, look);
+        st.reflected = written;
+        st.checked = Some(start);
     }
 
     /// Encode `records` for the store and queue them; None when there is nothing to write.
@@ -586,34 +599,33 @@ impl Engine {
         arrived: Instant,
         records: &[Record],
         sync: bool,
-        member_size: Option<u64>,
         written: bool,
     ) -> Result<Option<Queued>, Error> {
         if records.is_empty() {
             return Ok(None);
         }
         // The store's markers are current unless another writer wrote since it last followed
-        // the files: then follow them (cheaply, without waiting for queued writes). A file
-        // that cannot be followed leaves the state last read; reads report it. Checking means
-        // a stat of every part (another writer may append to an earlier part of its own,
-        // §17.7), so requests that waited for the engine share a check: one that began after
-        // a request arrived, another request's or a follow, already shows every write
-        // committed before it came.
+        // the files: then follow them, once what is queued is written (which would be taken for
+        // another writer's, and the whole part compared). A file that cannot be followed leaves
+        // the state last read; reads report it. Checking means a stat of every part (another
+        // writer may append to an earlier part of its own, §17.7), so requests that waited for
+        // the engine share a check: one that began after a request arrived, another request's or
+        // a follow.
         let start = Instant::now();
         // A `#_write_ack_#` of ours that its batch has written, or failed to write: the files
         // say which, so they are followed past it.
         let ack_landed = st
             .queued_ack
-            .is_some_and(|seq| seq > st.reflected && seq <= self.batcher.progress().0);
+            .is_some_and(|seq| seq > st.reflected && seq <= self.batcher.written());
         if ack_landed || !(st.store.is_some() && st.checked.is_some_and(|c| c > arrived)) {
             let others = ack_landed
-                || self.batcher.others_wrote(st.foreign)
+                || self.batcher.others_wrote()
                 || !st
                     .store
                     .as_mut()
                     .is_some_and(|s| s.same_parts().unwrap_or(false) && s.earlier_parts_kept());
             if others {
-                let _ = self.follow(st);
+                let _ = self.fresh(st);
             } else {
                 st.checked = Some(start);
             }
@@ -622,8 +634,7 @@ impl Engine {
         let markers = st.store.as_ref().map(Store::markers);
         let ack_queued = st.queued_ack.is_some_and(|seq| seq > reflected);
         let ack = markers.map(|m| m.write_ack);
-        let member_size = member_size
-            .or(queued(st.queued_member_size, reflected))
+        let member_size = queued(st.queued_member_size, reflected)
             .or(markers.map(|m| m.member_size))
             .unwrap_or(crate::replay::DEFAULT_MEMBER_SIZE);
         let payload = crate::write::encode(records, self.format)?;
@@ -676,7 +687,7 @@ impl Engine {
         match req.op.as_str() {
             "read" | "get" | "has" | "len" | "keys" => self.read(req),
             "set" | "append" | "delete" => self.write(req, bulk, arrived),
-            "pop" | "popitem" | "setdefault" => self.change(req, arrived, false),
+            "pop" | "popitem" | "setdefault" => self.change(req, false),
             "clear" | "scrub" => self.maintain(req.op == "clear"),
             "verify" => self.verify(),
             "parts" => self.parts(),
@@ -754,9 +765,9 @@ impl Engine {
                     }
                     None => ops::delete_records(&records, d, true, |_| false),
                 };
-                return self.submit(st, arrived, &records, req.sync, None, req.written);
+                return self.submit(st, arrived, &records, req.sync, req.written);
             }
-            self.submit(st, arrived, &records, req.sync, None, req.written)
+            self.submit(st, arrived, &records, req.sync, req.written)
         });
         let result = result.and_then(|queued| match queued {
             Some(q) if q.waited => self.batcher.wait(q.seq).map_err(Error::Refused),
@@ -765,66 +776,65 @@ impl Engine {
         Engine::answer(result.map(|()| Response::status(0)), said)
     }
 
-    /// `pop`, `popitem` and `setdefault`; with `put_back`, the `setdefault` of a put-back.
-    fn change(&self, req: &Request, arrived: Instant, put_back: bool) -> Response {
+    /// `pop`, `popitem` and `setdefault`, made by this thread as one step for the programs that work
+    /// on the files too ([`ops::settle`]); with `put_back`, the `setdefault` of a put-back. The state
+    /// at hand says whether there is something to write, so that the files are compared once, under
+    /// the lock; where there is nothing, or much has come since, they are followed first.
+    fn change(&self, req: &Request, put_back: bool) -> Response {
+        let plan = |store: &Store| match req.op.as_str() {
+            "setdefault" => ops::setdefault(store, &req.args[0], &req.args[1..]),
+            "pop" => ops::pop(store, &req.args[0]),
+            _ => ops::popitem(store, req.args.first().map(String::as_str) == Some("first")),
+        };
         let (result, said) = self.locked(put_back, |st| {
-            self.fresh(st)?;
-            let plan = match (req.op.as_str(), &st.store) {
-                ("setdefault", store) => {
-                    ops::setdefault(store.as_ref(), self.format, &req.args[0], &req.args[1..])
-                }
-                (_, None) => return Ok((Response::failed(1, NO_STORE), None)),
-                ("pop", Some(store)) => ops::pop(store, &req.args[0]),
-                (_, Some(store)) => {
-                    ops::popitem(store, req.args.first().map(String::as_str) == Some("first"))
-                }
+            // Nothing is queued from here on: a write is queued under the state's mutex.
+            self.batcher.barrier();
+            let (start, written) = (Instant::now(), self.batcher.written());
+            let ready = |s: &Store| !s.far_behind() && !plan(s).records().is_empty();
+            if !st.store.as_ref().is_some_and(ready) {
+                self.follow(st)?;
+            }
+            if st.store.is_none() && req.op == "setdefault" {
+                Writer::open(&self.path)?.append(&[])?; // made as a command makes it
+                self.follow(st)?;
+            }
+            let Some(store) = &mut st.store else {
+                return Ok((Response::failed(1, NO_STORE), Vec::new()));
             };
-            Ok(match plan {
-                Plan::Exit(1) => (Response::failed(1, INCOMPLETE), None),
-                Plan::Exit(code) => (Response::status(code), None),
-                Plan::Show { key, cells } => (Engine::row(&key, &cells), None),
-                Plan::Take {
-                    key,
-                    cells,
-                    records,
-                    member_size,
-                } => {
-                    let queued =
-                        self.submit(st, arrived, &records, req.sync, Some(member_size), true)?;
-                    (Engine::row(&key, &cells), queued)
+            store.follow.own = self.batcher.own();
+            let writer = Writer::open(&self.path)?.warnings(self.log.clone());
+            let mut writer = writer.dirs(store.dirs);
+            // A put-back is answered, and said to be back, only once it is synced: else a failed
+            // sync would leave the row in no file and in no log.
+            let sync = req.sync || put_back;
+            let settled = ops::settle(store, &mut writer, sync, &plan);
+            let (done, appended) = settled.inspect_err(|e| {
+                if !put_back {
+                    self.error(format!("a {} failed: {e}", req.op)); // as a batch that fails is said
                 }
-                Plan::Put {
-                    key,
-                    cells,
-                    record,
-                    member_size,
-                } => {
-                    // A put-back is answered, and said to be back, only once it is synced: else a
-                    // failed sync would leave the row in no file and in no log.
-                    let sync = req.sync || put_back;
-                    let queued =
-                        self.submit(st, arrived, &[record], sync, Some(member_size), true)?;
-                    (Engine::row(&key, &cells), queued)
-                }
-            })
+            })?;
+            self.seen(st, start, written);
+            let left = match appended {
+                Some(appended) => lock(&self.batcher.queue).landed(appended),
+                None => Vec::new(),
+            };
+            let response = match done {
+                Plan::Exit(1) => Response::failed(1, INCOMPLETE),
+                Plan::Exit(code) => Response::status(code),
+                Plan::Show { key, cells }
+                | Plan::Take { key, cells, .. }
+                | Plan::Put { key, cells, .. } => Response {
+                    lines: vec![ops::response_row(&key, &cells)],
+                    ..Response::status(0)
+                },
+            };
+            Ok((response, left))
         });
-        // The row is answered only once its write is made (TSVZ.py's handler).
-        let result = result.and_then(|(response, queued)| match queued {
-            Some(q) => self
-                .batcher
-                .wait(q.seq)
-                .map(|()| response)
-                .map_err(Error::Refused),
-            None => Ok(response),
+        let result = result.map(|(response, left)| {
+            self.batcher.sync_left(left);
+            response
         });
         Engine::answer(result, said)
-    }
-
-    fn row(key: &str, cells: &[String]) -> Response {
-        Response {
-            lines: vec![row_line(key, cells)],
-            ..Response::status(0)
-        }
     }
 
     fn maintain(&self, clear: bool) -> Response {
@@ -900,11 +910,11 @@ impl Engine {
 
     /// Put back the row a `pop` or `popitem` took, whose answer could not be written: `req` is the
     /// `setdefault` of it, which keeps a row written for its key since. Made as that request is,
-    /// under the engine's mutex and through its queue, so that it reads every write queued before
-    /// it and the next put-back reads it, and synced before it is answered: also once a stop has
+    /// under the engine's mutex, once every write queued before it is written, so that it reads them
+    /// and the next put-back reads it, and synced before it is answered: also once a stop has
     /// the engine refuse requests ([`Engine::refuse_requests`]); refused once it is closed.
     pub(crate) fn put_back(&self, req: &Request) -> Response {
-        self.change(req, Instant::now(), true)
+        self.change(req, true)
     }
 
     /// Make every acknowledged write durable (`stop`, §21.9.3), once the request the engine is on is
@@ -922,8 +932,8 @@ impl Engine {
     }
 
     /// Refuse every request but put-backs ([`Engine::put_back`]), as a stop does once it has cut
-    /// off the connections no pop is in, and wait until every write queued is written. The writer
-    /// goes on, for the put-backs, until [`Engine::close`].
+    /// off the connections no pop is in, and wait until every write queued is written. Put-backs are
+    /// taken until [`Engine::close`].
     pub(crate) fn refuse_requests(&self) {
         {
             let mut st = lock(&self.state);
@@ -999,6 +1009,82 @@ mod tests {
         fs::write(&p, "c\t3\n").unwrap();
         append(&p, b"d\t4\ne\t5\n");
         assert_eq!(ask(&e, "keys").lines, ["c", "d", "e"]);
+    }
+
+    #[test]
+    fn what_was_read_is_compared_once_after_another_program_s_write_and_never_after_its_own() {
+        use crate::store::COMPARED;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, "a\t1\nb\t2\nc\t3\nd\t4\n").unwrap();
+        // Written long enough ago: a look at a file just written is made again (`Follow::racy`).
+        let late = parts::RunAhead::by(5);
+        let e = engine(dir.path(), "s.tsvz");
+        let compared = |lines: &[&str]| {
+            let before = COMPARED.with(|n| n.get());
+            for line in lines {
+                assert_eq!(ask(&e, line).status, 0, "{line}");
+            }
+            COMPARED.with(|n| n.get()) - before
+        };
+        let own = [
+            "set\tk\t1",
+            "get\tk",
+            "pop\td",
+            "get\tk",
+            "setdefault\tn\t1",
+            "popitem",
+            "set\tk\t2",
+            "pop\tk",
+            "len",
+        ];
+        assert_eq!(compared(&own), 0);
+        append(&p, b"x\t1\n");
+        assert_eq!(compared(&["get\tx"]), 1);
+        assert_eq!(compared(&own[..2]), 0);
+        // A pop that has something to write looks once, under the lock.
+        append(&p, b"y\t1\n");
+        assert_eq!(compared(&["popitem"]), 1);
+        assert_eq!(compared(&["get\ta", "len"]), 0);
+        assert_eq!(ask(&e, "keys").lines, ["a", "b", "c", "x", "k"]);
+        // Nor does a `set` that comes while the one before it is being written, also right after
+        // another program's write, which is compared once (on a big store each compare would cost
+        // more than all the sets).
+        let sets = ["set\tk\t1"; 3000];
+        assert_eq!(compared(&sets), 0);
+        e.batcher.barrier(); // (`append` takes no lock: not into the middle of the last batch)
+        append(&p, b"w\t1\n");
+        assert_eq!(compared(&sets), 1);
+        // Where that write is only just made, the next look compares too, and no other: its own
+        // writes, each as young, ask for none.
+        drop(late);
+        e.batcher.barrier();
+        append(&p, b"z\t1\n");
+        assert_eq!(compared(&["get\tz"]), 1);
+        let more: usize = (0..20).map(|_| compared(&own[..2])).sum();
+        assert!(more <= 1, "{more}");
+    }
+
+    #[test]
+    fn a_pop_syncs_the_part_that_earlier_writes_went_to() {
+        // Its deletion goes to a part another program began: the writes acknowledged before it are
+        // in the part before, which gets no more, and must be on disk when a stop has answered.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, "a\t1\n").unwrap();
+        let e = engine(dir.path(), "s.tsvz");
+        assert_eq!(ask(&e, "--x-written\tset\tb\t2").status, 0);
+        assert_eq!(e.batcher.unsynced(), std::slice::from_ref(&p));
+        let next = dir.path().join("s.tsvz.1");
+        fs::write(&next, "c\t3\n").unwrap();
+        assert_eq!(ask(&e, "pop\ta").lines, ["a\t1"]);
+        assert_eq!(fs::read_to_string(&next).unwrap(), "c\t3\na\n");
+        assert_eq!(e.batcher.unsynced(), std::slice::from_ref(&next));
+        assert_eq!(lock(&e.batcher.queue).syncing, 0);
+        // A store that asks for it as the pop finds it: synced, and no longer listed.
+        append(&next, b"#_write_ack_#\tdisk\n");
+        assert_eq!(ask(&e, "pop\tb").lines, ["b\t2"]);
+        assert!(e.batcher.unsynced().is_empty());
     }
 
     #[test]
@@ -1135,7 +1221,7 @@ mod tests {
         let submit = |records: &[Record]| {
             let mut st = lock(&e.state);
             // Not `written`: a write is waited for exactly when it is durable.
-            e.submit(&mut st, Instant::now(), records, false, None, false)
+            e.submit(&mut st, Instant::now(), records, false, false)
                 .unwrap()
                 .unwrap()
         };
@@ -1196,7 +1282,7 @@ mod tests {
         let submit = |records: &[Record]| {
             let mut st = lock(&e.state);
             // Not `written`: a write is waited for exactly when it is durable.
-            e.submit(&mut st, Instant::now(), records, false, None, false)
+            e.submit(&mut st, Instant::now(), records, false, false)
                 .unwrap()
                 .unwrap()
         };
@@ -1255,7 +1341,7 @@ mod tests {
         let submit = |records: &[Record]| {
             let mut st = lock(&e.state);
             // Not `written`: a write is waited for exactly when it is durable.
-            e.submit(&mut st, Instant::now(), records, false, None, false)
+            e.submit(&mut st, Instant::now(), records, false, false)
                 .unwrap()
                 .unwrap()
         };
@@ -1298,7 +1384,7 @@ mod tests {
         let submit = |records: &[Record]| {
             let mut st = lock(&e.state);
             // Not `written`: a write is waited for exactly when it is durable.
-            e.submit(&mut st, Instant::now(), records, false, None, false)
+            e.submit(&mut st, Instant::now(), records, false, false)
                 .unwrap()
                 .unwrap()
         };
@@ -1333,7 +1419,7 @@ mod tests {
         let e = engine(dir.path(), "s.tsvz.gz");
         let submit = |records: &[Record]| {
             let mut st = lock(&e.state);
-            e.submit(&mut st, Instant::now(), records, false, None, false)
+            e.submit(&mut st, Instant::now(), records, false, false)
                 .unwrap();
         };
         let row = |k: String| Record::Data {
@@ -1389,7 +1475,7 @@ mod tests {
         }];
         let waited = |at: Instant| {
             let mut st = lock(&e.state);
-            let queued = e.submit(&mut st, at, &row, false, None, false).unwrap();
+            let queued = e.submit(&mut st, at, &row, false, false).unwrap();
             drop(st);
             e.batcher.barrier();
             queued.unwrap().waited
@@ -1431,7 +1517,7 @@ mod tests {
         let submit = |records: &[Record]| {
             let mut st = lock(&e.state);
             // Not `written`: a write is waited for exactly when it is durable.
-            e.submit(&mut st, Instant::now(), records, false, None, false)
+            e.submit(&mut st, Instant::now(), records, false, false)
                 .unwrap()
                 .unwrap()
         };
@@ -1477,7 +1563,7 @@ mod tests {
                 values: vec!["v".into()],
             }];
             // Not `written`: a write is waited for exactly when it is durable.
-            e.submit(&mut st, Instant::now(), &data, false, None, false)
+            e.submit(&mut st, Instant::now(), &data, false, false)
                 .unwrap()
                 .unwrap()
         };
@@ -1504,7 +1590,7 @@ mod tests {
         let submit = |records: &[Record]| {
             let mut st = lock(&e.state);
             // Not `written`: a write is waited for exactly when it is durable.
-            e.submit(&mut st, Instant::now(), records, false, None, false)
+            e.submit(&mut st, Instant::now(), records, false, false)
                 .unwrap()
                 .unwrap()
         };
@@ -1538,7 +1624,7 @@ mod tests {
                 key: k,
                 values: vec!["v".into()],
             }];
-            e.submit(&mut st, Instant::now(), &data, false, None, written)
+            e.submit(&mut st, Instant::now(), &data, false, written)
                 .unwrap()
                 .unwrap()
         };
@@ -1780,10 +1866,63 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_s_refusal_takes_a_put_back_through_the_queue_behind_the_writes_answered() {
+    fn a_set_does_not_wait_for_the_batch_under_way() {
+        // It may be in its fsync, or wait for another program that rewrites the part under its lock
+        // (as the test does here): each `set` that came meanwhile would wait too, and a client that
+        // asks for a sync beside four that do not cost those four all but 2,000 of 59,000 sets a
+        // second. What that program wrote is followed once the batch is written.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, "a\t1\n").unwrap();
+        let e = Arc::new(engine(dir.path(), "s.tsvz"));
+        let file = fs::OpenOptions::new().append(true).open(&p).unwrap();
+        let held = crate::lock::lock(&file).unwrap();
+        assert_eq!(ask(&e, "set\tb\t2").status, 0);
+        append(&p, b"#_write_ack_#\tdisk\n");
+        let (answer, answered) = std::sync::mpsc::channel();
+        let set = {
+            let e = e.clone();
+            std::thread::spawn(move || answer.send(ask(&e, "set\tc\t3").status).unwrap())
+        };
+        let status = answered.recv_timeout(std::time::Duration::from_secs(10));
+        drop(held);
+        set.join().unwrap();
+        assert_eq!(status, Ok(0), "it waited for the lock");
+        e.batcher.barrier();
+        let mut st = lock(&e.state);
+        let row = [Record::from_args("d", &["4".into()])];
+        let queued = e.submit(&mut st, Instant::now(), &row, false, false);
+        assert!(queued.unwrap().unwrap().waited, "the store says disk");
+        drop(st);
+        assert_eq!(ask(&e, "keys").lines, ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn a_pop_waits_for_the_writes_answered_before_it() {
+        // `set k v` is answered from memory and still queued as `pop k` comes, which on the files
+        // as they are would find no `k` (here the part's lock, held by the test, stalls the writer).
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, "b\t2\n").unwrap();
+        let e = Arc::new(engine(dir.path(), "s.tsvz"));
+        let file = fs::OpenOptions::new().append(true).open(&p).unwrap();
+        let held = crate::lock::lock(&file).unwrap();
+        assert_eq!(ask(&e, "set\tk\tv").status, 0);
+        let pop = {
+            let e = e.clone();
+            std::thread::spawn(move || ask(&e, "pop\tk"))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(held);
+        assert_eq!(pop.join().unwrap().lines, ["k\tv"]);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "b\t2\nk\tv\nk\n");
+    }
+
+    #[test]
+    fn a_stop_s_refusal_takes_a_put_back_after_the_writes_answered() {
         // A stop has the engine refuse requests while its writer still writes the queue (here the
         // part's lock, held by the test, stalls it). A put-back made then goes through the engine,
-        // under its mutex and in its queue: it reads the write answered before it, the row written
+        // under its mutex, after them: it reads the write answered before it, the row written
         // since stays, and nothing is appended (0.2.4 made it on the files, once the writer had
         // ended: a read made before the queue's last batch overwrote that write, 13 of 3,000
         // forced stops at its final review). A request is refused meanwhile.
@@ -1823,8 +1962,8 @@ mod tests {
     fn two_put_backs_of_one_key_during_a_stop_are_made_one_at_a_time() {
         // Two pops of one key whose answers a stop cut off put their rows back: the second reads
         // the first's row, writes nothing, and says it (0.2.4's re-read found both appended, on the
-        // files, 55 of 64 forced stops). Here the part's lock is held, so that the first's row is
-        // still queued when the second comes.
+        // files, 55 of 64 forced stops). Here the part's lock is held, so that the first still
+        // waits for it when the second comes.
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
         fs::write(&p, "b\t2\n").unwrap();
@@ -1840,7 +1979,7 @@ mod tests {
                 std::thread::spawn(move || e.put_back(&back))
             })
             .collect();
-        within(10, "no put-back was queued", &|| {
+        within(10, "no put-back came to the lock", &|| {
             crate::lock::waiters_on(&p) == 1
         });
         drop(held);

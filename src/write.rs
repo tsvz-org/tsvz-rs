@@ -231,6 +231,50 @@ pub struct Appended {
     pub before: parts::Stamp,
     pub after: parts::Stamp,
     pub file: File,
+    /// What was written is synced.
+    pub synced: bool,
+}
+
+/// Encoded records to append.
+pub(crate) struct Batch<'a> {
+    pub payload: Cow<'a, [u8]>,
+    /// The most uncompressed bytes per member of a compressed part (§16.7).
+    pub member_size: u64,
+    pub fsync: bool,
+}
+
+impl Batch<'_> {
+    /// The batch as `part` stores it; with `lead`, after a newline.
+    fn stored(&self, lead: bool, part: &parts::Part) -> Result<Cow<'_, [u8]>, Error> {
+        let text: Cow<[u8]> = if lead {
+            [&b"\n"[..], &self.payload].concat().into()
+        } else {
+            Cow::Borrowed(&self.payload)
+        };
+        let Some(codec) = part.codec else {
+            return Ok(text);
+        };
+        let size = usize::try_from(self.member_size)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        codec::encode_members(codec, &text, size)
+            .map(Cow::Owned)
+            .ok_or_else(|| Error::UnsupportedCodec {
+                path: part.path.clone(),
+                codec: codec.name(),
+            })
+    }
+}
+
+/// What [`Writer::append_decided`] asks once the part is locked, by this lock.
+pub(crate) type Decide<'a> = dyn FnMut(&lock::Guard<'_>) -> Result<Option<Batch<'a>>, Error> + 'a;
+
+/// What an append writes.
+enum What<'d, 'a> {
+    /// This, compressed before the part is locked.
+    Given(&'d Batch<'a>),
+    /// What this gives then, if anything, to a store that is there.
+    Decided(&'d mut Decide<'a>),
 }
 
 /// Whether `path` still names the file `file` is open on.
@@ -246,11 +290,17 @@ fn stamp(file: &File) -> io::Result<parts::Stamp> {
     file.metadata().map(|m| parts::Stamp::of(&m))
 }
 
-/// A part as a read of it found it, for a writer that appends only while the part has only grown
-/// since: the file (its inode), how long it was, and its last bytes, as `Store::refresh` tells an
-/// append from a rewrite in place ([`crate::store::CHECK_BYTES`]). A clear, which leaves the file
-/// shorter, and a rewrite, which changes those bytes or the file, show; an append by another
-/// writer does not.
+/// How many of a loose file's last bytes a delete compares ([`Seen`]).
+#[cfg(feature = "cli")]
+const CHECK_BYTES: u64 = 4096;
+
+/// A loose file as a delete found it, which appends only while the file has only grown since: the
+/// file (its inode), how long it was, and its last bytes ([`CHECK_BYTES`]). A clear, which leaves
+/// the file shorter, and a rewrite, which changes those bytes or the file, show; an append by
+/// another writer does not. (Not enough to go on from what was read, as [`crate::Store::refresh`]
+/// does: a rewrite that keeps those bytes can change any row. The delete rests on the column count
+/// alone.)
+#[cfg(feature = "cli")]
 #[derive(Debug)]
 pub(crate) struct Seen {
     ino: u64,
@@ -258,15 +308,15 @@ pub(crate) struct Seen {
     tail: Vec<u8>,
 }
 
+#[cfg(feature = "cli")]
 impl Seen {
     /// How `path` is now; None when it was truncated between its length and its last bytes being
     /// read (the caller reads it again).
-    #[cfg(feature = "cli")]
     pub(crate) fn of(path: &Path) -> io::Result<Option<Seen>> {
         use std::os::unix::fs::MetadataExt;
         let file = File::open(path)?;
         let meta = file.metadata()?;
-        let want = meta.len().min(crate::store::CHECK_BYTES);
+        let want = meta.len().min(CHECK_BYTES);
         Ok(
             bytes_at(&file, meta.len() - want, want as usize)?.map(|tail| Seen {
                 ino: meta.ino(),
@@ -278,7 +328,6 @@ impl Seen {
 
     /// How long the file was: an append made on [`Seen::grew`] is made to a file that still has
     /// those bytes' length (the same file, no shorter; only its last bytes are compared).
-    #[cfg(feature = "cli")]
     pub(crate) fn size(&self) -> u64 {
         self.size
     }
@@ -297,6 +346,7 @@ impl Seen {
 
 /// The `len` bytes of `file` at `at`; None when it ends before them: a file that another process
 /// truncated since its length was taken is a file that changed, not an I/O error.
+#[cfg(feature = "cli")]
 fn bytes_at(file: &File, at: u64, len: usize) -> io::Result<Option<Vec<u8>>> {
     let mut bytes = vec![0u8; len];
     match file.read_exact_at(&mut bytes, at) {
@@ -407,8 +457,22 @@ impl Writer {
     /// before and after it: what the handler needs to tell its own appends from other writers'.
     #[doc(hidden)]
     pub fn append_at(&mut self, payload: &[u8], member_size: u64) -> Result<Appended, Error> {
-        let appended = self.append_unless_changed(payload, member_size, None)?;
-        Ok(appended.expect("appended: nothing was expected of the part"))
+        let appended = self.append_batch(What::Given(&Batch {
+            payload: payload.into(),
+            member_size,
+            fsync: self.fsync,
+        }))?;
+        Ok(appended.expect("appended: a batch that is given is written"))
+    }
+
+    /// Append what `decide` gives once the part's lock is taken, so that no other writer's append
+    /// comes between what it looks at and the write; None, with nothing written, when it gives
+    /// nothing. No store is created for it: [`Error::Missing`].
+    pub(crate) fn append_decided<'a>(
+        &mut self,
+        decide: &mut Decide<'a>,
+    ) -> Result<Option<Appended>, Error> {
+        self.append_batch(What::Decided(decide))
     }
 
     /// Append `records` only while the part is the file `seen` took, which has only grown since:
@@ -421,19 +485,19 @@ impl Writer {
         seen: &Seen,
     ) -> Result<bool, Error> {
         let payload = encode(records, self.format)?;
-        let appended =
-            self.append_unless_changed(payload.as_bytes(), self.member_size as u64, Some(seen))?;
+        let (store, member_size, fsync) = (self.store.clone(), self.member_size as u64, self.fsync);
+        let appended = self.append_decided(&mut |lock| {
+            let grew = seen.grew(lock.file()).map_err(|e| Error::io(&store, e))?;
+            Ok(grew.then(|| Batch {
+                payload: payload.as_bytes().into(),
+                member_size,
+                fsync,
+            }))
+        })?;
         Ok(appended.is_some())
     }
 
-    /// [`Writer::append_at`], which writes nothing and answers None when the part under the lock is
-    /// not the file `expect` saw, grown.
-    fn append_unless_changed(
-        &mut self,
-        payload: &[u8],
-        member_size: u64,
-        expect: Option<&Seen>,
-    ) -> Result<Option<Appended>, Error> {
+    fn append_batch(&mut self, mut what: What<'_, '_>) -> Result<Option<Appended>, Error> {
         // The part is locked as it was opened; when by then it is no longer the store's active
         // part (a part was started meanwhile, §17.7), or its name is another file's (it was
         // rotated away), the active part is looked up again. Only a store with no part yet is
@@ -445,6 +509,9 @@ impl Writer {
             let dir = self.dirs.stamp(&self.store);
             let (listed, linked) = parts::list_linked(&self.store)?;
             let create = listed.is_empty();
+            if create && matches!(what, What::Decided(_)) {
+                return Err(Error::Missing(self.store.clone()));
+            }
             let part = match listed.into_iter().last() {
                 Some(part) => part,
                 None => parts::unnumbered(&self.store)?,
@@ -457,40 +524,30 @@ impl Writer {
             // first row there); a compressed one that holds something gets one too, since its
             // decoded text may not end with one (TSVZ.py reads such a last line as a row), but
             // an append of nothing to it writes nothing (0.2.1 did not, 0.2.2's first build added
-            // a member of a newline to each). Encoded for the length seen now, and again under the
-            // lock in the rare case that it was empty and is no longer, or the other way round.
-            let leads = |held: bool| {
+            // a member of a newline to each). A batch that is given is encoded for the length
+            // seen now, and again under the lock in the rare case that it was empty and is no
+            // longer, or the other way round.
+            let leads = |held: bool, batch: &Batch<'_>| {
                 !self.format.strict
                     && if held {
-                        !payload.is_empty() && part.codec.is_some()
+                        !batch.payload.is_empty() && part.codec.is_some()
                     } else {
                         create
                     }
             };
             let held = std::fs::metadata(path).is_ok_and(|m| m.len() > 0);
-            let encode = |lead: bool| -> Result<Cow<[u8]>, Error> {
-                let text: Cow<[u8]> = if lead {
-                    [&b"\n"[..], payload].concat().into()
-                } else {
-                    payload.into()
-                };
-                let Some(codec) = part.codec else {
-                    return Ok(text);
-                };
-                let size = usize::try_from(member_size).unwrap_or(usize::MAX).max(1);
-                codec::encode_members(codec, &text, size)
-                    .map(Cow::Owned)
-                    .ok_or_else(|| Error::UnsupportedCodec {
-                        path: path.to_path_buf(),
-                        codec: codec.name(),
-                    })
+            let encoded = match what {
+                What::Given(batch) => {
+                    let lead = leads(held, batch);
+                    Some((lead, batch.stored(lead, &part)?))
+                }
+                What::Decided(_) => None,
             };
-            let encoded = encode(leads(held))?;
             let mut options = OpenOptions::new();
             options
                 .append(true)
                 .create(create)
-                .read(part.codec.is_none() || expect.is_some());
+                .read(part.codec.is_none() || matches!(what, What::Decided(_)));
             let file = match options.open(path) {
                 Ok(file) => file,
                 Err(e) if e.kind() == io::ErrorKind::NotFound && !create => {
@@ -519,15 +576,22 @@ impl Writer {
             let mut cut = None;
             let locked = (|| {
                 let before = stamp(&file).map_err(io)?;
-                if let Some(seen) = expect {
-                    if !seen.grew(&file).map_err(io)? {
-                        return Ok(None);
-                    }
-                }
-                let mut bytes = Cow::Borrowed(&encoded[..]);
-                if leads(held) != leads(before.size > 0) {
-                    bytes = encode(leads(before.size > 0))?;
-                }
+                let decided;
+                let batch = match &mut what {
+                    What::Given(batch) => *batch,
+                    What::Decided(decide) => match decide(&guard)? {
+                        Some(batch) => {
+                            decided = batch;
+                            &decided
+                        }
+                        None => return Ok(None),
+                    },
+                };
+                let lead = leads(before.size > 0, batch);
+                let mut bytes = match &encoded {
+                    Some((led, bytes)) if *led == lead => Cow::Borrowed(&bytes[..]),
+                    _ => batch.stored(lead, &part)?,
+                };
                 let start = match part.codec {
                     Some(_) => before.size,
                     None if self.format.strict => {
@@ -543,14 +607,20 @@ impl Writer {
                         before.size
                     }
                 };
-                self.write_batch(&file, path, &bytes, start)?;
-                Ok::<_, Error>(Some((before, stamp(&file).map_err(io)?)))
+                Writer::write_batch(&file, path, &bytes, start, batch.fsync)?;
+                // The part's stamp is this append's only where the part grew by that and nothing else:
+                // a program that takes no lock (`cp` over it) can come in the time a sync takes. Else,
+                // as where this look fails, the one before, which the next look finds moved.
+                let grown = before.size + bytes.len() as u64;
+                let after = stamp(&file).ok().filter(|now| now.size == grown);
+                let after = after.unwrap_or(before);
+                Ok::<_, Error>(Some((before, after, batch.fsync)))
             })();
             drop(guard);
             if let (Some(w), Some(warning)) = (&self.warn, &cut) {
                 w(warning);
             }
-            let Some((before, after)) = locked? else {
+            let Some((before, after, synced)) = locked? else {
                 return Ok(None);
             };
             return Ok(Some(Appended {
@@ -558,6 +628,7 @@ impl Writer {
                 before,
                 after,
                 file,
+                synced,
             }));
         }
         if let Some(e) = missing {
@@ -569,20 +640,22 @@ impl Writer {
         )))
     }
 
-    /// Write `bytes` at the end of `file` (which ends at `start`), synced when asked, all or
+    /// Write `bytes` at the end of `file` (which ends at `start`), synced with `fsync`, all or
     /// nothing: a batch that fails part-way (a full disk, a size limit, a failed sync) is cut
     /// back to `start` before the error is returned, so that a write answered as failed is not
     /// partly made. When even that fails, the error says the part may hold part of the batch.
-    fn write_batch(&self, file: &File, path: &Path, bytes: &[u8], start: u64) -> Result<(), Error> {
-        let written = (&*file)
-            .write_all(bytes)
-            .and_then(|()| if self.fsync { file.sync_data() } else { Ok(()) });
-        let Err(e) = written else {
+    fn write_batch(
+        file: &File,
+        path: &Path,
+        bytes: &[u8],
+        start: u64,
+        fsync: bool,
+    ) -> Result<(), Error> {
+        let sync = |()| if fsync { file.sync_data() } else { Ok(()) };
+        let Err(e) = (&*file).write_all(bytes).and_then(sync) else {
             return Ok(());
         };
-        let undone = file
-            .set_len(start)
-            .and_then(|()| if self.fsync { file.sync_data() } else { Ok(()) });
+        let undone = file.set_len(start).and_then(sync);
         Err(Error::io(
             path,
             match undone {
@@ -682,6 +755,36 @@ mod tests {
             !p.exists() || std::fs::read(&p).unwrap().is_empty(),
             "nothing written"
         );
+    }
+
+    #[test]
+    fn an_append_does_not_take_for_its_own_what_came_without_the_lock_meanwhile() {
+        // A handler compares nothing after its own appends, which it knows by this stamp: a `cp`
+        // over the store during one's sync left the handler with the old rows (0.2.6 found it).
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["s.tsvz", "s.tsvz.gz", "s.tsv"] {
+            let p = dir.path().join(name);
+            let mut w = Writer::open(&p).unwrap();
+            w.append(&[Record::from_args("k", &["old".into()])])
+                .unwrap();
+            let mut appended = |over: Option<&[u8]>| {
+                let mut decide = |_: &lock::Guard<'_>| {
+                    if let Some(bytes) = over {
+                        fs::write(&p, bytes).unwrap();
+                    }
+                    Ok(Some(Batch {
+                        payload: (&b"a\t1\n"[..]).into(),
+                        member_size: DEFAULT_MEMBER_SIZE,
+                        fsync: false,
+                    }))
+                };
+                let done = w.append_decided(&mut decide).unwrap().unwrap();
+                done.after == parts::Stamp::of(&fs::metadata(&p).unwrap())
+            };
+            assert!(appended(None), "{name}: its own");
+            assert!(!appended(Some(&[b'\n'; 300])), "{name}: written over");
+            assert!(appended(None), "{name}: its own again");
+        }
     }
 
     #[test]
@@ -1369,6 +1472,7 @@ mod tests {
         assert_eq!(fs::read(&p).unwrap(), b"a\t1\nb\t2\na\n");
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn bytes_beyond_the_end_of_a_file_truncated_meanwhile_are_none_not_an_error() {
         // `Seen::of` and `grew` take a length, then read the bytes before it: another process
@@ -1434,6 +1538,23 @@ mod tests {
         assert_eq!(text(&q), "c\t3\n");
         Writer::open(&q).unwrap().append(&[row("d", "4")]).unwrap();
         assert_eq!(text(&q), "c\t3\n\nd\t4\n");
+        // One that another program filled while the append waited for its lock holds something.
+        fs::write(&q, "").unwrap();
+        let holder = OpenOptions::new().append(true).open(&q).unwrap();
+        let held = lock::lock(&holder).unwrap();
+        let appending = {
+            let (q, row) = (q.clone(), row("c", "3"));
+            std::thread::spawn(move || Writer::open(&q).unwrap().append(&[row]).unwrap())
+        };
+        until_waiting(&q);
+        fs::write(
+            &q,
+            crate::codec::encode_member(Codec::Gzip, b"b\t2").unwrap(),
+        )
+        .unwrap();
+        drop(held);
+        appending.join().unwrap();
+        assert_eq!(text(&q), "b\t2\nc\t3\n");
     }
 
     #[test]

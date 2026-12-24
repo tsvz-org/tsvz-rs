@@ -1520,16 +1520,285 @@ fn unwritable_output_never_panics() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_pop_that_cannot_print_deletes_nothing() {
-    let d = store("a\t1\nb\t2\n");
-    for args in [
-        &["--format", "records", "pop", "s.tsvz", "a"][..],
-        &["--format", "records", "popitem", "s.tsvz"],
+fn a_pop_that_cannot_print_puts_its_row_back() {
+    // The row is deleted first, so that no other program can take it too (0.2.6 printed it first):
+    // one that cannot be printed goes back, as a routed one does, and the command says so.
+    for (name, content, back) in [
+        ("s.tsvz", "a\t1\nb\t2\n", "a\t1\nb\t2\nb\nb\t2\n"),
+        (
+            "s.tsv",
+            "\n#_defaults_#\t\tP\na\t1\t2\nb\t2\n",
+            "\n#_defaults_#\t\tP\na\t1\t2\nb\t2\nb\nb\t2\tP\n",
+        ),
+        ("one.tsv", "a\nb\n", "a\nb\n"),
     ] {
-        let (code, _) = run_full(d.path(), args, true, false);
-        assert_eq!(code, Some(1), "{args:?}");
-        assert_eq!(file(d.path(), "s.tsvz"), "a\t1\nb\t2\n", "{args:?}");
+        let d = tempfile::tempdir().unwrap();
+        for op in [&["pop", name, "b"][..], &["popitem", name]] {
+            fs::write(d.path().join(name), content).unwrap();
+            let args = [&["--format", "records"], op].concat();
+            let (code, err) = run_full(d.path(), &args, true, false);
+            assert_eq!(code, Some(1), "{op:?}: {err}");
+            assert!(
+                err.contains("could not be printed; it was put back"),
+                "{op:?}: {err}"
+            );
+            assert_eq!(file(d.path(), name), back, "{op:?}");
+        }
     }
+}
+
+#[test]
+fn a_pop_into_a_closed_pipe_puts_its_row_back() {
+    // `tsvz pop s.tsvz a | true`: a read of the store ends quietly there, as other Unix tools do;
+    // a pop holds the row's only copy.
+    use std::os::fd::OwnedFd;
+    let d = store("a\t1\nb\t2\n");
+    'ops: for op in [&["pop", "s.tsvz", "a"][..], &["popitem", "s.tsvz"]] {
+        for _ in 0..20 {
+            let (theirs, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+            drop(ours);
+            let out = tsvz()
+                .current_dir(d.path())
+                .args(["--format", "records"])
+                .args(op)
+                .stdout(OwnedFd::from(theirs))
+                .stderr(Stdio::piped())
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            // (A child that another test starts can hold the pipe's other end for a moment: then the
+            // row is printed there, and put back here for the next round.)
+            if out.status.code() == Some(0) {
+                records(d.path(), &["set", "s.tsvz", "a", "1"]);
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(1), "{err}");
+            assert!(err.contains("it was put back"), "{err}");
+            assert_eq!(records(d.path(), &["get", "s.tsvz", "a"]).1, "a\t1\n");
+            continue 'ops;
+        }
+        panic!("{op:?}: the row was printed every time");
+    }
+}
+
+#[test]
+fn a_pop_whose_warnings_go_into_the_same_closed_pipe_puts_its_row_back() {
+    // `tsvz pop s.tsvz a 2>&1 | head -n1` of a store whose every read warns: `head` takes the
+    // warning and leaves. Neither that one, said again as the row is put back, nor the one of an
+    // unfinished line that is cut off may end the pop, which holds the row's only copy.
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    for content in [&b"x\xff\t1\na\t1\n"[..], b"x\xff\t1\na\t1\ncut"] {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("s.tsvz");
+        let put_back = (0..20).any(|_| {
+            fs::write(&p, content).unwrap();
+            let part = fs::OpenOptions::new().append(true).open(&p).unwrap();
+            let held = tsvz::lock::lock(&part).unwrap(); // the pop has read the store, and waits
+            let (theirs, mut ours) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut child = tsvz()
+                .current_dir(d.path())
+                .args(["--format", "records", "pop", "s.tsvz", "a"])
+                .stdin(Stdio::null())
+                .stdout(OwnedFd::from(theirs.try_clone().unwrap()))
+                .stderr(OwnedFd::from(theirs))
+                .spawn()
+                .unwrap();
+            assert!(ours.read(&mut [0; 4096]).unwrap() > 0, "no warning");
+            drop(ours);
+            drop(held);
+            let code = child.wait().unwrap().code();
+            let (_, now, _) = records(d.path(), &["get", "s.tsvz", "a"]);
+            // (printed: see the test above)
+            assert!(code == Some(0) || now == "a\t1\n", "{code:?} {now:?}");
+            code == Some(1)
+        });
+        assert!(put_back, "the row was printed every time");
+    }
+}
+
+#[test]
+fn a_setdefault_that_is_refused_makes_no_file() {
+    let d = tempfile::tempdir().unwrap();
+    let (code, _, err) = records(d.path(), &["setdefault", "new.tsv", "#k", "v"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(!d.path().join("new.tsv").exists());
+}
+
+#[test]
+fn a_key_that_programs_pop_at_once_is_given_to_one() {
+    let d = tempfile::tempdir().unwrap();
+    for (name, value) in [("s.tsvz", "\tv"), ("s.tsv", "\tv"), ("one.tsv", "")] {
+        let lines: String = (0..40).map(|i| format!("k{i}{value}\n")).collect();
+        let (code, _, err) = run_in(d.path(), &["set", name, "-"], lines.as_bytes());
+        assert_eq!(code, 0, "{err}");
+        let dir = d.path();
+        let given: usize = std::thread::scope(|scope| {
+            let pops = || {
+                let taken = |i: &i32| {
+                    let (code, _, err) = records(dir, &["pop", name, &format!("k{i}")]);
+                    assert!(code == 0 || code == 3, "{name}: {code} {err}");
+                    code == 0
+                };
+                (0..40).filter(taken).count()
+            };
+            let threads: Vec<_> = (0..3).map(|_| scope.spawn(pops)).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        assert_eq!(given, 40, "{name}");
+    }
+}
+
+/// `popitem` of `file`, by `workers` programs at a time, until it holds no row: the keys given.
+fn drained(dir: &Path, file: &str, workers: usize) -> Vec<String> {
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..workers)
+            .map(|w| {
+                scope.spawn(move || {
+                    let mut got = Vec::new();
+                    loop {
+                        let end = ["last", "first"][w % 2];
+                        let (code, out, err) = records(dir, &["popitem", file, end]);
+                        match code {
+                            0 => got.push(out.split(['\t', '\n']).next().unwrap().to_string()),
+                            3 => return got,
+                            _ => panic!("popitem {file}: {code} {err}"),
+                        }
+                    }
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect()
+    })
+}
+
+#[test]
+fn workers_on_the_files_are_never_given_the_same_row() {
+    // 0.2.6 read the store, printed a row, and only then took the lock that it deleted it under.
+    let d = tempfile::tempdir().unwrap();
+    for (name, value) in [
+        ("s.tsvz", "\tv"),
+        ("s.tsv", "\tv"),
+        ("one.tsv", ""),
+        ("s.tsvz.gz", "\tv"),
+        ("one.tsv.gz", ""),
+    ] {
+        let rows: Vec<String> = (0..80).map(|i| format!("k{i:03}")).collect();
+        let lines: String = rows.iter().map(|k| format!("{k}{value}\n")).collect();
+        let (code, _, err) = run_in(d.path(), &["set", name, "-"], lines.as_bytes());
+        assert_eq!(code, 0, "{err}");
+        let mut got = drained(d.path(), name, 4);
+        got.sort();
+        assert_eq!(got, rows, "{name}");
+    }
+}
+
+#[test]
+fn a_setdefault_beside_workers_prints_the_row_it_wrote() {
+    // A loose one read its row back from the file, where a worker may have taken it since: it
+    // printed nothing and exited 3, a missing key.
+    let d = tempfile::tempdir().unwrap();
+    for name in ["s.tsv", "s.tsvz"] {
+        fs::write(d.path().join(name), "seed\tv\n").unwrap();
+        let dir = d.path();
+        std::thread::scope(|scope| {
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            for _ in 0..3 {
+                let done = done.clone();
+                scope.spawn(move || {
+                    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                        let (code, _, err) = records(dir, &["popitem", name]);
+                        assert!(code == 0 || code == 3, "{name}: {code} {err}");
+                    }
+                });
+            }
+            let wrong: Vec<_> = (0..150)
+                .map(|i| {
+                    (
+                        i,
+                        records(dir, &["setdefault", name, &format!("n{i}"), "v"]),
+                    )
+                })
+                .filter(|(i, (code, out, _))| *code != 0 || *out != format!("n{i}\tv\n"))
+                .collect();
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(wrong.is_empty(), "{name}: {wrong:?}");
+        });
+    }
+}
+
+#[test]
+fn of_programs_that_set_a_missing_key_at_once_one_does() {
+    // Each prints the row that the one that was first wrote, also where that one made the store.
+    let d = tempfile::tempdir().unwrap();
+    for round in 0..15 {
+        for ext in ["tsvz", "tsv"] {
+            let name = format!("s{round}.{ext}");
+            let (dir, name) = (d.path(), name.as_str());
+            let said: Vec<_> = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..4)
+                    .map(|w| {
+                        let value = format!("v{w}");
+                        scope.spawn(move || records(dir, &["setdefault", name, "k", &value]))
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert!(said.iter().all(|s| s == &said[0]), "{name}: {said:?}");
+            assert_eq!(said[0].0, 0, "{said:?}");
+            assert_eq!(file(dir, name).trim_start(), said[0].1, "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_store_in_a_directory_one_may_not_enter_is_not_called_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid only reads the process's user id.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root enters every directory");
+        return;
+    }
+    for name in ["s.tsvz", "s.tsv"] {
+        for op in [
+            &["read"][..],
+            &["get", "a"],
+            &["has", "a"],
+            &["len"],
+            &["keys"],
+            &["pop", "a"],
+            &["popitem"],
+            &["setdefault", "n", "1"],
+            &["set", "n", "1"],
+            &["delete", "a"],
+            &["clear"],
+            &["scrub"],
+            &["verify"],
+            &["parts"],
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let closed = d.path().join("closed");
+            fs::create_dir(&closed).unwrap();
+            fs::write(closed.join(name), "a\t1\nb\t2\n").unwrap();
+            // Listed, not entered: the file's name is seen, and nothing can be said of it.
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o600)).unwrap();
+            let path = format!("closed/{name}");
+            let args = [&op[..1], &[path.as_str()], &op[1..]].concat();
+            let (code, out, err) = records(d.path(), &args);
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!((code, out.as_str()), (1, ""), "{args:?}: {err}");
+            assert!(err.contains("Permission denied"), "{args:?}: {err}");
+            assert!(!err.contains("no such store"), "{args:?}: {err}");
+            assert_eq!(file(&closed, name), "a\t1\nb\t2\n", "{args:?}");
+        }
+    }
+    // One that is not there, in a directory that is not, is missing as before.
+    let d = tempfile::tempdir().unwrap();
+    let (code, _, err) = records(d.path(), &["get", "none/s.tsvz", "a"]);
+    assert!(code == 1 && err.contains("no such store"), "{code} {err}");
 }
 
 #[test]

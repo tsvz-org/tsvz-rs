@@ -1,5 +1,6 @@
 //! A store's parts in replay order (§17).
 
+use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -15,12 +16,15 @@ pub struct Part {
     pub codec: Option<Codec>,
 }
 
-/// What identifies a part's bytes between a read and a later check: inode, size, mtime (ns).
+/// What identifies a part's bytes between a read and a later check: inode, size, modification and
+/// change time (ns). The last one shows a rewrite to the same size whose modification time was set
+/// back (`cp -p`, `rsync -t`): no program sets that one back ([`DirStamp`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
     pub ino: u64,
     pub size: u64,
     pub mtime: i128,
+    pub ctime: i128,
 }
 
 impl Stamp {
@@ -29,7 +33,21 @@ impl Stamp {
             ino: meta.ino(),
             size: meta.size(),
             mtime: meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128,
+            ctime: meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128,
         }
+    }
+
+    /// Whether the file was written so lately that it can be written again within the same tick of
+    /// the clock that file times are taken from, at the same size, and keep this stamp: Linux
+    /// before 6.13 moves that clock on 100 to 1,000 times a second, 10 ms at most; a file system
+    /// that keeps whole seconds (ext3, HFS+) does once a second.
+    pub(crate) fn recent(&self) -> bool {
+        let tick = if self.ctime % 1_000_000_000 == 0 {
+            1_000_000_000
+        } else {
+            10_000_000
+        };
+        (0..tick).contains(&(now_ns() - self.ctime))
     }
 }
 
@@ -37,7 +55,7 @@ impl Stamp {
 /// exists, then the numbered parts `<store-without-codec>.<ordinal>[.<codec>]` by ordinal
 /// value. `.rotated` parts and unknown codec suffixes are skipped (§19.5). A missing
 /// directory gives no parts; a store path that is a directory, or a directory that cannot be
-/// listed, is an error.
+/// listed, or cannot be entered and lists no numbered part, is an error.
 pub fn list(store: &Path) -> Result<Vec<Part>, Error> {
     list_linked(store).map(|(parts, _)| parts)
 }
@@ -53,13 +71,19 @@ pub(crate) fn list_linked(store: &Path) -> Result<(Vec<Part>, bool), Error> {
         .to_str()
         .ok_or_else(|| Error::BadPath(store.to_path_buf()))?;
     let (base, codec) = name::split_codec(text);
-    if store.is_dir() {
-        let is_a_directory = std::io::Error::from(std::io::ErrorKind::IsADirectory);
-        return Err(Error::io(store, is_a_directory));
-    }
+    // Whether the named file is there. A look that fails otherwise (in a directory one may not
+    // enter) says nothing of it.
+    let named = match std::fs::metadata(store) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(Error::io(store, ErrorKind::IsADirectory.into()));
+        }
+        Ok(meta) => Ok(meta.is_file()),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(false),
+        Err(e) => Err(Error::io(store, e)),
+    };
     if name::format_of(store).is_some_and(|f| !f.strict) {
         // A loose file is one file (§20.2.4): numbered siblings such as rotated logs are not parts.
-        let parts = if store.is_file() {
+        let parts = if named? {
             vec![Part {
                 path: store.to_path_buf(),
                 ordinal: None,
@@ -83,7 +107,7 @@ pub(crate) fn list_linked(store: &Path) -> Result<(Vec<Part>, bool), Error> {
     // parts would be skipped and appends would land in part 0, behind them.
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => Some(entries),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(Error::io(dir, e)),
     };
     if let Some(entries) = entries {
@@ -107,11 +131,16 @@ pub(crate) fn list_linked(store: &Path) -> Result<(Vec<Part>, bool), Error> {
     }
     numbered.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     let mut parts = Vec::with_capacity(numbered.len() + 1);
-    let (part0, linked) = match std::fs::symlink_metadata(store) {
-        Ok(meta) if meta.file_type().is_symlink() => (store.is_file(), true),
-        Ok(meta) => (meta.is_file(), false),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, false),
-        Err(_) => (store.is_file(), true),
+    let linked = match std::fs::symlink_metadata(store) {
+        Ok(meta) => meta.file_type().is_symlink(),
+        Err(e) => e.kind() != ErrorKind::NotFound,
+    };
+    let part0 = match named {
+        Ok(there) => there,
+        Err(e) if numbered.is_empty() => return Err(e),
+        // Listed beside other parts: a read that cannot open it is incomplete, and appends go to
+        // the last part.
+        Err(_) => true,
     };
     if part0 {
         parts.push(Part {
@@ -195,14 +224,35 @@ impl DirStamp {
 }
 
 /// The time now, in nanoseconds since the epoch (in tests, as far ahead as this thread runs its
-/// clock, [`RunAhead`]).
+/// clock, [`RunAhead`], or where it stopped it, [`Stopped`]).
 fn now_ns() -> i128 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as i128);
     #[cfg(test)]
-    let now = now + AHEAD.with(|a| a.get());
+    let now = STOPPED.with(|s| s.get()).unwrap_or(now) + AHEAD.with(|a| a.get());
     now
+}
+
+/// While it lives, this thread's clock stands `ns` after the last change of a file, however long the
+/// test takes: for tests.
+#[cfg(test)]
+pub(crate) struct Stopped;
+
+#[cfg(test)]
+impl Stopped {
+    pub(crate) fn after(path: &Path, ns: i128) -> Stopped {
+        let stamp = Stamp::of(&std::fs::metadata(path).unwrap());
+        STOPPED.with(|s| s.set(Some(stamp.ctime + ns)));
+        Stopped
+    }
+}
+
+#[cfg(test)]
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        STOPPED.with(|s| s.set(None));
+    }
 }
 
 /// While it lives, this thread's clock (as the directory checks read it) runs `secs` seconds
@@ -452,6 +502,8 @@ thread_local! {
     pub(crate) static STATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How far ahead this thread's clock runs, in ns ([`RunAhead`]).
     static AHEAD: std::cell::Cell<i128> = const { std::cell::Cell::new(0) };
+    /// Where this thread's clock stands ([`Stopped`]).
+    static STOPPED: std::cell::Cell<Option<i128>> = const { std::cell::Cell::new(None) };
 }
 
 /// The unnumbered part 0 of `store`, the store's own path (§17.1).
@@ -714,6 +766,47 @@ mod tests {
         let result = list(&shut.join("s.tsvz"));
         fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(result.is_err(), "{result:?}");
+    }
+
+    #[test]
+    fn a_store_in_a_directory_that_cannot_be_entered_is_an_error_not_a_missing_one() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid only reads the process's user id.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root enters every directory");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let closed = dir.path().join("closed");
+        fs::create_dir(&closed).unwrap();
+        fs::write(closed.join("s.tsvz"), "a\t1\n").unwrap();
+        // Part 0 of a store elsewhere is a link to a file in there.
+        let linked = dir.path().join("l.tsvz");
+        std::os::unix::fs::symlink(closed.join("s.tsvz"), &linked).unwrap();
+        let mode = |m| fs::set_permissions(&closed, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o600);
+        let denied = |store: &Path| match list(store) {
+            Err(Error::Io { path, source }) => {
+                assert_eq!(source.kind(), ErrorKind::PermissionDenied);
+                assert_eq!(path, store);
+            }
+            other => panic!("{}: {other:?}", store.display()),
+        };
+        for name in ["s.tsvz", "s.tsv", "none.tsvz"] {
+            denied(&closed.join(name));
+        }
+        denied(&linked);
+        // Beside another part it is listed, so that a read says that it is incomplete.
+        fs::write(dir.path().join("l.tsvz.1"), "b\t2\n").unwrap();
+        let both = list(&linked);
+        let options = crate::Options {
+            skip_unreadable: true,
+            ..Default::default()
+        };
+        let store = crate::Store::open(&linked, options);
+        mode(0o700);
+        assert_eq!(names(&both.unwrap()), ["l.tsvz", "l.tsvz.1"]);
+        assert!(store.is_ok_and(|s| s.incomplete() && s.len() == 1));
     }
 
     #[test]

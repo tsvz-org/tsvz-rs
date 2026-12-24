@@ -81,9 +81,23 @@ most). Where it is still there then, and for a `pop`, `popitem`, `setdefault`, `
 (also a `delete` of a key that ends in whitespace, and records on standard input with a marker line
 among them), the command exits 1: it may or may not have been applied.
 
-A `pop` or `popitem` through a handler can lose its row when the handler or the command is killed at
-the wrong moment. Where one program takes the rows and must not lose one: `get` it, use it, then
-`delete` it ([docs/limitations.md](docs/limitations.md)).
+`pop`, `popitem` and `setdefault` are one step, on the files, through a handler, and beside each
+other, also with TSVZ.py's `tsvz`, `TSVZClient` and `tsvz serve` from 5.22 on: no two `pop`s or
+`popitem`s are given the same row, and no two `setdefault`s both set a key. Not covered: a `TSVZed`'s
+or `TSVZedLite`'s own `pop`, `popitem` and `setdefault`, older versions, a file system that does
+not pass locks on to other hosts, and an SMB mount of a Linux client, where a row can still be given
+twice and an append be lost. On the files every command reads the whole store: run many workers
+on a big one through `tsvz serve`. A loose file of one column is rewritten for each row taken: keep a
+queue in two.
+
+The row is deleted before it is printed. One that cannot be printed (a closed pipe, a full disk) is
+put back, or, where it cannot be, printed on standard error, and the command exits 1. It can be lost
+when the command, or the handler, is killed at the wrong moment. Where one program takes the rows and
+must not lose one: `get` it, use it, then `delete` it ([docs/limitations.md](docs/limitations.md)).
+
+After another program's append to a store that is not compressed, the handler compares all it has
+read of it (30 ms for 100 MB, some 80 ms on an Apple silicon Mac) before it goes on; after its own it compares nothing. Let programs that
+append often to a big served store go through the handler.
 
 On a cifs (SMB) mount from a Linux client before 7.0, commands cannot reach `tsvz serve`: they warn
 and use the files, and `tsvz stop` fails (SIGTERM or `--x-idle-timeout` stops it). A command that
@@ -122,6 +136,68 @@ against TSVZ.py on random stores, with and without its handler. Rust and Python 
 share a store: their file locks exclude each other. Where the specification leaves a choice open,
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
+
+## Upgrading to 0.2.7 from 0.2.6
+
+Stores and the handler protocol need nothing, nor does the library's documented API.
+
+**Slower than 0.2.6, on a big store that is not compressed: a served one that another program appends to
+directly, and one that workers take rows from without a server.** After another program's write the
+handler now compares all it has read of the store before it goes on, about 30 ms for 100 MB (some 80 ms on an Apple silicon Mac); 0.2.6
+did not, and could answer with a row's old value for good. With a row appended directly to a 100 MB
+store every 10 ms, a client that pauses 2 ms after each answer got 20 to
+30 gets or pops a second (0.2.6: over 400), and an append could wait 80 ms (3 ms); with a row a second,
+nearly as many as before. Four `tsvz popitem` workers with 20 ms of work a row took 20 to 28 rows a
+second through that server beside a row every 50 ms (160 to 180). Without a server they took 4 to 6,
+nearly as before, as each command reads the whole store, but an append could wait 0.16 s behind them
+(7 ms), and a `pop`, `popitem` or new `setdefault` takes 20 to 75 ms longer. At 3 MB there is little
+difference. (Measured on 32 busy cores, the store on a memory disk.) **The way round:** let the programs
+that append, and the workers, go through `tsvz serve`, which compares nothing after its own writes. The
+`tsvz` command and `TSVZClient` go through it by themselves; a Rust `Writer`, a `TSVZed`,
+`appendTabularFile()`, `>>` and `--x-direct` do not.
+
+**Stop the programs that take rows with `pop` or `popitem`, or claim keys with `setdefault`; upgrade
+(TSVZ.py too, to 5.22); restart a running `tsvz serve`; then start them again.** An older one left
+running can take a row that another was given.
+
+- **`tsvz serve` no longer keeps a row's old value** after another program changed the row in place,
+  in a store that is not compressed, and appended to it between two requests, or set the file's time
+  back (`cp -p`, `rsync -t`): it went on with that value until it was started again. So did a program
+  that follows a store with `Store::refresh`. After another program's write both now compare all they
+  have read, and once more at the next look where that write was less than 10 ms old. The handler
+  compares nothing after its own writes; `Store::refresh` does after any, the program's own `Writer`'s
+  too, and `Store::open` takes about 20 ms longer for 100 MB.
+- **`pop`, `popitem` and `setdefault` are one step on the files too**, also beside a handler and beside
+  TSVZ.py's `tsvz`, `TSVZClient` and `tsvz serve` from 5.22 on: no two `pop`s or `popitem`s are given
+  the same row, and no two `setdefault`s both set a key. With 0.2.6, two workers on the files and two
+  through a handler were given 569 of 7,500 rows twice. Not covered: a `TSVZed`'s or `TSVZedLite`'s own
+  `pop`, `popitem` and `setdefault` (take rows with a `TSVZClient`), older versions, a file system
+  that does not pass locks on to other hosts, and an SMB mount of a Linux client (measured on RHEL 8's
+  4.18): there rows are given twice far less often than with 0.2.6, not never, an append can be lost, and
+  a `pop` beside other workers can fail with `Permission denied` more often than before; run it again. Through a
+  handler, every other request, a `set` too, waits while a pop is written, also while that pop waits for
+  another program's lock.
+- **A `pop` or `popitem` on the files deletes its row, then prints it**, as through a handler; 0.2.6
+  printed it first. A row that cannot be printed (a closed pipe, a full disk) goes back to the end of
+  the store; where it cannot (its key was written since, or that write fails too), it is printed on
+  standard error; the command exits 1. One whose command is killed, or cut by a Ctrl-C, between the two
+  is lost. A compressed store that another
+  program keeps appending to is read up to three times, the last time while appends wait (0.6 s for
+  100 MB of text). In a store that says `#_write_ack_# disk`, `pop`, `popitem` and `setdefault` are
+  synced on the files too.
+- **`Permission denied`, not `no such store`**, for a store in a directory that you may not enter, from
+  the command and from a handler whose store's directory was closed; the exit status is 1 as before. A
+  part 0 that cannot be looked at beside other parts (a link into such a directory) now makes a read
+  incomplete (exit 1); 0.2.6 left it out without a word.
+- In a loose file, `setdefault` prints the row it wrote also where another program has set or taken it
+  since. In one of one column, `delete`, `pop` and `popitem` are no longer refused beside a program that
+  keeps appending (`the file kept changing`): its appends, and TSVZ.py's reads of the file, wait while
+  it is read and rewritten.
+- **`tsvz serve` tries a part again that it could not read for a moment** (no free descriptor, a failed
+  read); it answered `could not read every part of the store` until that part changed. While it cannot,
+  each `get` or other read reads the store again.
+- A `.gz` store that `gzip` made of a large file, and that many appends came after, is read many times
+  faster: 100 MB of text and 2,000 appends in 0.4 s (15.7 s before).
 
 ## Upgrading to 0.2.6 from 0.2.5
 

@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io;
+use std::io::{self, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
@@ -20,6 +20,19 @@ pub struct Guard<'f> {
     /// The file (device and inode) of a classic POSIX lock, in the in-process gate; None for
     /// the open file description's own lock.
     classic: Option<(u64, u64)>,
+}
+
+impl<'f> Guard<'f> {
+    /// The locked file.
+    pub(crate) fn file(&self) -> &'f File {
+        self.file
+    }
+
+    /// Whether this process loses the lock when it closes any other descriptor of the file: its
+    /// holder must then open none.
+    pub(crate) fn classic(&self) -> bool {
+        self.classic.is_some()
+    }
 }
 
 type Held = HashSet<(u64, u64)>;
@@ -42,13 +55,27 @@ fn gate() -> (MutexGuard<'static, Held>, &'static Condvar) {
 pub fn lock(file: &File) -> io::Result<Guard<'_>> {
     #[cfg(test)]
     let _waiting = Waiting::on(file)?;
-    if own(file, true)? {
-        return Ok(Guard {
+    let guard = if own(file, true)? {
+        Guard {
             file,
             classic: None,
-        });
+        }
+    } else {
+        lock_classic(file)?
+    };
+    ask_for_its_end(file);
+    Ok(guard)
+}
+
+/// Linux's SMB client goes on for a second with the size and times it has of a file, under the lock
+/// too: a look finds nothing new, and an append is written over another host's. Asked for the file's
+/// end, it asks the server (`cifs_llseek`): a longer file shows; a shorter one does not while this
+/// host has it open for writing (`is_size_safe_to_change`). The file's position stays as it was.
+fn ask_for_its_end(mut file: &File) {
+    if let Ok(at) = file.stream_position() {
+        let _ = file.seek(SeekFrom::End(0));
+        let _ = file.seek(SeekFrom::Start(at));
     }
-    lock_classic(file)
 }
 
 /// [`lock`] by a classic POSIX lock, behind the in-process gate.
@@ -99,6 +126,10 @@ const F_OFD_SETLKW: libc::c_int = 38;
 /// Lock (`on`) or unlock the whole file by its open file description: an open file description
 /// lock on Linux, `flock` elsewhere. Ok(false) when the kernel or file system has no such lock.
 fn own(file: &File, on: bool) -> io::Result<bool> {
+    #[cfg(test)]
+    if CLASSIC.with(|c| c.get()) {
+        return Ok(false);
+    }
     #[cfg(target_os = "linux")]
     {
         let (cmd, kind) = if on {
@@ -147,6 +178,32 @@ fn fcntl(fd: libc::c_int, cmd: libc::c_int, kind: libc::c_int) -> io::Result<()>
         if e.kind() != io::ErrorKind::Interrupted {
             return Err(e);
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// This thread takes classic locks only ([`Classic`]).
+    static CLASSIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, this thread finds no lock but a classic one, as on a system without the others:
+/// for tests.
+#[cfg(test)]
+pub(crate) struct Classic;
+
+#[cfg(test)]
+impl Classic {
+    pub(crate) fn here() -> Classic {
+        CLASSIC.with(|c| c.set(true));
+        Classic
+    }
+}
+
+#[cfg(test)]
+impl Drop for Classic {
+    fn drop(&mut self) {
+        CLASSIC.with(|c| c.set(false));
     }
 }
 

@@ -85,6 +85,12 @@ impl NoSigpipe {
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
         NoSigpipe
     }
+
+    /// From now until the process ends: for a command that deletes a row and then holds its only
+    /// copy. No row, warning or message that it writes to a closed pipe may end it.
+    fn for_good() {
+        std::mem::forget(NoSigpipe::new());
+    }
 }
 
 impl Drop for NoSigpipe {
@@ -200,6 +206,7 @@ impl Ctx {
             warnings: Some(self.warn.clone()),
             // Print what can be read and exit 1, as a handler answers (§21.8.5, §20.8.1).
             skip_unreadable: true,
+            once: true,
             ..Options::default()
         }
     }

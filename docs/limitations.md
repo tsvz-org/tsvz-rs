@@ -64,6 +64,23 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   the user's words. To undo, the user says: "move the lock so that a read on a Windows share never fails", or "make tsvz
   serve reachable on a Windows share mounted by an older Linux".
 
+### On a Linux client's cifs (SMB) mount, programs that write a store at once can lose a row or be given one twice
+- Kind: known limitation
+- What the operator sees: such a client goes on for a second with the size it has of a file, under a lock too (measured
+  on RHEL 8's 4.18 and Samba 4.19). Where several programs write one store there, a row can be written over another's, and
+  two `pop`s can be given the same row: with 0.2.7 from two hosts (2 to 6 of 900), and from one host in a compressed store
+  (15 to 27 of 3,000). Where one host makes a file shorter (a `scrub`, a `clear`, a `pop` in a file of one column) while
+  another waits to append, a gap of NUL bytes can stay in the file, which readers skip; TSVZ.py can lose a set there. A
+  `pop` beside other workers can fail with `Permission denied`: run it again. 0.2.6 gave 1,398 of 3,000 rows twice. On
+  NFS, from one host, no row was lost or given twice.
+- The way out: let one program write, or keep the store on a local disk or on NFS. A handler does not help there (the
+  entry above).
+- Why: each step would have to ask the server for the file's size and bytes again. 0.2.7 asks for the file's end under the
+  lock, which ended most of it.
+- Revisit when: someone shares a store on such a mount. The compressed store's case is taken up in 0.2.8.
+- Approved: chief's decision C1181, 2026-12-23, not the user's words. To undo, the user says: "make stores safe on SMB
+  mounts". Asked for: no.
+
 ### A `pop` or `popitem` through a handler can lose its row when a process is killed at the wrong moment
 - Kind: known limitation
 - What the operator sees: the handler deletes the row, then writes its answer, the row's only copy. (1) The handler
@@ -71,26 +88,28 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   (`lost the handler`), naming no row, and the row is gone. (2) The client is killed after the answer was written and
   before it used it: the row is gone. Where the answer cannot be written, the handler puts the row back with
   `setdefault`; where a row written for its key since stays in its place, or the put-back cannot be written, the row
-  taken is printed on `serve`'s standard error.
+  taken is printed on `serve`'s standard error. (3) On the files, without a handler, the command is killed, or cut by a
+  Ctrl-C, after it deleted the row and before it printed it (from 0.2.7 on it deletes first, so that no two commands are
+  given the same row).
 - The way out, where one program takes the rows: `get` the row, use it, then `delete` it.
 - Why: a program killed just after its `pop` has lost the row too, so a kill can always cost one. A client's
   acknowledgement was measured (2026-12-23, prototypes for TSVZ 5.21): it needs a new exchange in both tools, helps
   new clients only, and gives some rows twice.
 - Revisit when: someone runs a job queue on `pop` and loses a row to a kill.
-- Approved: chief's decision C1092, 2026-12-23, not the user's words. To undo, the user says: "a pop through tsvz
-  serve must never lose its row to a kill".
+- Approved: chief's decisions C1092 and C1172 (on the files), 2026-12-23, not the user's words. To undo, the user says:
+  "a pop through tsvz serve must never lose its row to a kill".
 
-### A `delete` made while a handler puts a popped row back is undone
+### A `delete` made while a popped row is put back is undone
 - Kind: known limitation
-- What the operator sees: a routed `pop` or `popitem` whose answer cannot be written, or whose row the command cannot
-  print, gets its row put back. A `delete` or `clear` of that key made between the pop and the put-back is not kept: the
-  row comes back.
+- What the operator sees: a `pop` or `popitem` whose answer the handler cannot write, or whose row the command cannot
+  print (with a handler or on the files), gets its row put back. A `delete` or `clear` of that key made between the pop
+  and the put-back is not kept: the row comes back.
 - Why: the put-back is a `setdefault`, which keeps a row written since but cannot tell a key deleted since from the one
   the pop itself deleted.
 - Revisit when: someone meets it. The plan until 0.2.5 was the client's acknowledgement (the entry above), which would
   have left no put-back.
-- Approved: chief's decision C1106, 2026-12-23, not the user's words. To undo, the user says: "a delete must hold while a
-  popped row is put back".
+- Approved: chief's decisions C1106 and C1172 (on the files), 2026-12-23, not the user's words. To undo, the user says:
+  "a delete must hold while a popped row is put back".
 
 ### A `scrub` killed while it rewrites a part in place can leave a store whose reads miss rows
 - Kind: known limitation

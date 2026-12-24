@@ -1,6 +1,6 @@
 //! Forwarding a command line to the store's handler (§20.8).
 
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::time::Instant;
 
 use crate::cli::output::{Printer, stdout_error};
@@ -10,7 +10,7 @@ use crate::handler::engine::STOPPING;
 use crate::handler::protocol::{Response, decode, decode_fields, field, setdefault_line};
 use crate::handler::server::STOP_WAIT;
 use crate::handler::{Client, pointer};
-use crate::ops::{self, Out, protocol_record, record_line};
+use crate::ops::{self, Out, protocol_record};
 use crate::{Error, Warning};
 
 /// What a command line forwards. `verify` and `parts` read the files themselves and gain nothing
@@ -145,52 +145,36 @@ pub(crate) fn route(ctx: &mut Ctx) -> Option<Result<i32, Error>> {
     }
 }
 
-/// Print the row a `pop` or `popitem` took. The handler deleted it before answering (on the
-/// files the row is printed first): when it cannot be printed (a closed pipe, a full disk), it
-/// is put back with `setdefault`, which keeps a row written for its key since, and the command
-/// fails. When the handler does not put it back because it went away or is stopping, the
-/// `setdefault` is made on the files once its pointer file no longer names it (`handler`), which it
-/// removes after it has written its queue, or its process has ended (a handler that died holds the
-/// file's lock no longer): sooner, a write it acknowledged to another client
-/// could land after the put-back reads the files and be overwritten by it. A handler that
-/// answers otherwise than that it is stopping is still serving the store, and the files are left
-/// alone. Where the row cannot be put back, it is printed on standard error.
+/// Print the row a `pop` or `popitem` took. The handler deleted it before it answered: when it
+/// cannot be printed (a closed pipe, a full disk), it is put back with `setdefault`, which keeps a
+/// row written for its key since, and the command fails. When the handler does not put it back
+/// because it went away or is stopping, the `setdefault` is made on the files once its pointer file
+/// no longer names it (`handler`), which it removes after it has written its queue, or its process
+/// has ended (a handler that died holds the file's lock no longer): sooner, a write it acknowledged
+/// to another client could land after the put-back reads the files and be overwritten by it. A
+/// handler that answers otherwise than that it is stopping is still serving the store, and the
+/// files are left alone. Where the row cannot be put back, it is printed on standard error.
 fn deliver(
     ctx: &mut Ctx,
     client: &mut Client,
     handler: &pointer::Info,
     response: &Response,
 ) -> Result<i32, Error> {
-    let printed = {
-        let _sigpipe = NoSigpipe::new();
-        let printed = print(ctx, response)
-            .and_then(|status| ctx.out.flush().map_err(stdout_error).map(|()| status));
-        if printed.is_err() {
-            // What stdout did not take is dropped, not written again at the end.
-            let unwritten =
-                std::mem::replace(&mut ctx.out, BufWriter::new(std::io::stdout().lock()));
-            let _ = unwritten.into_parts();
-        }
-        printed
-    };
-    let Err(e) = printed else {
+    NoSigpipe::for_good();
+    let printed = write::print_taken(ctx, |ctx| print(ctx, response));
+    if printed.is_ok() {
         return printed;
-    };
-    let fields = decode_fields(&response.lines[0]);
-    let line = setdefault_line(&fields);
-    // As `read --format records` prints it: given to `set STORE -`, it is the same row again.
+    }
     let row = &response.lines[0];
-    let store = ctx.store.display().to_string();
-    let put_back = {
-        let _sigpipe = NoSigpipe::new();
-        client.send(&line, None)
-    };
+    let fields = decode_fields(row);
+    let line = setdefault_line(&fields);
+    let put_back = client.send(&line, None);
     if let Ok(r) = &put_back {
         say(ctx, r);
     }
     // The row its key now reads, as a response line; or why it could not be put back.
-    let now: Result<Option<String>, String> = match put_back {
-        Ok(r) if r.status == 0 => Ok(r.lines.first().cloned()),
+    let now = match put_back {
+        Ok(r) if r.status == 0 => Ok(r.lines.into_iter().next().unwrap_or_default()),
         not_back => {
             // The handler is gone or stopping when its connection broke or it says so.
             let (why, stopping) = match not_back {
@@ -210,39 +194,11 @@ fn deliver(
             } else {
                 write::put_back(ctx, &fields).map_err(|e| format!("on the files: {e}"))
             };
-            match files {
-                Ok(Some((key, cells))) => {
-                    let mut now = String::new();
-                    record_line(
-                        &mut now,
-                        &key,
-                        cells.iter().map(String::as_str),
-                        b'\t',
-                        true,
-                    );
-                    now.pop();
-                    Ok(Some(now))
-                }
-                Ok(None) => Err(format!(
-                    "{why}; on the files: could not read every part of the store"
-                )),
-                Err(files) => Err(format!("{why}; {files}")),
-            }
+            files.map_err(|files| format!("{why}; {files}"))
         }
     };
-    match now {
-        Ok(Some(now)) if now == *row => {
-            diag!("tsvz: {store}: the row taken could not be printed; it was put back");
-        }
-        Ok(now) => diag!(
-            "tsvz: {store}: the row taken could not be printed; it was not put back as it was: its key reads {} (written since, or changed as the store now reads it); the row taken was: {row}",
-            now.unwrap_or_default()
-        ),
-        Err(why) => {
-            diag!("tsvz: {store}: the row taken could not be printed nor put back ({why}): {row}")
-        }
-    }
-    Err(e)
+    write::say_put_back(ctx, row, now);
+    printed
 }
 
 /// Say what the handler said while it answered (its warnings), unless `-q`.

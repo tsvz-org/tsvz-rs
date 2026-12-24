@@ -219,7 +219,8 @@ impl Decoder {
     /// it may have taken less than `input`, or all of it with output still to come (fed the rest,
     /// or nothing, it gives that). A return short of `input`, with less output than `room` and
     /// the member not ended, means the decoder takes no more. A call grows `out` by less than
-    /// `room` plus what `out` has spare (a decoder fills the room reserved for it).
+    /// `room` plus what `out` has spare (a decoder fills the room reserved for it), or plus
+    /// [`ROOM`] for gzip.
     pub(crate) fn feed_upto(
         &mut self,
         input: &[u8],
@@ -293,9 +294,13 @@ impl Decoder {
     }
 }
 
-/// Room in `out` for at least 64 KiB more of output (a decoder fills it in one step).
+/// The room a decoder is given at least for its output.
+const ROOM: usize = 64 * 1024;
+
+/// Room in `out` for at least [`ROOM`] more of output (a decoder fills it in one step).
+#[cfg(any(feature = "bzip2", feature = "xz", feature = "zstd"))]
 fn reserve(out: &mut Vec<u8>) {
-    out.reserve(64 * 1024);
+    out.reserve(ROOM);
 }
 
 impl GzipDecoder {
@@ -321,12 +326,15 @@ impl GzipDecoder {
         // Fed until the input is taken and the inflater gives no more for it, or `room` is used.
         let mut more = true;
         while !*ended && more && out.len() - start < room {
-            let before_in = z.total_in();
+            let (before_in, before) = (z.total_in(), z.total_out());
             let before_out = out.len();
-            reserve(out);
-            let status = z
-                .decompress_vec(&input[used..], out, flate2::FlushDecompress::None)
-                .map_err(|_| ())?;
+            // 64 KiB at a time, not all that `out` has spare: this inflater zeroes the room it is
+            // given each time, for each small member as much as the largest before it took.
+            out.resize(before_out + ROOM, 0);
+            let none = flate2::FlushDecompress::None;
+            let status = z.decompress(&input[used..], &mut out[before_out..], none);
+            out.truncate(before_out + (z.total_out() - before) as usize);
+            let status = status.map_err(|_| ())?;
             used += (z.total_in() - before_in) as usize;
             self.crc.update(&out[before_out..]);
             self.size = self.size.wrapping_add((out.len() - before_out) as u32);
@@ -335,8 +343,8 @@ impl GzipDecoder {
             } else if z.total_in() == before_in && out.len() == before_out {
                 break;
             }
-            // Input left, or the output filled what was reserved (more may be pending).
-            more = used < input.len() || out.len() == out.capacity();
+            // Input left, or the output filled its room (more may be pending).
+            more = used < input.len() || out.len() - before_out == ROOM;
         }
         if !*ended {
             return Ok((used, false));
@@ -522,6 +530,8 @@ impl Source for std::fs::File {
 pub(crate) struct Prefix<'a, S: ?Sized> {
     pub(crate) src: &'a S,
     pub(crate) len: u64,
+    /// How far `src` was read.
+    pub(crate) read: std::cell::Cell<u64>,
 }
 
 impl<S: Source + ?Sized> Source for Prefix<'_, S> {
@@ -531,7 +541,9 @@ impl<S: Source + ?Sized> Source for Prefix<'_, S> {
         if n == 0 {
             return Ok(0);
         }
-        self.src.read_at(&mut buf[..n], offset)
+        let n = self.src.read_at(&mut buf[..n], offset)?;
+        self.read.set(self.read.get().max(offset + n as u64));
+        Ok(n)
     }
 }
 
@@ -1109,6 +1121,40 @@ mod tests {
                 "{codec:?}"
             );
             assert_eq!(got[1], Item::Break, "{codec:?}");
+        }
+    }
+
+    #[test]
+    fn a_part_is_read_to_its_end_whatever_it_holds() {
+        // A store's stamp says how far its last part was read: one that stayed short of the end
+        // would have the part read again at every look.
+        for codec in codecs() {
+            let whole = [fixture(codec, &noise(50_000)), fixture(codec, b"z\t1\n")].concat();
+            let n = whole.len();
+            let mut bad = whole.clone();
+            bad[n / 2] ^= 0xff;
+            let cut = |at: usize| whole[..at].to_vec();
+            let more = |end: &[u8]| [&whole[..], end].concat();
+            for part in [
+                cut(n),
+                cut(n - 3),
+                cut(n / 2),
+                cut(1),
+                bad,
+                more(&[0; 9]),
+                more(b"junk"),
+                more(&codec.magic()[..1]),
+                b"junk".to_vec(),
+                Vec::new(),
+            ] {
+                let src = Prefix {
+                    src: &part[..],
+                    len: u64::MAX,
+                    read: 0.into(),
+                };
+                read_items(codec, &src, usize::MAX, &mut |_| true).unwrap();
+                assert_eq!(src.read.get(), part.len() as u64, "{codec:?}");
+            }
         }
     }
 

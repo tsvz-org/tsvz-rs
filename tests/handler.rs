@@ -27,13 +27,16 @@ impl Served {
         Served::start_with(store, extra, &[])
     }
 
-    /// [`Served::start`] with these environment variables too.
+    /// [`Served::start`] with these environment variables too. Its socket's directory is made
+    /// beside the store, where the test's own clean-up takes one that a killed handler left.
     fn start_with(store: &Path, extra: &[&str], env: &[(&str, &Path)]) -> Served {
         let stderr = store.with_extension("serve-stderr");
         let child = tsvz()
             .arg("serve")
             .arg(store)
             .args(extra)
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("TMPDIR", store.parent().unwrap())
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -612,6 +615,54 @@ fn wait_for_a_writer_within(part: &Path, within: Duration, otherwise: Duration) 
 }
 
 #[test]
+fn a_command_ended_as_it_waits_for_the_lock_leaves_the_file_as_it_was() {
+    // As a Ctrl-C ends it: at once, though another program holds the lock, and nothing is deleted
+    // or written.
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::tempdir().unwrap();
+    for (name, content, args) in [
+        ("s.tsvz", "a\t1\nb\t2\n", &["pop", "s.tsvz", "a"][..]),
+        (
+            "s.tsvz",
+            "a\t1\nb\t2\n",
+            &["setdefault", "s.tsvz", "n", "1"],
+        ),
+        ("s.tsv", "\na\t1\nb\t2\n", &["popitem", "s.tsv"]),
+        ("one.tsv", "a\nb\n", &["popitem", "one.tsv"]),
+        ("one.tsv", "a\nb\n", &["delete", "one.tsv", "a"]),
+    ] {
+        let p = dir.path().join(name);
+        fs::write(&p, content).unwrap();
+        let part = fs::OpenOptions::new().append(true).open(&p).unwrap();
+        let held = tsvz::lock::lock(&part).unwrap();
+        let mut child = tsvz()
+            .current_dir(dir.path())
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_a_writer_on(&p);
+        // SAFETY: kill only sends a signal to the child, which is still ours to reap.
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("{args:?}: still there"); // (the lock is held)
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.signal(), Some(libc::SIGTERM), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}: {}", text(&out.stdout));
+        drop(held);
+        assert_eq!(fs::read_to_string(&p).unwrap(), content, "{args:?}");
+    }
+}
+
+#[test]
 fn a_pop_whose_answer_a_stop_cuts_off_gets_its_row_put_back() {
     // A stop gives a pop's answer FINISH to be read, then cuts its connection off: the handler
     // puts the row back through its engine, which the stop closes only after it, before `serve`
@@ -867,27 +918,28 @@ fn a_pop_whose_client_went_away_after_its_key_was_written_prints_the_row_taken_e
     // says so, and prints the row taken (in no file and in no log else), as an error, which `-q`
     // does not hide; it does not say that the row "was put back".
     let dir = tempfile::tempdir().unwrap();
-    let s = store(dir.path(), "a\t1\nb\t2\n");
+    let big = "v".repeat(4 << 20); // more than a socket's buffer holds: the answer waits
+    let s = store(dir.path(), &format!("a\t{big}\nb\t2\n"));
     let served = Served::start(&s, &["-q"]);
-    let part = fs::OpenOptions::new().append(true).open(&s).unwrap();
-    let held = tsvz::lock::lock(&part).unwrap();
     let mut conn = connect(&s).unwrap();
     conn.write_all(b"pop\ta\n").unwrap();
-    wait_for_a_writer_on(&s); // the pop's tombstone is queued
-    // Answered once queued (the store acknowledges from memory): behind the pop's tombstone.
-    assert_eq!(ask(&s, "set\ta\t9").status, 0);
+    wait_for_the_tombstone_of_a(&s);
+    assert_eq!(ask(&s, "--x-written\tset\ta\t9").status, 0);
     hang_up(conn);
-    drop(held);
+    let taken = format!("the row taken was: a\t{big}"); // (a read can find it half written)
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !served.stderr().contains("the row taken was") {
-        assert!(Instant::now() < deadline, "{}", served.stderr());
+    let mut said = String::new();
+    while !said.contains(&taken) {
+        let brief = &said[..said.len().min(500)];
+        assert!(Instant::now() < deadline, "{brief}");
         std::thread::sleep(Duration::from_millis(20));
+        said = served.stderr();
     }
-    let said = served.stderr();
-    assert!(said.contains("its key reads a\t9"), "{said}");
-    assert!(said.contains("the row taken was: a\t1"), "{said}");
-    assert!(!said.contains("it was put back"), "{said}");
-    assert_eq!(fs::read_to_string(&s).unwrap(), "a\t1\nb\t2\na\na\t9\n");
+    let brief = &said[..said.len().min(500)];
+    assert!(said.contains("its key reads a\t9"), "{brief}");
+    assert!(!said.contains("it was put back"), "{brief}");
+    let after = format!("a\t{big}\nb\t2\na\na\t9\n");
+    assert!(fs::read_to_string(&s).unwrap() == after);
     assert_eq!(ask(&s, "get\ta").lines, ["a\t9"]);
 }
 
@@ -1881,17 +1933,150 @@ fn an_unreadable_part_reads_the_same_through_the_handler() {
     assert_eq!(fs::read_to_string(d.join("s.tsvz.2")).unwrap(), "b\t2\n");
 }
 
+/// `file` with the bytes at `at` changed to `bytes`, as an editor or a script changes a value in
+/// place (one that takes no lock).
+fn change_in_place(file: &Path, at: u64, bytes: &[u8]) {
+    use std::os::unix::fs::FileExt;
+    let f = fs::OpenOptions::new().write(true).open(file).unwrap();
+    f.write_all_at(bytes, at).unwrap();
+}
+
+#[test]
+fn a_row_rewritten_in_place_before_an_append_is_answered_as_it_is_now() {
+    // Another program changes an early row to a value as long, and appends one, between two
+    // requests. 0.2.6 compared the last 4,096 bytes it had read, which were as before, and went on
+    // with the old value for good.
+    let dir = tempfile::tempdir().unwrap();
+    for (name, d) in [("s.tsvz", '\t'), ("s.csvz", ',')] {
+        let s = dir.path().join(name);
+        let rows: String = (0..500).map(|i| format!("k{i:03}{d}old{i:07}\n")).collect();
+        fs::write(&s, &rows).unwrap();
+        let mut served = Served::start(&s, &[]);
+        assert_eq!(ask(&s, "get\tk001").lines, ["k001\told0000001"]);
+        assert_eq!(ask(&s, "--x-written\tset\town\t1").status, 0);
+        assert_eq!(ask(&s, "len").lines, ["501"]);
+        for (round, value) in ["new", "NEW"].iter().enumerate() {
+            change_in_place(&s, 21, value.as_bytes());
+            let mut f = fs::OpenOptions::new().append(true).open(&s).unwrap();
+            f.write_all(format!("other{round}{d}x\n").as_bytes())
+                .unwrap();
+            let want = [format!("k001\t{value}0000001")];
+            assert_eq!(ask(&s, "get\tk001").lines, want, "{name}");
+        }
+        // And so does a pop, which looks under the lock.
+        change_in_place(&s, 21, b"end");
+        assert_eq!(ask(&s, "pop\tk001").lines, ["k001\tend0000001"], "{name}");
+        served.signal(libc::SIGTERM);
+        assert_eq!(served.wait(), 0, "{}", served.stderr());
+    }
+}
+
+#[test]
+fn workers_beside_a_handler_are_never_given_the_same_row() {
+    // Two on the files, as workers go on that a stopped handler left there, and two through a
+    // handler started since: 0.2.6's took rows twice, each side deciding from what it had read.
+    let dir = tempfile::tempdir().unwrap();
+    let rows: Vec<String> = (0..600).map(|i| format!("k{i:03}")).collect();
+    let content: String = rows.iter().map(|k| format!("{k}\tv\n")).collect();
+    let s = store(dir.path(), &content);
+    let _served = Served::start(&s, &[]);
+    let mut got: Vec<String> = std::thread::scope(|scope| {
+        let (d, s) = (dir.path(), &s);
+        let on_the_files = (0..2).map(|_| {
+            scope.spawn(move || {
+                let mut got = Vec::new();
+                loop {
+                    let args = ["--x-direct", "--format", "records", "popitem", "s.tsvz"];
+                    let (code, out, err) = cli(d, &args, b"");
+                    assert!(code == 0 || code == 3, "{code} {err}");
+                    match out.split_once('\t') {
+                        Some((key, _)) => got.push(key.to_string()),
+                        None => return got,
+                    }
+                }
+            })
+        });
+        let through_it = (0..2).map(|_| {
+            scope.spawn(move || {
+                let mut client = tsvz::handler::Client::connect(s).unwrap();
+                let mut got = Vec::new();
+                while let Some(row) = client.popitem(true).unwrap() {
+                    got.push(row[0].clone());
+                    // As slow as a command, so that both sides take rows.
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                got
+            })
+        });
+        let threads: Vec<_> = on_the_files.chain(through_it).collect();
+        threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect()
+    });
+    got.sort();
+    assert_eq!(got, rows);
+}
+
+#[test]
+fn a_pop_finds_a_store_that_was_removed_missing_and_makes_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "a\t1\n");
+    let _served = Served::start(&s, &[]);
+    assert_eq!(ask(&s, "len").lines, ["1"]);
+    fs::remove_file(&s).unwrap();
+    for line in ["pop\ta", "popitem"] {
+        let r = ask(&s, line);
+        assert_eq!((r.status, r.message.as_str()), (1, "no such store"));
+        assert!(!s.exists(), "{line}");
+    }
+    // `setdefault` makes it, as `set` does (§20.2.2).
+    assert_eq!(ask(&s, "setdefault\ta\t2").lines, ["a\t2"]);
+    assert_eq!(fs::read_to_string(&s).unwrap(), "a\t2\n");
+}
+
+#[test]
+fn a_store_whose_directory_was_closed_meanwhile_is_not_called_missing() {
+    // SAFETY: geteuid only reads the process's user id.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root enters every directory");
+        return;
+    }
+    /// A directory closed until this is dropped, by a test that fails too: `TempDir` removes it.
+    struct Closed<'p>(&'p Path);
+    impl Drop for Closed<'_> {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let closed = dir.path().join("closed");
+    fs::create_dir(&closed).unwrap();
+    let s = store(&closed, "a\t1\n");
+    let _served = Served::start(&s, &[]);
+    let mut conn = connect(&s).unwrap();
+    assert_eq!(send(&mut conn, b"get\ta\n").lines, ["a\t1"]);
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o600)).unwrap();
+    let shut = Closed(&closed);
+    let answers: Vec<Response> = ["get\ta", "pop\ta", "setdefault\tb\t2"]
+        .iter()
+        .map(|line| send(&mut conn, format!("{line}\n").as_bytes()))
+        .collect();
+    drop(shut);
+    for r in answers {
+        assert!(r.status == 1 && r.lines.is_empty(), "{r:?}");
+        assert!(r.message.contains("Permission denied"), "{r:?}");
+    }
+    assert_eq!(send(&mut conn, b"pop\ta\n").lines, ["a\t1"]);
+}
+
 /// A trusted pointer to a socket of this test, whose "handler" reads one line and hangs up;
 /// the number of connections it took.
 fn rude_handler(store: &Path) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
     use std::io::BufRead;
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let dir = tempfile::Builder::new()
-        .prefix("rude")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let path = dir.path().join("s");
+    let path = store.with_file_name("rude");
     let listener = UnixListener::bind(&path).unwrap();
     let p = pointer::path_of(store);
     fs::write(
@@ -1907,7 +2092,6 @@ fn rude_handler(store: &Path) -> std::sync::Arc<std::sync::atomic::AtomicUsize> 
     let count = std::sync::Arc::new(AtomicUsize::new(0));
     let seen = count.clone();
     std::thread::spawn(move || {
-        let _keep = dir;
         for conn in listener.incoming() {
             seen.fetch_add(1, Ordering::SeqCst);
             let mut reader = std::io::BufReader::new(conn.unwrap());
@@ -1985,27 +2169,34 @@ fn a_handler_whose_standard_error_is_closed_keeps_serving() {
     // `tsvz serve s 2>&1 | tee log` whose tee dies: every request's -v line hits a closed pipe.
     let dir = tempfile::tempdir().unwrap();
     let s = store(dir.path(), "a\t1\n");
-    let mut child = tsvz()
+    let child = tsvz()
         .args(["-v", "serve"])
         .arg(&s)
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("TMPDIR", dir.path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let mut served = Served {
+        child,
+        stderr: dir.path().join("none"),
+    };
     let deadline = Instant::now() + Duration::from_secs(10);
     while connect(&s).is_none() {
         assert!(Instant::now() < deadline, "no handler");
         std::thread::sleep(Duration::from_millis(20));
     }
-    drop(child.stderr.take());
+    drop(served.child.stderr.take());
     for _ in 0..5 {
         assert_eq!(ask(&s, "len").lines, ["1"]);
     }
-    assert!(child.try_wait().unwrap().is_none(), "the handler died");
+    let died = served.child.try_wait().unwrap();
+    assert!(died.is_none(), "the handler died");
     let stop = run(dir.path(), &["stop", "s.tsvz"], b"");
     assert_eq!(stop.status.code(), Some(0));
-    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert_eq!(served.wait(), 0);
     assert!(!pointer::path_of(&s).exists());
 }
 

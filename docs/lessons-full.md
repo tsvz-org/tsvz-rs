@@ -473,3 +473,59 @@ entries go last, in the same commit as the change:
 - Lesson: a server that removes its record only on a clean stop tells the two ends apart: read the record before
   reporting success. Wait for the answer that ends the work under way without a limit of your own, and start the limit
   on what follows it once it has come.
+
+## 2026-12-23 A store that cannot be looked at is not a missing one
+- Changed: a store in a directory that may not be entered is an error with the system's words (`Permission denied`, exit 1;
+  a handler answers 1), where the command and the handler said "no such store", as TSVZ.py 5.22 does. Part 0 that cannot be
+  looked at beside other parts is a part that cannot be read, where it was left out without a word.
+- Why we had to change: "no such store" sends its reader to look for a file that is there, and a program may make a new one.
+- Original design was wrong because: it asked "is it a file?", whose "no" is also the answer of a look that failed.
+- Lesson: ask the system for the thing and read its error: only "not found" says that nothing is there.
+
+## 2026-12-23 A follower compares all it has read
+- Changed: a handler, and `Store::refresh`, that find another program's write in a part that is not compressed compare
+  every byte read of it (a BLAKE3 digest) before they read on, as TSVZ.py 5.22 does and spec §18.6 now says. After its own
+  appends the handler compares nothing; `Store::refresh` cannot know the program's own and compares. A look within 10 ms of
+  another program's write is made again at the next one, whatever the part's stamp says.
+- Why we had to change: another program changed an early row in place to a value of the same length, and appended a row.
+  The last 4,096 bytes read were as before and the file longer, so the handler went on with the old value for good: in 20 of
+  20 forced rounds, once the row lay more than 4,096 bytes before the end.
+- Original design was wrong because: it took "longer, and its last bytes are there" for "appended to". Nothing that another
+  program leaves on a file short of all its bytes says that the rest is as it was; what this process does itself, under the
+  lock, it does know. A stamp that is the same proves less than it seems to as well: before Linux 6.13 all writes of one
+  clock tick, up to 10 ms, get one time.
+- What it costs: about 0.3 ms a MB after each write of another program, and once more at the next look where that write was
+  so young. The first form of that second rule asked for a compare after each of the handler's own writes too, as those are
+  always young, and took 14,600 pops a second down to 1,100: what makes a stamp doubtful is another program's write, not
+  a late one. And the build took the handler's own batch for another program's while it was being written, before it was
+  noted: sets on a 100 MB store fell to a tenth, which the figures on 3 MB did not show. The first mend waited for that
+  batch, and so for its fsync: one client that asks for a sync left four that do not 2,000 of 59,000 sets a second, which
+  the figures on a memory disk did not show. The batch says itself, once it is written, whether another writer came before.
+- What a stamp holds: the change time too. With the modification time alone, a rewrite that set it back (`cp -p`,
+  `rsync -t`) was not seen at all, nor after an own append. And the stamp after an own append is the handler's only where the
+  file grew by just that append, as in TSVZ.py: a `cp` over it takes no lock, and one that came during a sync was taken for it.
+- Lesson: a reader that goes on from what it read compares all of that, or knows from its own writes under the lock that
+  nobody else wrote; and a time says that nothing changed only once it is older than the clock's tick.
+
+## 2026-12-23 A pop is one step on the files too
+- Changed: `pop`, `popitem` and `setdefault`, on the files and in a handler, take the part's append lock, follow what was
+  appended since the last look, decide again, and write, all under it, as TSVZ.py 5.22's do; in a loose file of one column
+  the rows are read, chosen and taken out under the rewrite's lock. A `pop` on the files deletes its row before it prints it, and
+  puts back one that it cannot print, where 0.2.6 printed first. Through a handler, another client's request waits while a pop
+  is written. In a store that says `#_write_ack_# disk` the three are synced on the files too.
+- Why we had to change: workers that go on after a handler stops work on the files, and stay there when a handler starts
+  again. Of 7,500 rows, two on the files and two through a handler of 0.2.6 were given 569 twice; four `tsvz popitem` loops
+  222 of 1,200.
+- Original design was wrong because: it read, decided, and only then took the lock it wrote under, so what it decided was
+  of a file that others had changed since. Printing first kept the row from a kill, at the price of a row that two programs
+  hold.
+- What the lock does not answer by itself: a store read again by its name under the lock can be another file by then
+  (`mv` over it, a part begun), so the file that was read must be the one that is locked. A `setdefault` that reads its row back
+  from the file can find it taken: the answer is what the line it wrote reads as. On an older Linux client's SMB share the
+  lock keeps the locking process's other descriptors out too: under it, read through the locked file. And between the
+  deletion and the print the process has the row's only copy: a warning of its own into a closed pipe ended it there (SIGPIPE). An SMB
+  client also goes on for a second with the size and time it has of a file, under the lock too: it is asked for the file's end
+  first (read in Linux's source, and run on a stand-in).
+- Lesson: decide under the lock you write under: look again there and decide again, where the file stands still, rather
+  than try until nothing moved; check that what you looked at is what you locked; and answer from what you decided, not
+  from a second look after the lock is gone.
