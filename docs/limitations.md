@@ -82,7 +82,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decisions C1092 and C1172 (on the files), 2026-12-23, not the user's words. To undo, the user says:
   "a pop through tsvz serve must never lose its row to a kill".
 
-### A `delete` made while a handler puts a popped row back is undone
+### A `delete` made while a popped row is put back is undone
 - Kind: known limitation
 - What the operator sees: a `pop` or `popitem` whose answer the handler cannot write, or whose row the command cannot
   print (with a handler or on the files), gets its row put back. A `delete` or `clear` of that key made between the pop

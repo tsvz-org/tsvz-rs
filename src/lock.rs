@@ -69,7 +69,8 @@ pub fn lock(file: &File) -> io::Result<Guard<'_>> {
 
 /// Linux's SMB client goes on for a second with the size and times it has of a file, under the lock
 /// too: a look finds nothing new, and an append is written over another host's. Asked for the file's
-/// end, it asks the server (`cifs_llseek`). The file's position stays as it was.
+/// end, it asks the server (`cifs_llseek`): a longer file shows; a shorter one does not while this
+/// host has it open for writing (`is_size_safe_to_change`). The file's position stays as it was.
 fn ask_for_its_end(mut file: &File) {
     if let Ok(at) = file.stream_position() {
         let _ = file.seek(SeekFrom::End(0));

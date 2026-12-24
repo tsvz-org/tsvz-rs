@@ -2056,7 +2056,7 @@ mod tests {
         fs::write(&p, "k\t1\n").unwrap();
         let two = std::rc::Rc::new(std::cell::Cell::new(false));
         let seen = two.clone();
-        meanwhile(vec![Box::new(move || seen.set(true))]);
+        meanwhile(vec![Box::new(|| {}), Box::new(move || seen.set(true))]);
         let mut keys = || {
             Ok(if two.get() {
                 Vec::new()

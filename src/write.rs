@@ -608,8 +608,12 @@ impl Writer {
                     }
                 };
                 Writer::write_batch(&file, path, &bytes, start, batch.fsync)?;
-                // Written: a look that fails now fails nothing (the next one finds it moved).
-                let after = stamp(&file).unwrap_or(before);
+                // The part's stamp is this append's only where the part grew by that and nothing else:
+                // a program that takes no lock (`cp` over it) can come in the time a sync takes. Else,
+                // as where this look fails, the one before, which the next look finds moved.
+                let grown = before.size + bytes.len() as u64;
+                let after = stamp(&file).ok().filter(|now| now.size == grown);
+                let after = after.unwrap_or(before);
                 Ok::<_, Error>(Some((before, after, batch.fsync)))
             })();
             drop(guard);
@@ -751,6 +755,36 @@ mod tests {
             !p.exists() || std::fs::read(&p).unwrap().is_empty(),
             "nothing written"
         );
+    }
+
+    #[test]
+    fn an_append_does_not_take_for_its_own_what_came_without_the_lock_meanwhile() {
+        // A handler compares nothing after its own appends, which it knows by this stamp: a `cp`
+        // over the store during one's sync left the handler with the old rows (0.2.6 found it).
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["s.tsvz", "s.tsvz.gz", "s.tsv"] {
+            let p = dir.path().join(name);
+            let mut w = Writer::open(&p).unwrap();
+            w.append(&[Record::from_args("k", &["old".into()])])
+                .unwrap();
+            let mut appended = |over: Option<&[u8]>| {
+                let mut decide = |_: &lock::Guard<'_>| {
+                    if let Some(bytes) = over {
+                        fs::write(&p, bytes).unwrap();
+                    }
+                    Ok(Some(Batch {
+                        payload: (&b"a\t1\n"[..]).into(),
+                        member_size: DEFAULT_MEMBER_SIZE,
+                        fsync: false,
+                    }))
+                };
+                let done = w.append_decided(&mut decide).unwrap().unwrap();
+                done.after == parts::Stamp::of(&fs::metadata(&p).unwrap())
+            };
+            assert!(appended(None), "{name}: its own");
+            assert!(!appended(Some(&[b'\n'; 300])), "{name}: written over");
+            assert!(appended(None), "{name}: its own again");
+        }
     }
 
     #[test]

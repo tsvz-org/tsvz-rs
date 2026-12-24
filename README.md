@@ -140,15 +140,16 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 
 Stores and the handler protocol need nothing, nor does the library's documented API.
 
-**Slower than 0.2.6: a big served store, not compressed, that another program appends to directly.**
-After that program's write the handler now compares all it has read of the store before it goes on,
-about 30 ms for 100 MB; 0.2.6 did not, and could answer with a row's old value for good. With a row
-appended directly to a 100 MB store every 10 ms, a client that pauses 2 ms after each answer got 20 to
+**Slower than 0.2.6, on a big store that is not compressed: a served one that another program appends to
+directly, and one that workers take rows from without a server.** After another program's write the
+handler now compares all it has read of the store before it goes on, about 30 ms for 100 MB; 0.2.6
+did not, and could answer with a row's old value for good. With a row appended directly to a 100 MB
+store every 10 ms, a client that pauses 2 ms after each answer got 20 to
 30 gets or pops a second (0.2.6: over 400), and an append could wait 80 ms (3 ms); with a row a second,
 nearly as many as before. Four `tsvz popitem` workers with 20 ms of work a row took 20 to 28 rows a
 second through that server beside a row every 50 ms (160 to 180). Without a server they took 4 to 6,
 nearly as before, as each command reads the whole store, but an append could wait 0.16 s behind them
-(7 ms), and a `pop`, `popitem` or new `setdefault` takes 25 to 60 ms longer. At 3 MB there is little
+(7 ms), and a `pop`, `popitem` or new `setdefault` takes 20 to 75 ms longer. At 3 MB there is little
 difference. (Measured on 32 busy cores, the store on a memory disk.) **The way round:** let the programs
 that append, and the workers, go through `tsvz serve`, which compares nothing after its own writes. The
 `tsvz` command and `TSVZClient` go through it by themselves; a Rust `Writer`, a `TSVZed`,
@@ -175,8 +176,9 @@ running can take a row that another was given.
   another program's lock.
 - **A `pop` or `popitem` on the files deletes its row, then prints it**, as through a handler; 0.2.6
   printed it first. A row that cannot be printed (a closed pipe, a full disk) goes back to the end of
-  the store or, where its key was written since, is printed on standard error; the command exits 1. One
-  whose command is killed, or cut by a Ctrl-C, between the two is lost. A compressed store that another
+  the store; where it cannot (its key was written since, or that write fails too), it is printed on
+  standard error; the command exits 1. One whose command is killed, or cut by a Ctrl-C, between the two
+  is lost. A compressed store that another
   program keeps appending to is read up to three times, the last time while appends wait (0.6 s for
   100 MB of text). In a store that says `#_write_ack_# disk`, `pop`, `popitem` and `setdefault` are
   synced on the files too.
