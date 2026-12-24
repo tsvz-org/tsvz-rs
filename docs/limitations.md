@@ -71,8 +71,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   two `pop`s can be given the same row: with 0.2.7 from two hosts (2 to 6 of 900), and from one host in a compressed store
   (15 to 27 of 3,000). Where one host makes a file shorter (a `scrub`, a `clear`, a `pop` in a file of one column) while
   another waits to append, a gap of NUL bytes can stay in the file, which readers skip; TSVZ.py can lose a set there. A
-  `pop` beside other workers can fail with `Permission denied`: run it again. 0.2.6 gave 1,398 of 3,000 rows twice. None
-  of it was seen on NFS.
+  `pop` beside other workers can fail with `Permission denied`: run it again. 0.2.6 gave 1,398 of 3,000 rows twice. On
+  NFS, from one host, no row was lost or given twice.
 - The way out: let one program write, or keep the store on a local disk or on NFS. A handler does not help there (the
   entry above).
 - Why: each step would have to ask the server for the file's size and bytes again. 0.2.7 asks for the file's end under the
