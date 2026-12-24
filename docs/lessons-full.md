@@ -580,7 +580,8 @@ entries go last, in the same commit as the change:
 - Why we had to change: `cp new.tsvz s.tsvz` over a served store. A batch whose file the copy cut between two looks was refused, in
   200 of 200 forced rounds. Worse, and not known before: a batch that came in the middle of the copy took the copy's last bytes for
   what a killed writer had left, and cut them off, and the copy went on behind the gap. Beside one client that set without a pause, 82
-  of 200 copies of 100 KB and 193 of 200 of 5 MB lacked rows afterwards. None does now.
+  of 200 copies of 100 KB and 193 of 200 of 5 MB lacked rows afterwards. None did in the same runs with the change, and 1 of some 2,400
+  in all, a copy of 50 MB that stood still for longer than the 10 ms.
 - Original design was wrong because: one look at a file cannot tell what a dead writer left from what a live one is writing. And
   nothing said why three times.
 - What does not do: to look again at once. The batch then lands in the middle of the copy that made the second look necessary, and the
@@ -599,8 +600,9 @@ entries go last, in the same commit as the change:
   out and gave the old row of `x`.
 - Original design was wrong because: tsvz-rs's reader pads what it reads, so none of its own reads showed the short line, and the
   test against TSVZ.py's reads asked its command line, which pads as well.
-- What it costs: about 1 µs an append (plain, `.gz`, `.zst`), and the first block of a `.bz2`. A batch for a compressed loose file is
-  compressed under the lock now, as TSVZ.py does it, where others wait for it; what goes for it is the guess before the lock whether
-  the batch needs a newline first.
+- What it costs: under 1 µs an append (plain, `.gz`, `.xz`), and the first block of a `.zst` (0.08 ms) or a `.bz2` (2 ms). The first page
+  is 256 bytes: with 4 KiB, a `.xz` took 0.4 ms more, for text that nobody asked for. A batch for a compressed loose file is
+  compressed under the lock now, as TSVZ.py does it, and others wait for that; the guess before the lock whether the batch needs a
+  newline first is gone for it.
 - Lesson: that your own reader reads back what you wrote proves nothing about a file that others read: read it back with the
   strictest reader that any of its other owners has.

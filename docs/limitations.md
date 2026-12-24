@@ -87,7 +87,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: `cp new.tsvz s.tsvz`, a copy that writes into the file (not `mv`), while programs write to the store. The copy
   replaces what the store held, and some of what is written before the copy is done goes with it, though it was answered: the copy goes on
   over it. Of 400 writes sent one at a time in the middle of a copy of 5 MB 60 were gone, at 100 KB 8, at 50 MB 10 of 40 (0.2.8: 367, 3 and
-  39 of 40, and its writes damaged most of the copies at 5 and 50 MB, which 0.2.9's do not). In a compressed store most are gone (87 of 100).
+  39 of 40). In a compressed store most are gone (87 of 100). A write can also cut a line out of a copy that stands still for 10 ms part way:
+  1 of some 2,400 copies (0.2.8: most of those of 5 and 50 MB).
 - The way out: put the new file in place with `mv`, or stop the programs that write for as long as the copy takes.
 - Why: the copy takes no lock. An append waits where the file ends in the middle of a line; it cannot tell a copy that has written nothing
   yet, or whole lines by chance, from a store that is as it should be. The end of a compressed file is not looked at.
