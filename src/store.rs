@@ -2900,6 +2900,8 @@ mod tests {
                 ..Options::default()
             };
             let mut s = Store::open(&p, options).unwrap();
+            // (nor has the look before the time of the rows, which a coarse clock can give both)
+            s.follow.stamps[0].as_mut().unwrap().mtime -= 1;
             append(&p, &[&b"k\t1\n".repeat(30)[..], b"k\t\xff\n"].concat());
             append(&p, &b"k\t2\n".repeat(200));
             PIECES.with(|p| p.set(100));
