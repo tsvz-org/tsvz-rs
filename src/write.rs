@@ -5,6 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::escape::{self, is_marker_key};
 use crate::name::{self, Format};
@@ -266,7 +267,8 @@ impl Batch<'_> {
     }
 }
 
-/// What [`Writer::append_decided`] asks once the part is locked, by this lock.
+/// What [`Writer::append_decided`] asks once the part is locked, by this lock; again at each turn, where
+/// the file did not hold still ([`last_line`]).
 pub(crate) type Decide<'a> = dyn FnMut(&lock::Guard<'_>) -> Result<Option<Batch<'a>>, Error> + 'a;
 
 /// What an append writes.
@@ -344,9 +346,54 @@ impl Seen {
     }
 }
 
+/// How `file` ends: how long it is, and where its last whole line ends, 0 where it holds none. None
+/// for that where it was not that long when it was read: a program that takes no lock cut it in
+/// between.
+///
+/// Only an end with a line's end is taken as it is. Any other can be the end of a copy under way (`cp new
+/// store`, which cuts the file, then writes it piece by piece), whose next piece is written over what is
+/// appended now, and which misses what is cut off now. So the file is let go of and looked at again
+/// after [`HOLD_STILL`]: an end that is the same then is what an earlier writer left.
+fn last_line(file: &File) -> io::Result<End> {
+    let size = file.metadata()?.len();
+    meanwhile("sized");
+    let (mut end, mut len) = (size, 1); // (the last byte alone first: it nearly always ends a line)
+    while end > 0 {
+        let at = end.saturating_sub(len);
+        let Some(bytes) = bytes_at(file, at, (end - at) as usize)? else {
+            return Ok((size, None));
+        };
+        if let Some(i) = memchr::memrchr(b'\n', &bytes) {
+            return Ok((size, Some(at + i as u64 + 1)));
+        }
+        (end, len) = (at, 1 << 16);
+    }
+    Ok((size, Some(0)))
+}
+
+/// How long an append waits before it looks again at a file that does not end where a line does
+/// ([`last_line`]). Longer than a copy stands still part way: in 200 copies of 5 MB by `cp`, to a memory
+/// disk and to a disk, on a host with twice as many busy processes as cores, the file's size did for 8 ms
+/// at most (of 100 MB: 5 ms in the median copy, 52 at most). And no shorter with more looks: each is a
+/// chance to come upon the end of a line in the middle of the copy (1 ms apart, 10 of 200 writes were lost
+/// under a copy of 5 MB, and none 10 ms apart).
+const HOLD_STILL: Duration = Duration::from_millis(10);
+
+/// How a turn of an append ended ([`Writer::append_batch`]).
+enum Turn {
+    /// Written: the part's stamps before and after it, and whether it is synced.
+    Written(parts::Stamp, parts::Stamp, bool),
+    /// There was nothing to write.
+    Nothing,
+    /// The file does not end where a line does.
+    Unsettled(End),
+}
+
+/// How long a file is, and where its last whole line ends, as [`last_line`] says.
+type End = (u64, Option<u64>);
+
 /// The `len` bytes of `file` at `at`; None when it ends before them: a file that another process
 /// truncated since its length was taken is a file that changed, not an I/O error.
-#[cfg(feature = "cli")]
 fn bytes_at(file: &File, at: u64, len: usize) -> io::Result<Option<Vec<u8>>> {
     let mut bytes = vec![0u8; len];
     match file.read_exact_at(&mut bytes, at) {
@@ -498,13 +545,16 @@ impl Writer {
     }
 
     fn append_batch(&mut self, mut what: What<'_, '_>) -> Result<Option<Appended>, Error> {
-        // The part is locked as it was opened; when by then it is no longer the store's active
-        // part (a part was started meanwhile, §17.7), or its name is another file's (it was
-        // rotated away), the active part is looked up again. Only a store with no part yet is
-        // created: a part's name is never made anew once it has gone.
-        // The error of a part found missing by every try so far, the same part each time.
-        let mut missing: Option<Error> = None;
-        for at in 0..3 {
+        // Each turn takes the store's active part, locks it, and writes where that part is still the
+        // active one (none was started meanwhile, §17.7), its name still leads to the locked file (it
+        // was not rotated away, nor another file put in its place) and the file holds still
+        // ([`last_line`]). There is no count of turns: another one follows only a change that another
+        // program made within this one, so the first turn in which none does is the last, and what
+        // would stay as it is, however often it was looked at, is an answer (a link that leads nowhere,
+        // an end that is as the turn before found it). Only a store with no part yet is created: a
+        // part's name is never made anew once it has gone.
+        let mut unsettled: Option<End> = None;
+        loop {
             // Sampled before the listing, so that a name made meanwhile shows as a change.
             let dir = self.dirs.stamp(&self.store);
             let (listed, linked) = parts::list_linked(&self.store)?;
@@ -548,18 +598,21 @@ impl Writer {
                 .append(true)
                 .create(create)
                 .read(part.codec.is_none() || matches!(what, What::Decided(_)));
+            meanwhile("listed");
             let file = match options.open(path) {
                 Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::NotFound && !create => {
-                    let e = io(e);
-                    let same = missing
-                        .as_ref()
-                        .is_some_and(|m| m.to_string() == e.to_string());
-                    missing = (at == 0 || same).then_some(e); // reported should it stay so
+                // Gone since the listing: listed again. A link that leads nowhere is still there.
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        && !create
+                        && !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) =>
+                {
+                    meanwhile("gone");
                     continue;
                 }
                 Err(e) => return Err(io(e)),
             };
+            meanwhile("opened");
             let guard = lock::lock(&file).map_err(io)?;
             // Still the active part: the directory kept its timestamp, and shows no name made,
             // renamed or removed since the listing (parts::DirTrust), in which part 0 was no
@@ -567,7 +620,6 @@ impl Writer {
             let unchanged = !linked && dir.is_some() && parts::DirStamp::of(&self.store) == dir;
             let active = unchanged || parts::active(&self.store)?.path == part.path;
             if !active || !names(path, &file) {
-                missing = None;
                 continue;
             }
             // The warning of a cut tail is sent once the lock is let go, whatever else happened:
@@ -584,28 +636,45 @@ impl Writer {
                             decided = batch;
                             &decided
                         }
-                        None => return Ok(None),
+                        None => return Ok(Turn::Nothing),
                     },
                 };
-                let lead = leads(before.size > 0, batch);
-                let mut bytes = match &encoded {
-                    Some((led, bytes)) if *led == lead => Cow::Borrowed(&bytes[..]),
-                    _ => batch.stored(lead, &part)?,
-                };
-                let start = match part.codec {
-                    Some(_) => before.size,
-                    None if self.format.strict => {
-                        cut = self.cut_torn_tail(&file, path).map_err(io)?;
-                        file.metadata().map_err(io)?.len()
+                let mut lead = leads(before.size > 0, batch);
+                let mut start = before.size;
+                if part.codec.is_none() {
+                    let now = last_line(&file).map_err(io)?;
+                    let (size, line) = now;
+                    if line != Some(size) && unsettled != Some(now) {
+                        return Ok(Turn::Unsettled(now));
                     }
-                    None => {
+                    let line = line.ok_or_else(|| {
+                        io(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!("ends before the {size} bytes that its size says; nothing was written"),
+                        ))
+                    })?;
+                    if !self.format.strict {
                         // TSVZ.py ends a loose file's unterminated last line, which it reads as a
                         // row, before it appends.
-                        if !ends_a_line(&file, before.size).map_err(io)? {
-                            bytes = Cow::Owned([&b"\n"[..], &bytes].concat());
-                        }
-                        before.size
+                        lead |= line < size;
+                    } else if line < size {
+                        // An uncommitted tail would join the first appended record, so it is cut
+                        // first, as TSVZ.py does in a store (§4.3).
+                        file.set_len(line).map_err(io)?;
+                        start = line;
+                        cut = Some(Warning {
+                            part: path.to_path_buf(),
+                            offset: Some(line),
+                            message: format!(
+                                "cut {} uncommitted bytes after the last newline before appending",
+                                size - line
+                            ),
+                        });
                     }
+                }
+                let bytes = match &encoded {
+                    Some((led, bytes)) if *led == lead => Cow::Borrowed(&bytes[..]),
+                    _ => batch.stored(lead, &part)?,
                 };
                 Writer::write_batch(&file, path, &bytes, start, batch.fsync)?;
                 // The part's stamp is this append's only where the part grew by that and nothing else:
@@ -614,30 +683,30 @@ impl Writer {
                 let grown = before.size + bytes.len() as u64;
                 let after = stamp(&file).ok().filter(|now| now.size == grown);
                 let after = after.unwrap_or(before);
-                Ok::<_, Error>(Some((before, after, batch.fsync)))
+                Ok::<_, Error>(Turn::Written(before, after, batch.fsync))
             })();
             drop(guard);
             if let (Some(w), Some(warning)) = (&self.warn, &cut) {
                 w(warning);
             }
-            let Some((before, after, synced)) = locked? else {
-                return Ok(None);
-            };
-            return Ok(Some(Appended {
-                part: part.path.clone(),
-                before,
-                after,
-                file,
-                synced,
-            }));
+            match locked? {
+                Turn::Written(before, after, synced) => {
+                    return Ok(Some(Appended {
+                        part: part.path.clone(),
+                        before,
+                        after,
+                        file,
+                        synced,
+                    }));
+                }
+                Turn::Nothing => return Ok(None),
+                Turn::Unsettled(end) => {
+                    unsettled = Some(end);
+                    meanwhile("waited");
+                    std::thread::sleep(HOLD_STILL);
+                }
+            }
         }
-        if let Some(e) = missing {
-            return Err(e);
-        }
-        Err(Error::Refused(format!(
-            "{}: the active part kept changing while its lock was waited for; nothing was written",
-            self.store.display()
-        )))
     }
 
     /// Write `bytes` at the end of `file` (which ends at `start`), synced with `fsync`, all or
@@ -669,54 +738,34 @@ impl Writer {
             },
         ))
     }
-
-    /// An uncommitted tail would join the first appended record, so it is cut first, as TSVZ.py
-    /// does in a store (§4.3). Says what was cut, as the warning to send.
-    fn cut_torn_tail(&self, file: &File, path: &Path) -> io::Result<Option<Warning>> {
-        let size = file.metadata()?.len();
-        if size == 0 {
-            return Ok(None);
-        }
-        let mut last = [0u8; 1];
-        file.read_exact_at(&mut last, size - 1)?;
-        if last[0] == b'\n' {
-            return Ok(None);
-        }
-        let keep = last_newline_end(file, size)?;
-        file.set_len(keep)?;
-        Ok(Some(Warning {
-            part: path.to_path_buf(),
-            offset: Some(keep),
-            message: format!(
-                "cut {} uncommitted bytes after the last newline before appending",
-                size - keep
-            ),
-        }))
-    }
 }
 
-/// Whether `file`, `size` bytes long, is empty or ends with a newline.
-fn ends_a_line(file: &File, size: u64) -> io::Result<bool> {
-    if size == 0 {
-        return Ok(true);
-    }
-    let mut last = [0u8; 1];
-    file.read_exact_at(&mut last, size - 1)?;
-    Ok(last[0] == b'\n')
+#[cfg(test)]
+type Act = Box<dyn FnMut(&str)>;
+
+#[cfg(test)]
+thread_local! {
+    /// What another program, which takes no lock, does while an append in this thread is at work
+    /// ([`meanwhile`]).
+    static MEANWHILE: std::cell::RefCell<Option<Act>> = const { std::cell::RefCell::new(None) };
 }
 
-fn last_newline_end(file: &File, size: u64) -> io::Result<u64> {
-    let mut pos = size;
-    let mut buf = vec![0u8; 1 << 16];
-    while pos > 0 {
-        let n = pos.min(buf.len() as u64) as usize;
-        pos -= n as u64;
-        file.read_exact_at(&mut buf[..n], pos)?;
-        if let Some(i) = memchr::memrchr(b'\n', &buf[..n]) {
-            return Ok(pos + i as u64 + 1);
+/// Have `act` be what another program does at each step of this thread's appends from here on.
+#[cfg(test)]
+pub(crate) fn another_program(act: impl FnMut(&str) + 'static) {
+    MEANWHILE.with(|m| *m.borrow_mut() = Some(Box::new(act)));
+}
+
+/// Where another program can come between two steps of an append, for a test ([`MEANWHILE`]): once the
+/// parts are `listed`, the part `opened`, or found `gone`, its size `sized`, and while a file that did not
+/// hold still is `waited` for.
+fn meanwhile(_at: &str) {
+    #[cfg(test)]
+    MEANWHILE.with(|m| {
+        if let Some(act) = m.borrow_mut().as_mut() {
+            act(_at);
         }
-    }
-    Ok(0)
+    });
 }
 
 #[cfg(test)]
@@ -1116,6 +1165,123 @@ mod tests {
             .append(&[])
             .unwrap();
         assert_eq!(fs::read(dir.path().join("e.tsvz")).unwrap(), b"");
+    }
+
+    /// Append `text` to `p` as a program that takes no lock does.
+    fn echo(p: &Path, text: &str) {
+        let mut f = OpenOptions::new().append(true).open(p).unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_cut_as_an_append_looks_at_its_end_takes_the_write_once_it_holds_still() {
+        // `cp new.tsvz s.tsvz` cuts the file between the look at its size and the read of its last
+        // byte, which is then not there (0.2.8: `failed to fill whole buffer`, and the batch was gone);
+        // written at once, the batch would be under what the copy writes next.
+        for name in ["s.tsvz", "s.tsv"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(name);
+            fs::write(&p, "a\t1\nb\t2\n").unwrap();
+            let (q, mut cut) = (p.clone(), false);
+            another_program(move |at| match at {
+                "sized" if !cut => {
+                    cut = true;
+                    fs::write(&q, "").unwrap();
+                }
+                "waited" => fs::write(&q, "n\t1\n").unwrap(),
+                _ => {}
+            });
+            let mut w = Writer::open(&p).unwrap();
+            w.append(&[Record::from_args("c", &["3".into()])]).unwrap();
+            assert_eq!(fs::read_to_string(&p).unwrap(), "n\t1\nc\t3\n", "{name}");
+        }
+    }
+
+    #[test]
+    fn half_a_line_that_goes_on_growing_is_neither_cut_nor_ended() {
+        // The end of a copy under way, or of a line that another program writes in two pieces: 0.2.8 cut
+        // it off (in a loose file, ended it there), and the rest of it came as a line of its own.
+        for name in ["s.tsvz", "s.tsv"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(name);
+            fs::write(&p, "a\t1\nb\tha").unwrap();
+            let q = p.clone();
+            let mut rest = vec!["y\nc\t3\n", "lfwa"];
+            another_program(move |at| {
+                if at == "waited" {
+                    echo(&q, rest.pop().expect("waited for more than once too often"));
+                }
+            });
+            let warned = std::sync::Arc::new(std::sync::Mutex::new(0));
+            let count = warned.clone();
+            let mut w = Writer::open(&p).unwrap();
+            w = w.warnings(Some(std::sync::Arc::new(move |_: &Warning| {
+                *count.lock().unwrap() += 1
+            })));
+            w.append(&[Record::from_args("d", &["4".into()])]).unwrap();
+            let got = fs::read_to_string(&p).unwrap();
+            assert_eq!(got, "a\t1\nb\thalfway\nc\t3\nd\t4\n", "{name}");
+            assert_eq!(*warned.lock().unwrap(), 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_twice_ends_before_its_size_is_an_error() {
+        // Not a copy, but a file whose size is not what can be read of it, as an SMB mount can say for as
+        // long as the file is open: an append that looked again until it was would never end.
+        for name in ["s.tsvz", "s.tsv"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(name);
+            fs::write(&p, "a\t1\n").unwrap();
+            let q = p.clone();
+            another_program(move |at| match at {
+                "sized" => fs::write(&q, "").unwrap(),
+                "waited" => fs::write(&q, "a\t1\n").unwrap(),
+                _ => {}
+            });
+            let mut w = Writer::open(&p).unwrap();
+            let e = w.append(&[Record::from_args("c", &["3".into()])]);
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains("ends before the 4 bytes"), "{name}: {e}");
+            assert_eq!(fs::read(&p).unwrap(), b"", "{name}: nothing written");
+        }
+    }
+
+    #[test]
+    fn an_append_goes_on_while_other_files_are_put_in_the_store_s_place() {
+        // 0.2.8 gave up after three (`the active part kept changing`), for no reason that it told.
+        for name in ["s.tsvz", "s.tsv", "s.tsvz.gz"] {
+            for moved_away in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let p = dir.path().join(name);
+                fs::write(&p, "").unwrap();
+                let (q, new, mut left) = (p.clone(), dir.path().join("new"), 10);
+                another_program(move |at| {
+                    // `mv new s.tsvz` as it waits for the lock; or `mv s.tsvz old`, and the new one put
+                    // there only once the open has found nothing
+                    match at {
+                        "opened" if !moved_away && left > 0 => {
+                            left -= 1;
+                            fs::write(&new, "").unwrap();
+                            fs::rename(&new, &q).unwrap();
+                        }
+                        "listed" if moved_away && left > 0 => {
+                            left -= 1;
+                            fs::rename(&q, new.with_extension(left.to_string())).unwrap();
+                        }
+                        "gone" => fs::write(&q, "").unwrap(),
+                        _ => {}
+                    }
+                });
+                let mut w = Writer::open(&p).unwrap();
+                w.append(&[Record::from_args("c", &["3".into()])]).unwrap();
+                assert_eq!(
+                    read(&p),
+                    [("c".to_string(), vec!["3".to_string()])],
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]

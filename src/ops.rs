@@ -213,6 +213,7 @@ pub(crate) fn settle(
         let appended = writer.append_decided(&mut |lock| {
             #[cfg(test)]
             tests::act();
+            settled = None; // (asked again, where the file did not hold still: what it said is void)
             if store.catch_up(Some(lock.file()))?.is_none() {
                 if !again || lock.classic() {
                     return Ok(None);
@@ -811,6 +812,31 @@ mod tests {
                 let was = stored(name, &format!("x{i}\t1\n"));
                 assert_eq!(fs::read(old).unwrap(), was, "{name}: old file {i}");
             }
+        }
+    }
+
+    #[test]
+    fn a_pop_whose_file_a_copy_cuts_as_it_writes_takes_a_row_of_the_copy() {
+        // `cp new.tsvz s.tsvz` between two looks of the append, after the pop decided: it decides again,
+        // and never answers with a row that it has not deleted.
+        for name in ["s.tsvz", "s.tsv"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(name);
+            fs::write(&p, "a\t1\nb\t2\n").unwrap();
+            let mut s = Store::open(&p, Options::default()).unwrap();
+            let (q, mut cut) = (p.clone(), false);
+            crate::write::another_program(move |at| match at {
+                "sized" if !cut => {
+                    cut = true;
+                    fs::write(&q, "").unwrap();
+                }
+                "waited" => fs::write(&q, "x\t1\ny\t2\n").unwrap(),
+                _ => {}
+            });
+            let mut writer = Writer::open(&p).unwrap();
+            let done = settle(&mut s, &mut writer, false, &|s| popitem(s, false)).unwrap();
+            assert_eq!(popped(done).0, "y", "{name}");
+            assert_eq!(fs::read_to_string(&p).unwrap(), "x\t1\ny\t2\ny\n", "{name}");
         }
     }
 

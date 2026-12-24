@@ -571,3 +571,22 @@ entries go last, in the same commit as the change:
   that passed another part's error on did not.
 - Lesson: an answer that programs go by is worded in the one place that makes every answer, not by each request that expects to
   give it.
+
+## 2026-12-24 An append looks twice at an end that is no line's end
+- Changed: where a part that is not compressed does not end with a newline, or ends before the size it was said to have, an
+  append lets go of it, looks again after 10 ms, and takes the end as it is only where it is still the same: then it cuts it (in a
+  store), ends it (in a loose file), or, where the size still promises more than can be read, refuses the write. And it looks the
+  active part up again for as long as other programs put files in its place, where it gave up after three times.
+- Why we had to change: `cp new.tsvz s.tsvz` over a served store. A batch whose file the copy cut between two looks was refused, in
+  200 of 200 forced rounds. Worse, and not known before: a batch that came in the middle of the copy took the copy's last bytes for
+  what a killed writer had left, and cut them off, and the copy went on behind the gap. Beside one client that set without a pause, 82
+  of 200 copies of 100 KB and 193 of 200 of 5 MB lacked rows afterwards. None does now.
+- Original design was wrong because: one look at a file cannot tell what a dead writer left from what a live one is writing. And
+  nothing said why three times.
+- What does not do: to look again at once. The batch then lands in the middle of the copy that made the second look necessary, and the
+  copy goes on over it: 161 of 200 forced writes to a store of 5 MB were answered and gone, where each had been refused before.
+- What ends the turns without a count: another turn follows only a change that another program made within the last one, some tens of
+  microseconds. What stays as it is does not change, so it has to be known for an answer: a link that leads nowhere, and the same
+  end twice (an SMB mount can go on with an old size for as long as the file is open).
+- Lesson: before you cut off or give up on what looks left behind, look twice with some time between; a second try at once lands in the
+  middle of what made it necessary. A loop that only others can prolong needs no count, but every state that lasts needs an answer.

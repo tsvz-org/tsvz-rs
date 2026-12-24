@@ -84,14 +84,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A file copied over a served store at the moment a write lands can cost that write
 - Kind: deferred
-- What the operator sees: `cp new.tsvz s.tsvz`, a copy that writes into the file (not `mv`), while `tsvz serve` appends to it. Where the
-  copy cuts the file between two looks of one append, the batch under way is not written: the server says so on standard
-  error (`failed to fill whole buffer`), goes on, and exits with 1 when it is stopped. Forced
-  30,000 times a run: 2 to 44 times, with 0.2.6 and 0.2.7 too. And where programs go on renaming other files over the
-  store, an append gives up after three tries (`the active part kept changing`; seen once in 114,000).
-- The way out: stop the server, or put the new file in place with `mv`, before or after the writes that matter.
-- Why: the append asks for the size and then reads the last byte; no lock keeps out a program that takes none.
-- Revisit when: 0.2.9.
+- What the operator sees: `cp new.tsvz s.tsvz`, a copy that writes into the file (not `mv`), while programs write to the store. The copy
+  replaces what the store held, and some of what is written before the copy is done goes with it, though it was answered: the copy goes on
+  over it. Of 400 writes sent one at a time in the middle of a copy of 5 MB 60 were gone, at 100 KB 8, at 50 MB 10 of 40 (0.2.8: 367, 3 and
+  39 of 40, and its writes damaged most of the copies at 5 and 50 MB, which 0.2.9's do not). In a compressed store most are gone (87 of 100).
+- The way out: put the new file in place with `mv`, or stop the programs that write for as long as the copy takes.
+- Why: the copy takes no lock. An append waits where the file ends in the middle of a line; it cannot tell a copy that has written nothing
+  yet, or whole lines by chance, from a store that is as it should be. The end of a compressed file is not looked at.
+- Revisit when: 0.2.10, unless this is accepted as a known limitation (proposed 2026-12-24: nothing more is planned for it).
 - Noted: 2026-12-23, found by the final review of 0.2.8; a deferral, not asked.
 
 ### A `pop` or `popitem` through a handler can lose its row when a process is killed at the wrong moment
