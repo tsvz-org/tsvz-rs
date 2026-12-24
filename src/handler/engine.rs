@@ -149,15 +149,6 @@ impl Batcher {
         lock(&self.queue).written
     }
 
-    /// The store followed the files to `look` ([`Store::last_look`]), in a look begun when `written`
-    /// was the last sequence number written: a batch written since noted itself what it found.
-    fn followed(&self, written: u64, look: Option<(PathBuf, Stamp)>) {
-        let mut q = lock(&self.queue);
-        if q.written == written {
-            q.own = look;
-        }
-    }
-
     /// The last part's stamp while the store has seen all but this handler's own appends.
     fn own(&self) -> Option<Stamp> {
         lock(&self.queue).own.as_ref().map(|(_, at)| *at)
@@ -355,14 +346,12 @@ struct State {
     /// Warnings raised while handling the current request: its `#!` lines.
     said: Arc<Mutex<Vec<String>>>,
     door: Door,
-    /// The sequence number of the last `#_write_ack_#` queued: until the store follows the files
-    /// past it, later writes are made durable, whatever it says (its batch may fail).
+    /// The sequence number of the last `#_write_ack_#` queued that the store has not followed yet:
+    /// until it has, later writes are made durable, whatever it says (its batch may fail).
     queued_ack: Option<u64>,
-    /// The last `#_member_size_#` value queued, with its sequence number: until the store follows
-    /// the files past it, it governs later writes.
-    queued_member_size: Option<(u64, u64)>,
-    /// The last sequence number written when the store last followed the files.
-    reflected: u64,
+    /// The last `#_member_size_#` value queued that the store has not followed yet: it governs later
+    /// writes until then.
+    queued_member_size: Option<u64>,
     /// When the last follow, or check that found the files as the store last read them, began:
     /// every write committed before then is in the state, but one made while a batch of this
     /// handler's was under way ([`Batcher::others_wrote`]).
@@ -418,12 +407,6 @@ fn record(raw: &str, key: &str, values: &[String]) -> Record {
 }
 
 /// A write queued by a request: wait for it as §21.9 says before answering.
-/// The value of a queued marker the store has not followed yet (`reflected`: the last sequence
-/// number written when it last did).
-fn queued<T>(slot: Option<(u64, T)>, reflected: u64) -> Option<T> {
-    slot.filter(|(seq, _)| *seq > reflected).map(|(_, v)| v)
-}
-
 struct Queued {
     seq: u64,
     /// The request waits for its outcome ([`Batcher::wait`]).
@@ -481,7 +464,6 @@ impl Engine {
                 door: Door::Open,
                 queued_ack: None,
                 queued_member_size: None,
-                reflected: 0,
                 checked: None,
             }),
             batcher,
@@ -546,16 +528,11 @@ impl Engine {
         (result, said)
     }
 
-    /// Catch up with the files: wait for queued writes, then follow them (§21.8.1).
+    /// Catch up with the files (§21.8.1): once every queued write is written, follow them. What was
+    /// queued is in the state then, or has failed.
     fn fresh(&self, st: &mut State) -> Result<(), Error> {
         self.batcher.barrier();
-        self.follow(st)
-    }
-
-    /// Follow the files as they are now, without waiting for queued writes.
-    fn follow(&self, st: &mut State) -> Result<(), Error> {
         let start = Instant::now();
-        let written = self.batcher.written(); // what the files hold at least
         let followed = match st.store.take() {
             Some(mut store) => {
                 store.follow.own = self.batcher.own();
@@ -572,16 +549,15 @@ impl Engine {
             Ok(()) | Err(Error::Missing(_)) => {}
             Err(e) => return Err(e),
         }
-        self.seen(st, start, written);
+        self.seen(st, start);
         Ok(())
     }
 
-    /// Note that the state is the files' as they were at `start`, when `written` was the last
-    /// sequence number written.
-    fn seen(&self, st: &mut State, start: Instant, written: u64) {
+    /// Note that the state is the files' as they were at `start`, everything queued in it.
+    fn seen(&self, st: &mut State, start: Instant) {
         let look = st.store.as_ref().and_then(Store::last_look);
-        self.batcher.followed(written, look);
-        st.reflected = written;
+        lock(&self.batcher.queue).own = look;
+        (st.queued_ack, st.queued_member_size) = (None, None);
         st.checked = Some(start);
     }
 
@@ -616,7 +592,7 @@ impl Engine {
         // say which, so they are followed past it.
         let ack_landed = st
             .queued_ack
-            .is_some_and(|seq| seq > st.reflected && seq <= self.batcher.written());
+            .is_some_and(|seq| seq <= self.batcher.written());
         if ack_landed || !(st.store.is_some() && st.checked.is_some_and(|c| c > arrived)) {
             let others = ack_landed
                 || self.batcher.others_wrote()
@@ -630,11 +606,11 @@ impl Engine {
                 st.checked = Some(start);
             }
         }
-        let reflected = st.reflected;
         let markers = st.store.as_ref().map(Store::markers);
-        let ack_queued = st.queued_ack.is_some_and(|seq| seq > reflected);
+        let ack_queued = st.queued_ack.is_some();
         let ack = markers.map(|m| m.write_ack);
-        let member_size = queued(st.queued_member_size, reflected)
+        let member_size = st
+            .queued_member_size
             .or(markers.map(|m| m.member_size))
             .unwrap_or(crate::replay::DEFAULT_MEMBER_SIZE);
         let payload = crate::write::encode(records, self.format)?;
@@ -648,7 +624,7 @@ impl Engine {
         for (key, m) in records.iter().filter_map(crate::write::marker_effect) {
             match key.as_str() {
                 "#_write_ack_#" => st.queued_ack = Some(seq),
-                "#_member_size_#" => st.queued_member_size = Some((seq, m.member_size)),
+                "#_member_size_#" => st.queued_member_size = Some(m.member_size),
                 _ => {}
             }
         }
@@ -789,14 +765,14 @@ impl Engine {
         let (result, said) = self.locked(put_back, |st| {
             // Nothing is queued from here on: a write is queued under the state's mutex.
             self.batcher.barrier();
-            let (start, written) = (Instant::now(), self.batcher.written());
+            let start = Instant::now();
             let ready = |s: &Store| !s.far_behind() && !plan(s).records().is_empty();
             if !st.store.as_ref().is_some_and(ready) {
-                self.follow(st)?;
+                self.fresh(st)?;
             }
             if st.store.is_none() && req.op == "setdefault" {
                 Writer::open(&self.path)?.append(&[])?; // made as a command makes it
-                self.follow(st)?;
+                self.fresh(st)?;
             }
             let Some(store) = &mut st.store else {
                 return Ok((Response::failed(1, NO_STORE), Vec::new()));
@@ -813,7 +789,7 @@ impl Engine {
                     self.error(format!("a {} failed: {e}", req.op)); // as a batch that fails is said
                 }
             })?;
-            self.seen(st, start, written);
+            self.seen(st, start);
             let left = match appended {
                 Some(appended) => lock(&self.batcher.queue).landed(appended),
                 None => Vec::new(),
