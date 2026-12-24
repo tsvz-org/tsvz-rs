@@ -86,12 +86,15 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: deferred
 - What the operator sees: `cp new.tsvz s.tsvz`, a copy that writes into the file (not `mv`), while programs write to the store.
   (1) A write made before the copy is done can be gone, though it was answered, as is all that was written before the copy began: of 400
-  writes sent one at a time in the middle of a copy of 5 MB 60 were, at 50 MB 10 of 40 (0.2.8: 367 and 39), in a compressed store 87 of 100.
+  writes sent one at a time in the middle of a copy of 5 MB 60 were, at 50 MB 10 to 18 of 40 (0.2.8: 367 and 39), in a compressed store 87
+  of 100; in a copy that comes slower, 32 KiB every 3 ms, 39 of 50 (0.2.8: 2 of 30, and all 30 copies lost lines).
   (2) A write can cut a line out of a copy that stands still for more than 10 ms part way. A local `cp` hardly ever does (1 of some 2,400
   copies; 0.2.8 damaged most of 5 and 50 MB); one from a network or a slow disk does all the time: at 10 MB a second in blocks of 256 KiB
   each write damaged the copy, as with 0.2.8.
-- The way out: copy the new file beside the store, then `mv` it over the store (a `mv` from another file system is itself such a copy); it
-  keeps its own owner and mode. Or stop the programs that write for as long as the copy takes.
+- The way out: copy the new file beside the store, with the store's owner and mode, then `mv` it over the store:
+  `cp -p s.tsvz s.tsvz.new && cp new.tsvz s.tsvz.new && mv s.tsvz.new s.tsvz`. With another owner, as after a plain `cp` and `mv` by root,
+  a server that runs as its own user can no longer write: a `set` is still answered, and lost. (A `mv` from another file system is itself
+  such a copy; onto a link, it replaces the link.) Or stop the programs that write for as long as the copy takes.
 - Why: the copy takes no lock. An append waits where the file ends in the middle of a line; it cannot tell a copy that has written nothing
   yet, or whole lines by chance, from a store that is as it should be. The end of a compressed file is not looked at.
 - Revisit when: 0.2.10, unless this is accepted as a known limitation (proposed 2026-12-24: nothing more is planned for it).

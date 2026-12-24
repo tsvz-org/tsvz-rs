@@ -623,12 +623,10 @@ impl Writer {
                         None => return Ok(Turn::Nothing),
                     },
                 };
-                // Where the batch goes: what a failed write is cut back to. As the last look finds it, not
-                // `before`: a program that takes no lock can have appended while a pop decided.
-                let mut start = before.size;
-                // Whether what is appended goes behind bytes that end no line.
-                let mut open = part.codec.is_some() && before.size > 0;
-                if part.codec.is_none() {
+                // Where the batch goes, which is what a failed write is cut back to, and whether it goes behind
+                // bytes that may end no line. As a last look finds it, not `before`: a program that takes no
+                // lock can have appended while a pop decided.
+                let (start, open) = if part.codec.is_none() {
                     let now = last_line(&file).map_err(io)?;
                     let (size, line) = now;
                     if line != Some(size) && unsettled != Some(now) {
@@ -642,9 +640,7 @@ impl Writer {
                             ),
                         ))
                     })?;
-                    open = line < size;
-                    start = if self.format.strict { line } else { size };
-                    if open && self.format.strict {
+                    if line < size && self.format.strict {
                         // An uncommitted tail would join the first appended record, so it is cut
                         // first, as TSVZ.py does in a store (§4.3).
                         file.set_len(line).map_err(io)?;
@@ -657,7 +653,11 @@ impl Writer {
                             ),
                         });
                     }
-                }
+                    (if self.format.strict { line } else { size }, line < size)
+                } else {
+                    let size = file.metadata().map_err(io)?.len();
+                    (size, size > 0)
+                };
                 let bytes = match encoded {
                     Some(bytes) => bytes,
                     None if self.format.strict => {
@@ -1836,12 +1836,48 @@ mod tests {
     #[cfg(target_os = "linux")] // (elsewhere a device may take no lock)
     #[test]
     fn a_device_at_a_loose_files_name_is_not_read() {
-        // /dev/zero has no first line, and no end.
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("s.tsv");
-        std::os::unix::fs::symlink("/dev/zero", &p).unwrap();
-        let mut w = Writer::open(&p).unwrap();
-        w.append(&[Record::from_args("x", &["1".into()])]).unwrap();
+        // /dev/zero has no first line, and no end; a terminal has no start to seek to.
+        for device in ["/dev/zero", "/dev/ptmx"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsv");
+            std::os::unix::fs::symlink(device, &p).unwrap();
+            let mut w = Writer::open(&p).unwrap();
+            w.append(&[Record::from_args("x", &["1".into()])]).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")] // (elsewhere no file can be made that takes no more)
+    #[test]
+    fn a_failed_write_is_cut_back_to_what_another_program_appended_meanwhile() {
+        // By a program that takes no lock, while a pop decided: its row went with the pop's batch.
+        use std::os::fd::{AsRawFd, FromRawFd};
+        for name in ["s.tsvz", "s.tsv", "s.tsvz.gz"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(name);
+            // SAFETY: the name ends in a NUL, and the descriptor is this test's alone.
+            let mut f = unsafe {
+                let fd = libc::memfd_create(c"s".as_ptr(), libc::MFD_ALLOW_SEALING);
+                assert!(fd >= 0, "{}", io::Error::last_os_error());
+                File::from_raw_fd(fd)
+            };
+            std::os::unix::fs::symlink(format!("/proc/self/fd/{}", f.as_raw_fd()), &p).unwrap();
+            f.write_all(b"a\t1\n").unwrap();
+            let mut w = Writer::open(&p).unwrap();
+            let done = w.append_decided(&mut |_| {
+                f.write_all(b"b\t2\n").unwrap();
+                // SAFETY: a call on a descriptor that is open. From here on the file grows no more.
+                let sealed =
+                    unsafe { libc::fcntl(f.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_GROW) };
+                assert_eq!(sealed, 0, "{}", io::Error::last_os_error());
+                Ok(Some(Batch {
+                    payload: (&b"c\t3\n"[..]).into(),
+                    member_size: DEFAULT_MEMBER_SIZE,
+                    fsync: false,
+                }))
+            });
+            assert!(done.is_err(), "{name}: written");
+            assert_eq!(fs::read(&p).unwrap(), b"a\t1\nb\t2\n", "{name}");
+        }
     }
 
     #[test]

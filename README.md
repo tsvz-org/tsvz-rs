@@ -148,15 +148,18 @@ Stores and the handler protocol need nothing, nor does the library's documented 
   columns `tsvz set F.tsv x NEW` writes `x<TAB>NEW<TAB>`, as do `append`, `setdefault` and a Rust `Writer`.
   0.2.8 wrote `x<TAB>NEW`, which TSVZ.py's strict readers (`readTabularFile()` by default, a `TSVZedLite`,
   `--x-strict`) leave out, giving the key's old row. Short rows already in a file stay: set them again. An
-  append takes 0.08 ms longer to a `.zst` file and 2 ms to a `.bz2`.
-- **A write no longer cuts lines out of a `cp new.tsvz s.tsvz` under way** over a store that is not
+  append to a loose `.zst` file takes 0.08 ms longer, to a loose `.bz2` one 2 ms.
+- **A write no longer cuts lines out of a local `cp new.tsvz s.tsvz` under way** over a store that is not
   compressed, nor fails beside it (`failed to fill whole buffer`): it waits until the file ends where a line
   does, or has not changed for 10 ms. A copy that comes slower, as over a network, can still lose lines, and
-  a write made before a copy is done can still be answered and then gone: copy the new file beside the
-  store, then `mv` it into place ([docs/limitations.md](docs/limitations.md)). Beside a program that
-  appends to the store directly and without a pause, in blocks that end within a line, a write waits too,
-  and a server's reads and its stop with it: 0.2 s in the median for lines of 50 bytes, about 2 s for lines
-  of 1,000. Where that program pauses for longer than 10 ms, a write breaks the line it is at, as before.
+  a write made before a copy is done can still be answered and then gone. So copy the new file beside the
+  store, give it the store's owner and mode, then `mv` it into place (the commands:
+  [docs/limitations.md](docs/limitations.md)). If you have copied over a store that programs were writing
+  to, compare it with its source.
+- **Beside a program that appends to the store directly and without a pause**, in blocks that end within a
+  line, a write waits too, and a server's reads and its stop with it: 0.2 s in the median for lines of 50
+  bytes, about 2 s for lines of 1,000. Where that program pauses for longer than 10 ms, a write breaks the
+  line it is at, as before.
 - **A `set` or `append` goes on for as long as other programs move files into the store's place** (`mv new
   s.tsvz`); it gave up after three tries (`the active part kept changing`).
 - `tsvz scrub` of a missing store through a handler says `no such store` without the path before it, as
