@@ -138,6 +138,17 @@ share a store: their file locks exclude each other. Where the specification leav
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
 
+## Upgrading to 0.2.11 from 0.2.10
+
+Stores, the handler protocol and the library's documented API need nothing. Restart a running `tsvz serve`
+after upgrading.
+
+- **A `scrub` of a store of several parts keeps a copy (`<part>.damaged-<time>`) only of a part that is damaged.**
+  Where only an earlier part was, it copied the healthy one that it compacts into and called that damaged, at every
+  scrub where the parts stay (`#_rotate_#` is `keep`, the default).
+- A message that comes through `tsvz serve` names the store once (`tsvz: s.tsvz: scrub skipped: ...`): what the
+  handler answers no longer begins with the store's path.
+
 ## Upgrading to 0.2.10 from 0.2.9
 
 Stores and the handler protocol need nothing. A library's `warnings` callback must not write to the store:
@@ -151,6 +162,7 @@ a `scrub` or `clear` can now call it with the file locked. Restart a running `ts
   `.bz2` and 30 s in `.xz`; behind a `clear` up to 3 s. Beside a program that takes no lock (`>>`), or on an
   SMB mount of a Linux client before 7.0, both can still give up; and a row that `>>` writes while the file
   is being rewritten is lost, as before.
+- Several scrubs of one store at once no longer leave `.damaged-<time>` copies of a store that is whole.
 - A write no longer keeps a CPU busy while a network mount goes on listing a part that is gone: it waits
   10 ms before it looks again.
 

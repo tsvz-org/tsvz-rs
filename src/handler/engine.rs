@@ -625,11 +625,15 @@ impl Engine {
     }
 
     /// Build a response from a result and the warnings raised for it. A store without a part has words
-    /// of its own, by which a client tells it from any other failure (§21.10.4).
-    fn answer(result: Result<Response, Error>, said: Vec<String>) -> Response {
+    /// of its own, by which a client tells it from any other failure (§21.10.4). No message begins with
+    /// the store's path: the client knows it, and says it (the command line before each message).
+    fn answer(&self, result: Result<Response, Error>, said: Vec<String>) -> Response {
         let mut response = result.unwrap_or_else(|e| match e {
             Error::Missing(_) => Response::failed(1, NO_STORE),
-            e => Response::failed(1, e.to_string()),
+            e => {
+                let (message, store) = (e.to_string(), format!("{}: ", self.path.display()));
+                Response::failed(1, message.strip_prefix(&store).unwrap_or(&message))
+            }
         });
         response.diagnostics = said;
         response
@@ -657,7 +661,7 @@ impl Engine {
                 message: message.into(),
             })
         });
-        Engine::answer(result, said)
+        self.answer(result, said)
     }
 
     fn write(&self, req: &Request, bulk: Option<&[String]>) -> Response {
@@ -706,7 +710,7 @@ impl Engine {
             Some(q) if q.waited => self.batcher.wait(q.seq).map_err(Error::Refused),
             _ => Ok(()),
         });
-        Engine::answer(result.map(|()| Response::status(0)), said)
+        self.answer(result.map(|()| Response::status(0)), said)
     }
 
     /// `pop`, `popitem` and `setdefault`, made by this thread as one step for the programs that work
@@ -766,7 +770,7 @@ impl Engine {
             self.batcher.sync_left(left);
             response
         });
-        Engine::answer(result, said)
+        self.answer(result, said)
     }
 
     fn maintain(&self, clear: bool) -> Response {
@@ -793,7 +797,7 @@ impl Engine {
                 }
             })
         });
-        Engine::answer(result, said)
+        self.answer(result, said)
     }
 
     fn verify(&self) -> Response {
@@ -815,7 +819,7 @@ impl Engine {
                 message: message.into(),
             })
         });
-        Engine::answer(result, said)
+        self.answer(result, said)
     }
 
     fn parts(&self) -> Response {
@@ -828,7 +832,7 @@ impl Engine {
                 ..Response::status(status)
             })
         });
-        Engine::answer(result, said)
+        self.answer(result, said)
     }
 
     /// Put back the row a `pop` or `popitem` took, whose answer could not be written: `req` is the

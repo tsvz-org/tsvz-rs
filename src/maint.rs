@@ -827,8 +827,10 @@ fn attempt(
             ),
         });
     }
+    // Of the part to be rewritten, where that one is damaged: an earlier one is never rewritten, and is
+    // renamed at most (below), its damage in it.
     let mut copy = None;
-    if s.damaged() || s.stopped().is_some() {
+    if s.last_damaged() == Some(&target.path) {
         let read = before[before.len() - 1];
         copy = match backed_up.last() {
             Some((at, path)) if *at == read => Some(path.clone()),
@@ -3064,6 +3066,57 @@ mod tests {
                 assert_eq!(fs::read(dir.path().join(copy)).unwrap(), bad);
             }
             assert_eq!(rows(&p), before, "{active}");
+        }
+    }
+
+    #[test]
+    fn a_healthy_part_is_not_copied_for_the_damage_of_an_earlier_one() {
+        // Compacted in place into part 1, whose own bytes alone a rewrite drops: a damaged part before
+        // it stays under `keep`, and is renamed under the others. 0.2.10 copied part 1 whichever was
+        // damaged and called it damaged, under `keep` once more at every scrub.
+        let healthy = "b\t1\nb\t2\n";
+        for action in ["keep", "rename", "delete"] {
+            for (first, last) in [(true, false), (false, true), (true, true)] {
+                let what = format!("{action}, damaged: {first} {last}");
+                let dir = tempfile::tempdir().unwrap();
+                let p = dir.path().join("s.tsvz");
+                let zeros = |damaged| if damaged { "\0\0z\t9\n" } else { "" };
+                let old = format!("#_rotate_#\t{action}\na\t1\n{}", zeros(first));
+                let part = format!("{healthy}{}", zeros(last));
+                fs::write(&p, &old).unwrap();
+                fs::write(dir.path().join("s.tsvz.1"), &part).unwrap();
+                fs::write(dir.path().join("s.tsvz.2"), "c\t3\n").unwrap();
+                let before = rows(&p);
+                let said = Arc::new(Mutex::new(Vec::new()));
+                let log = said.clone();
+                let mut options = opts();
+                options.warnings = Some(Arc::new(move |w: &Warning| {
+                    log.lock().unwrap().push(w.message.clone())
+                }));
+                for _ in 0..2 {
+                    scrub(&p, &options).unwrap();
+                }
+                let names = files(dir.path());
+                let copies: Vec<&String> =
+                    names.iter().filter(|n| n.contains(".damaged-")).collect();
+                assert_eq!(copies.len(), usize::from(last), "{what}: {names:?}");
+                for copy in copies {
+                    let copy = fs::read_to_string(dir.path().join(copy)).unwrap();
+                    assert_eq!(copy, part, "{what}");
+                }
+                let said = said.lock().unwrap();
+                let kept = said.iter().filter(|m| m.contains("this damaged")).count();
+                assert_eq!(kept, usize::from(last), "{what}: {said:?}");
+                let stays = match action {
+                    "keep" => "s.tsvz",
+                    _ => "s.tsvz.0.rotated",
+                };
+                if first || action != "delete" {
+                    let stays = fs::read_to_string(dir.path().join(stays)).unwrap();
+                    assert_eq!(stays, old, "{what}: its damage in it");
+                }
+                assert_eq!(rows(&p), before, "{what}");
+            }
         }
     }
 

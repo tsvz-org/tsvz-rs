@@ -166,8 +166,8 @@ pub struct Replay {
     armed: Vec<(Algo, Accumulator)>,
     pub mismatches: Vec<Mismatch>,
     pub stopped: Option<Damage>,
-    /// The read met zero fill, or a member that was cut short or corrupt.
-    pub damaged: bool,
+    /// The last part in which the read met zero fill, or a member that was cut short or corrupt.
+    pub damaged: Option<PathBuf>,
     /// The read met a checksum marker of a known algorithm (§15), verified or not.
     pub checksums: bool,
     /// The highest spec version a `#_version_#` line declared (1 when none did, §6).
@@ -305,7 +305,7 @@ impl Replay {
             armed: Vec::new(),
             mismatches: Vec::new(),
             stopped: None,
-            damaged: false,
+            damaged: None,
             checksums: false,
             newest: 1,
             header: None,
@@ -366,7 +366,7 @@ impl Replay {
         let mut body = line.text();
         if self.format.strict && self.format.delimiter != 0 {
             if let Some(z) = memchr::memrchr(0, body) {
-                self.damaged = true;
+                self.damaged = Some(self.part.clone());
                 let n = line.number;
                 match self.markers.on_corruption {
                     Policy::Stop => {
@@ -703,7 +703,7 @@ impl Replay {
 
     /// A member was cut short (§16.6): its whole lines are read.
     pub fn cut_short(&mut self, offset: usize) {
-        self.damaged = true;
+        self.damaged = Some(self.part.clone());
         self.warn(
             Some(offset as u64),
             format!("the member at byte {offset} is cut short; its whole lines are read"),
@@ -712,7 +712,7 @@ impl Replay {
 
     /// A corrupt member (§16.6): what the policy in force says to do with its output (§4.10).
     pub fn corrupt(&mut self, offset: usize, decoded: usize) -> Policy {
-        self.damaged = true;
+        self.damaged = Some(self.part.clone());
         let policy = self.markers.on_corruption;
         let message = match policy {
             Policy::Recover => format!(
@@ -1128,7 +1128,7 @@ mod tests {
         let mut r = Replay::new(TSVZ, false, None);
         r.begin_part(Path::new("s.tsvz.gz"), true);
         assert_eq!(r.corrupt(10, 4), Policy::Recover);
-        assert!(r.damaged && r.stopped.is_none());
+        assert!(r.damaged.is_some() && r.stopped.is_none());
         r.markers.on_corruption = Policy::Stop;
         assert_eq!(r.corrupt(99, 0), Policy::Stop);
         assert_eq!(
