@@ -502,7 +502,8 @@ entries go last, in the same commit as the change:
   batch, and so for its fsync: one client that asks for a sync left four that do not 2,000 of 59,000 sets a second, which
   the figures on a memory disk did not show. The batch says itself, once it is written, whether another writer came before.
 - What a stamp holds: the change time too. With the modification time alone, a rewrite that set it back (`cp -p`,
-  `rsync -t`) was not seen at all, nor after an own append.
+  `rsync -t`) was not seen at all, nor after an own append. And the stamp after an own append is the handler's only where the
+  file grew by just that append, as in TSVZ.py: a `cp` over it takes no lock, and one that came during a sync was taken for it.
 - Lesson: a reader that goes on from what it read compares all of that, or knows from its own writes under the lock that
   nobody else wrote; and a time says that nothing changed only once it is older than the clock's tick.
 
