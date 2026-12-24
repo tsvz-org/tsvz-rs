@@ -541,4 +541,7 @@ entries go last, in the same commit as the change:
 - A link that leads nowhere stays a part: left out, a store with a part on a disk that is not mounted would read as whole,
   without that part's rows, and without a word.
 - What it costs: nothing for most file systems, whose listing says what each name is; one look for a link.
+- At the store's own name too: a directory `s.tsvz` beside `s.tsvz.1` failed every operation, and a `set` into a
+  FIFO `s.tsvz` exited 0 with its row in no file. There the path was taken for the store's before anyone asked what
+  stands at it. One function says it now, for every operation, before the path is opened.
 - Lesson: a name is not enough to take a thing for a store's: look at what it is, and let a look that fails keep it.
