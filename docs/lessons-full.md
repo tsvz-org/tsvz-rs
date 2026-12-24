@@ -588,8 +588,11 @@ entries go last, in the same commit as the change:
   copy goes on over it: 161 of 200 forced writes to a store of 5 MB were answered and gone, where each had been refused before.
 - What ends the turns without a count: past the second look, another turn follows only a change that another program made since the
   last one. A program that goes on ending the file within a line holds an append for as long as it does, as one that kept the lock
-  would. What stays as it is does not change, so it has to be known for an answer: a link that leads nowhere, and the same end twice
-  (an SMB mount can go on with an old size for as long as the file is open).
+  would. What stays as it is does not change, so it has to be known for an answer: a link that leads nowhere, the same end twice
+  (an SMB mount can go on with an old size for as long as the file is open), and a name that leads elsewhere than to the file it
+  opens while neither file changes for 10 ms (on macOS `stat` of a link to `/dev/stdout` and `fstat` of what it opens give two
+  devices; the first build lacked this one and went round there without end). The files' inode numbers would not tell it: a program
+  can put the same two files at a name in turn, and a number is used again. Their change times do.
 - Lesson: before you cut off or give up on what looks left behind, look twice with some time between; a second try at once lands in the
   middle of what made it necessary. A loop that only others can prolong needs no count, but every state that lasts needs an answer.
 
