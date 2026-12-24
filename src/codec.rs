@@ -219,7 +219,8 @@ impl Decoder {
     /// it may have taken less than `input`, or all of it with output still to come (fed the rest,
     /// or nothing, it gives that). A return short of `input`, with less output than `room` and
     /// the member not ended, means the decoder takes no more. A call grows `out` by less than
-    /// `room` plus what `out` has spare (a decoder fills the room reserved for it).
+    /// `room` plus what `out` has spare (a decoder fills the room reserved for it), or plus
+    /// [`ROOM`] for gzip.
     pub(crate) fn feed_upto(
         &mut self,
         input: &[u8],
@@ -529,6 +530,8 @@ impl Source for std::fs::File {
 pub(crate) struct Prefix<'a, S: ?Sized> {
     pub(crate) src: &'a S,
     pub(crate) len: u64,
+    /// How far `src` was read.
+    pub(crate) read: std::cell::Cell<u64>,
 }
 
 impl<S: Source + ?Sized> Source for Prefix<'_, S> {
@@ -538,7 +541,9 @@ impl<S: Source + ?Sized> Source for Prefix<'_, S> {
         if n == 0 {
             return Ok(0);
         }
-        self.src.read_at(&mut buf[..n], offset)
+        let n = self.src.read_at(&mut buf[..n], offset)?;
+        self.read.set(self.read.get().max(offset + n as u64));
+        Ok(n)
     }
 }
 
@@ -1116,6 +1121,40 @@ mod tests {
                 "{codec:?}"
             );
             assert_eq!(got[1], Item::Break, "{codec:?}");
+        }
+    }
+
+    #[test]
+    fn a_part_is_read_to_its_end_whatever_it_holds() {
+        // A store's stamp says how far its last part was read: one that stayed short of the end
+        // would have the part read again at every look.
+        for codec in codecs() {
+            let whole = [fixture(codec, &noise(50_000)), fixture(codec, b"z\t1\n")].concat();
+            let n = whole.len();
+            let mut bad = whole.clone();
+            bad[n / 2] ^= 0xff;
+            let cut = |at: usize| whole[..at].to_vec();
+            let more = |end: &[u8]| [&whole[..], end].concat();
+            for part in [
+                cut(n),
+                cut(n - 3),
+                cut(n / 2),
+                cut(1),
+                bad,
+                more(&[0; 9]),
+                more(b"junk"),
+                more(&codec.magic()[..1]),
+                b"junk".to_vec(),
+                Vec::new(),
+            ] {
+                let src = Prefix {
+                    src: &part[..],
+                    len: u64::MAX,
+                    read: 0.into(),
+                };
+                read_items(codec, &src, usize::MAX, &mut |_| true).unwrap();
+                assert_eq!(src.read.get(), part.len() as u64, "{codec:?}");
+            }
         }
     }
 

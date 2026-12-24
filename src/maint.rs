@@ -291,6 +291,9 @@ fn rewrite_locked(
     }
     let mut old = Vec::new();
     (&*file).read_to_end(&mut old).map_err(io)?;
+    if old.len() as u64 != expect.size {
+        return Ok(None); // another host's append, which its look at the file did not show
+    }
     if old[..] == raw[..] {
         return Ok(Some(false));
     }
@@ -1640,7 +1643,7 @@ fn readable(path: &Path) -> bool {
 /// file is created (§20.2.2).
 ///
 /// `keys` gives the keys, as a reader names them ([`loose::name`]), at each attempt, and once more
-/// under the lock that a rewrite is made under: what a `pop` takes is what is there then.
+/// just before the read that a rewrite is planned from: what a `pop` takes is what is there then.
 #[cfg(feature = "cli")]
 pub(crate) fn delete_loose(
     store: &Path,
@@ -2040,6 +2043,32 @@ mod tests {
     #[cfg(feature = "cli")]
     fn meanwhile(acts: Vec<Box<dyn FnOnce()>>) {
         BETWEEN.with(|b| *b.borrow_mut() = acts.into());
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn a_pop_in_a_file_that_has_two_columns_by_now_writes_nothing() {
+        // `pop` found one column, where it asks for the row's lines to go; another program then wrote
+        // the file anew with two. Its keys are asked after the head is read: a deletion appended for
+        // the one named before would take a row that nobody was given.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsv");
+        fs::write(&p, "k\t1\n").unwrap();
+        let two = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = two.clone();
+        meanwhile(vec![Box::new(move || seen.set(true))]);
+        let mut keys = || {
+            Ok(if two.get() {
+                Vec::new()
+            } else {
+                vec!["k".to_string()]
+            })
+        };
+        assert_eq!(
+            delete_loose(&p, &opts(), &mut keys).unwrap(),
+            LooseDelete::Nothing
+        );
+        assert_eq!(fs::read(&p).unwrap(), b"k\t1\n");
     }
 
     #[test]

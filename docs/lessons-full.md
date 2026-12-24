@@ -498,7 +498,9 @@ entries go last, in the same commit as the change:
   so young. The first form of that second rule asked for a compare after each of the handler's own writes too, as those are
   always young, and took 14,600 pops a second down to 1,100: what makes a stamp doubtful is another program's write, not
   a late one. And the build took the handler's own batch for another program's while it was being written, before it was
-  noted: sets on a 100 MB store fell to a tenth, which the figures on 3 MB did not show.
+  noted: sets on a 100 MB store fell to a tenth, which the figures on 3 MB did not show. The first mend waited for that
+  batch, and so for its fsync: one client that asks for a sync left four that do not 2,000 of 59,000 sets a second, which
+  the figures on a memory disk did not show. The batch says itself, once it is written, whether another writer came before.
 - What a stamp holds: the change time too. With the modification time alone, a rewrite that set it back (`cp -p`,
   `rsync -t`) was not seen at all, nor after an own append.
 - Lesson: a reader that goes on from what it read compares all of that, or knows from its own writes under the lock that
@@ -520,7 +522,9 @@ entries go last, in the same commit as the change:
   (`mv` over it, a part begun), so the file that was read must be the one that is locked. A `setdefault` that reads its row back
   from the file can find it taken: the answer is what the line it wrote reads as. On an older Linux client's SMB share the
   lock keeps the locking process's other descriptors out too: under it, read through the locked file. And between the
-  deletion and the print the process has the row's only copy: a warning of its own into a closed pipe ended it there (SIGPIPE).
+  deletion and the print the process has the row's only copy: a warning of its own into a closed pipe ended it there (SIGPIPE). An SMB
+  client also goes on for a second with the size and time it has of a file, under the lock too: it is asked for the file's end
+  first (read in Linux's source, and run on a stand-in).
 - Lesson: decide under the lock you write under: look again there and decide again, where the file stands still, rather
   than try until nothing moved; check that what you looked at is what you locked; and answer from what you decided, not
   from a second look after the lock is gone.

@@ -574,8 +574,9 @@ pub struct Store {
     /// Read only the first this many parts (a prefix to snapshot, §19.2).
     limit: Option<usize>,
     pub(crate) follow: Follow,
-    /// An earlier part kept changing while the store was read (an in-place rewrite, §19.8):
-    /// the read may be torn.
+    /// An earlier part kept changing while the store was read (an in-place rewrite, §19.8), so the
+    /// read may be torn; or a part could not be read for a reason that may pass ([`Store::skip`]).
+    /// The next look reads the store again.
     torn: bool,
     /// The last part (plain), kept open to follow what is appended to it: no other file takes its
     /// inode meanwhile.
@@ -868,12 +869,14 @@ impl Store {
             judge,
         };
         let mut framer = Framer::new();
+        let mut got = 0; // how many bytes were read
         let mut known = (last && !self.options.once).then(blake3::Hasher::new);
         match part.codec {
             Some(codec) => {
                 let src = codec::Prefix {
                     src: &file,
                     len: within.unwrap_or(u64::MAX),
+                    read: 0.into(),
                 };
                 codec::read_items(codec, &src, keep, &mut |item| match item {
                     Item::Data(out) => framer.push(&out, &mut |l| feed.line(l)),
@@ -897,6 +900,7 @@ impl Store {
                     }
                 })
                 .map_err(|e| Error::io(&part.path, e))?;
+                got = src.read.get();
             }
             None => {
                 let mut buf = vec![0u8; 1 << 20];
@@ -907,6 +911,7 @@ impl Store {
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(e) => return Err(Error::io(&part.path, e)),
                     };
+                    got += n as u64;
                     if let Some(known) = &mut known {
                         known.update(&buf[..n]);
                     }
@@ -918,6 +923,11 @@ impl Store {
         }
         if self.replay.stopped.is_some() {
             return Ok(());
+        }
+        if last && within.is_none() {
+            // As far as it was read, as in [`Store::follow_append`].
+            let size = stamp.size.min(got);
+            *self.follow.stamps.last_mut().expect("pushed above") = Some(Stamp { size, ..stamp });
         }
         if self.format.strict {
             self.replay.tail(framer.tail().len());
@@ -954,8 +964,8 @@ impl Store {
                 use std::io::ErrorKind::{IsADirectory, NotFound, PermissionDenied};
                 if !matches!(source.kind(), IsADirectory | NotFound | PermissionDenied) {
                     // It may pass (no free descriptor, a failed read), which the file does not
-                    // show: without a stamp the part is read again at the next look.
-                    self.follow.stamps[i] = None;
+                    // show: the next look reads the store again.
+                    self.torn = true;
                 }
                 source.to_string()
             }
@@ -1261,7 +1271,9 @@ impl Store {
             // where one was, or is.
             return Ok(None);
         }
-        self.follow.stamps[last] = Some(stamp);
+        // As far as it was read: where a read gave less than the size says, the next look goes on.
+        let size = offset + data.len() as u64;
+        self.follow.stamps[last] = Some(Stamp { size, ..stamp });
         self.follow.racy = racy && !own;
         if new.is_empty() {
             return Ok(Some(Refreshed::Unchanged));
@@ -2471,7 +2483,7 @@ mod tests {
             assert_eq!(s.get("a").unwrap().to_vec(), ["2"]);
             // Once a look came later than that, the stamp is enough.
             drop(clock);
-            let _later = parts::Stopped::after(&p, 11_000_000);
+            let _later = parts::Stopped::after(&p, 1_100_000_000); // (whole seconds, too)
             assert_eq!(s.refresh().unwrap(), Refreshed::Unchanged);
             let compared = COMPARED.with(|n| n.get());
             assert_eq!(s.refresh().unwrap(), Refreshed::Unchanged);
@@ -2489,8 +2501,8 @@ mod tests {
             let _late = parts::RunAhead::by(5); // no look comes right after a write
             let mut s = Store::open(&p, Options::default()).unwrap();
             let (_, look) = s.last_look().unwrap();
-            // (a clock that ticks 100 times a second)
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            // (a file system that keeps whole seconds)
+            std::thread::sleep(std::time::Duration::from_millis(1100));
             let written = fs::metadata(&p).unwrap().modified().unwrap();
             change(&p, 2, b"2");
             fs::File::open(&p).unwrap().set_modified(written).unwrap();
@@ -2518,6 +2530,26 @@ mod tests {
     }
 
     #[test]
+    fn a_look_that_read_less_than_the_size_goes_on_at_the_next() {
+        // A network file system can show the new size and time, and still give the old bytes.
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(dir.path(), "s.tsvz", b"a\t1\n");
+        let mut s = Store::open(&p, Options::default()).unwrap();
+        let mut stamp = Stamp::of(&fs::metadata(&p).unwrap());
+        stamp.size += 4;
+        let did = s.follow_append(stamp, false, None).unwrap();
+        assert_eq!(did, Some(Refreshed::Unchanged));
+        assert_ne!(s.last_look().unwrap().1, stamp);
+        // Nor does the first read take it (here of a file of sysfs, which says 4,096 bytes).
+        let link = dir.path().join("sys.tsvz");
+        std::os::unix::fs::symlink("/sys/kernel/uevent_seqnum", &link).unwrap();
+        if let Ok(held) = fs::read(&link) {
+            let s = Store::open(&link, Options::default()).unwrap();
+            assert_eq!(s.last_look().unwrap().1.size, held.len() as u64);
+        }
+    }
+
+    #[test]
     fn a_locked_part_is_compared_and_followed_through_the_locked_file() {
         // An SMB share of an older Linux client lets no other descriptor read it then, this
         // process's own neither: here the store's cannot be read.
@@ -2538,6 +2570,7 @@ mod tests {
         // can be read again (0.2.6 answered `could not read every part` until its next write).
         let dir = tempfile::tempdir().unwrap();
         let p = write(dir.path(), "s.tsvz", b"a\t1\n");
+        write(dir.path(), "s.tsvz.1", b"b\t2\n");
         let _late = parts::RunAhead::by(5);
         for (errno, then) in [
             (libc::EMFILE, Refreshed::Reloaded),
@@ -2550,6 +2583,9 @@ mod tests {
             let part = parts::unnumbered(&p).unwrap();
             s.skip(0, &part, &e);
             assert!(s.incomplete());
+            // No change of the file: a read of the store is not made three times for it, nor does a
+            // handler's `set` read the store (each took a second for a part that stayed unreadable).
+            assert!(s.earlier_parts_kept(), "{errno}");
             assert_eq!(s.refresh().unwrap(), then, "{errno}");
             assert_eq!(s.incomplete(), then == Refreshed::Unchanged, "{errno}");
         }

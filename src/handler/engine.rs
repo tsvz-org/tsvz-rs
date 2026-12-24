@@ -163,10 +163,16 @@ impl Batcher {
         lock(&self.queue).own.as_ref().map(|(_, at)| *at)
     }
 
-    /// Whether the last part may hold data of other writers that the last follow did not see.
+    /// Whether the last part may hold data of other writers that the last follow did not see (asked
+    /// under the state's mutex, so that nothing is queued meanwhile). While a batch of this handler's
+    /// is queued or being written, the part's stamp does not tell: the batch does once it is written
+    /// ([`Queue::landed`]). It is not waited for, as it may be in its fsync.
     fn others_wrote(&self) -> bool {
-        let own = lock(&self.queue).own.clone();
-        own.is_none_or(|(part, at)| std::fs::metadata(&part).map_or(true, |m| Stamp::of(&m) != at))
+        let q = lock(&self.queue);
+        let (own, busy) = (q.own.clone(), q.written < q.submitted);
+        drop(q);
+        let moved = |(part, at)| std::fs::metadata(&part).map_or(true, |m| Stamp::of(&m) != at);
+        own.is_none_or(|own| !busy && moved(own))
     }
 
     /// Sync the files [`Queue::landed`] gave back, without holding the queue, so that no request
@@ -358,7 +364,8 @@ struct State {
     /// The last sequence number written when the store last followed the files.
     reflected: u64,
     /// When the last follow, or check that found the files as the store last read them, began:
-    /// every write committed before then is in the state.
+    /// every write committed before then is in the state, but one made while a batch of this
+    /// handler's was under way ([`Batcher::others_wrote`]).
     checked: Option<Instant>,
 }
 
@@ -598,13 +605,12 @@ impl Engine {
             return Ok(None);
         }
         // The store's markers are current unless another writer wrote since it last followed
-        // the files: then follow them, once what is queued is written (a batch of this handler's
-        // under way would be taken for another writer's, and the whole part compared). A file
-        // that cannot be followed leaves the state last read; reads report it. Checking means
-        // a stat of every part (another writer may append to an earlier part of its own,
-        // §17.7), so requests that waited for the engine share a check: one that began after
-        // a request arrived, another request's or a follow, already shows every write
-        // committed before it came.
+        // the files: then follow them, once what is queued is written (which would be taken for
+        // another writer's, and the whole part compared). A file that cannot be followed leaves
+        // the state last read; reads report it. Checking means a stat of every part (another
+        // writer may append to an earlier part of its own, §17.7), so requests that waited for
+        // the engine share a check: one that began after a request arrived, another request's or
+        // a follow.
         let start = Instant::now();
         // A `#_write_ack_#` of ours that its batch has written, or failed to write: the files
         // say which, so they are followed past it.
@@ -1857,6 +1863,38 @@ mod tests {
         drop(held);
         assert_eq!(scrub.join().unwrap().status, 0);
         stop.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_set_does_not_wait_for_the_batch_under_way() {
+        // It may be in its fsync, or wait for another program that rewrites the part under its lock
+        // (as the test does here): each `set` that came meanwhile would wait too, and a client that
+        // asks for a sync beside four that do not cost those four all but 2,000 of 59,000 sets a
+        // second. What that program wrote is followed once the batch is written.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, "a\t1\n").unwrap();
+        let e = Arc::new(engine(dir.path(), "s.tsvz"));
+        let file = fs::OpenOptions::new().append(true).open(&p).unwrap();
+        let held = crate::lock::lock(&file).unwrap();
+        assert_eq!(ask(&e, "set\tb\t2").status, 0);
+        append(&p, b"#_write_ack_#\tdisk\n");
+        let (answer, answered) = std::sync::mpsc::channel();
+        let set = {
+            let e = e.clone();
+            std::thread::spawn(move || answer.send(ask(&e, "set\tc\t3").status).unwrap())
+        };
+        let status = answered.recv_timeout(std::time::Duration::from_secs(10));
+        drop(held);
+        set.join().unwrap();
+        assert_eq!(status, Ok(0), "it waited for the lock");
+        e.batcher.barrier();
+        let mut st = lock(&e.state);
+        let row = [Record::from_args("d", &["4".into()])];
+        let queued = e.submit(&mut st, Instant::now(), &row, false, false);
+        assert!(queued.unwrap().unwrap().waited, "the store says disk");
+        drop(st);
+        assert_eq!(ask(&e, "keys").lines, ["a", "b", "c", "d"]);
     }
 
     #[test]

@@ -1553,29 +1553,32 @@ fn a_pop_into_a_closed_pipe_puts_its_row_back() {
     // a pop holds the row's only copy.
     use std::os::fd::OwnedFd;
     let d = store("a\t1\nb\t2\n");
-    for _ in 0..20 {
-        let (theirs, ours) = std::os::unix::net::UnixStream::pair().unwrap();
-        drop(ours);
-        let out = tsvz()
-            .current_dir(d.path())
-            .args(["--format", "records", "pop", "s.tsvz", "a"])
-            .stdout(OwnedFd::from(theirs))
-            .stderr(Stdio::piped())
-            .output()
-            .unwrap();
-        let err = String::from_utf8_lossy(&out.stderr);
-        // (A child that another test starts can hold the pipe's other end for a moment: then the
-        // row is printed there, and put back here for the next round.)
-        if out.status.code() == Some(0) {
-            records(d.path(), &["set", "s.tsvz", "a", "1"]);
-            continue;
+    'ops: for op in [&["pop", "s.tsvz", "a"][..], &["popitem", "s.tsvz"]] {
+        for _ in 0..20 {
+            let (theirs, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+            drop(ours);
+            let out = tsvz()
+                .current_dir(d.path())
+                .args(["--format", "records"])
+                .args(op)
+                .stdout(OwnedFd::from(theirs))
+                .stderr(Stdio::piped())
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            // (A child that another test starts can hold the pipe's other end for a moment: then the
+            // row is printed there, and put back here for the next round.)
+            if out.status.code() == Some(0) {
+                records(d.path(), &["set", "s.tsvz", "a", "1"]);
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(1), "{err}");
+            assert!(err.contains("it was put back"), "{err}");
+            assert_eq!(records(d.path(), &["get", "s.tsvz", "a"]).1, "a\t1\n");
+            continue 'ops;
         }
-        assert_eq!(out.status.code(), Some(1), "{err}");
-        assert!(err.contains("it was put back"), "{err}");
-        assert_eq!(records(d.path(), &["get", "s.tsvz", "a"]).1, "a\t1\n");
-        return;
+        panic!("{op:?}: the row was printed every time");
     }
-    panic!("the row was printed every time");
 }
 
 #[test]

@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io;
+use std::io::{self, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
@@ -55,13 +55,26 @@ fn gate() -> (MutexGuard<'static, Held>, &'static Condvar) {
 pub fn lock(file: &File) -> io::Result<Guard<'_>> {
     #[cfg(test)]
     let _waiting = Waiting::on(file)?;
-    if own(file, true)? {
-        return Ok(Guard {
+    let guard = if own(file, true)? {
+        Guard {
             file,
             classic: None,
-        });
+        }
+    } else {
+        lock_classic(file)?
+    };
+    ask_for_its_end(file);
+    Ok(guard)
+}
+
+/// Linux's SMB client goes on for a second with the size and times it has of a file, under the lock
+/// too: a look finds nothing new, and an append is written over another host's. Asked for the file's
+/// end, it asks the server (`cifs_llseek`). The file's position stays as it was.
+fn ask_for_its_end(mut file: &File) {
+    if let Ok(at) = file.stream_position() {
+        let _ = file.seek(SeekFrom::End(0));
+        let _ = file.seek(SeekFrom::Start(at));
     }
-    lock_classic(file)
 }
 
 /// [`lock`] by a classic POSIX lock, behind the in-process gate.
