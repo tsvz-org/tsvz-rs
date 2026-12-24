@@ -101,7 +101,8 @@ impl Queue {
     }
 }
 
-/// The single appender of the store (§18.3): each turn appends everything queued as one batch.
+/// The store's writer thread (§18.3): each turn appends everything queued as one batch. A `pop`,
+/// `popitem` or `setdefault` appends itself, once nothing is queued ([`Engine::change`]).
 struct Batcher {
     store: PathBuf,
     queue: Mutex<Queue>,
@@ -597,7 +598,8 @@ impl Engine {
             return Ok(None);
         }
         // The store's markers are current unless another writer wrote since it last followed
-        // the files: then follow them (cheaply, without waiting for queued writes). A file
+        // the files: then follow them, once what is queued is written (a batch of this handler's
+        // under way would be taken for another writer's, and the whole part compared). A file
         // that cannot be followed leaves the state last read; reads report it. Checking means
         // a stat of every part (another writer may append to an earlier part of its own,
         // §17.7), so requests that waited for the engine share a check: one that began after
@@ -617,7 +619,7 @@ impl Engine {
                     .as_mut()
                     .is_some_and(|s| s.same_parts().unwrap_or(false) && s.earlier_parts_kept());
             if others {
-                let _ = self.follow(st);
+                let _ = self.fresh(st);
             } else {
                 st.checked = Some(start);
             }
@@ -799,7 +801,12 @@ impl Engine {
             // A put-back is answered, and said to be back, only once it is synced: else a failed
             // sync would leave the row in no file and in no log.
             let sync = req.sync || put_back;
-            let (done, appended) = ops::settle(store, &mut writer, sync, &plan)?;
+            let settled = ops::settle(store, &mut writer, sync, &plan);
+            let (done, appended) = settled.inspect_err(|e| {
+                if !put_back {
+                    self.error(format!("a {} failed: {e}", req.op)); // as a batch that fails is said
+                }
+            })?;
             self.seen(st, start, written);
             let left = match appended {
                 Some(appended) => lock(&self.batcher.queue).landed(appended),
@@ -897,8 +904,8 @@ impl Engine {
 
     /// Put back the row a `pop` or `popitem` took, whose answer could not be written: `req` is the
     /// `setdefault` of it, which keeps a row written for its key since. Made as that request is,
-    /// under the engine's mutex and through its queue, so that it reads every write queued before
-    /// it and the next put-back reads it, and synced before it is answered: also once a stop has
+    /// under the engine's mutex, once every write queued before it is written, so that it reads them
+    /// and the next put-back reads it, and synced before it is answered: also once a stop has
     /// the engine refuse requests ([`Engine::refuse_requests`]); refused once it is closed.
     pub(crate) fn put_back(&self, req: &Request) -> Response {
         self.change(req, true)
@@ -919,8 +926,8 @@ impl Engine {
     }
 
     /// Refuse every request but put-backs ([`Engine::put_back`]), as a stop does once it has cut
-    /// off the connections no pop is in, and wait until every write queued is written. The writer
-    /// goes on, for the put-backs, until [`Engine::close`].
+    /// off the connections no pop is in, and wait until every write queued is written. Put-backs are
+    /// taken until [`Engine::close`].
     pub(crate) fn refuse_requests(&self) {
         {
             let mut st = lock(&self.state);
@@ -1005,13 +1012,7 @@ mod tests {
         let p = dir.path().join("s.tsvz");
         fs::write(&p, "a\t1\nb\t2\nc\t3\nd\t4\n").unwrap();
         // Written long enough ago: a look at a file just written is made again (`Follow::racy`).
-        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
-        let written = || {
-            let f = fs::OpenOptions::new().append(true).open(&p).unwrap();
-            f.set_times(fs::FileTimes::new().set_modified(long_ago))
-                .unwrap();
-        };
-        written();
+        let late = parts::RunAhead::by(5);
         let e = engine(dir.path(), "s.tsvz");
         let compared = |lines: &[&str]| {
             let before = COMPARED.with(|n| n.get());
@@ -1033,17 +1034,25 @@ mod tests {
         ];
         assert_eq!(compared(&own), 0);
         append(&p, b"x\t1\n");
-        written();
         assert_eq!(compared(&["get\tx"]), 1);
         assert_eq!(compared(&own[..2]), 0);
         // A pop that has something to write looks once, under the lock.
         append(&p, b"y\t1\n");
-        written();
         assert_eq!(compared(&["popitem"]), 1);
         assert_eq!(compared(&["get\ta", "len"]), 0);
         assert_eq!(ask(&e, "keys").lines, ["a", "b", "c", "x", "k"]);
+        // Nor does a `set` that comes while the one before it is being written, also right after
+        // another program's write, which is compared once (on a big store each compare would cost
+        // more than all the sets).
+        let sets = ["set\tk\t1"; 3000];
+        assert_eq!(compared(&sets), 0);
+        e.batcher.barrier(); // (`append` takes no lock: not into the middle of the last batch)
+        append(&p, b"w\t1\n");
+        assert_eq!(compared(&sets), 1);
         // Where that write is only just made, the next look compares too, and no other: its own
         // writes, each as young, ask for none.
+        drop(late);
+        e.batcher.barrier();
         append(&p, b"z\t1\n");
         assert_eq!(compared(&["get\tz"]), 1);
         let more: usize = (0..20).map(|_| compared(&own[..2])).sum();
@@ -1851,10 +1860,31 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_s_refusal_takes_a_put_back_through_the_queue_behind_the_writes_answered() {
+    fn a_pop_waits_for_the_writes_answered_before_it() {
+        // `set k v` is answered from memory and still queued as `pop k` comes, which on the files
+        // as they are would find no `k` (here the part's lock, held by the test, stalls the writer).
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, "b\t2\n").unwrap();
+        let e = Arc::new(engine(dir.path(), "s.tsvz"));
+        let file = fs::OpenOptions::new().append(true).open(&p).unwrap();
+        let held = crate::lock::lock(&file).unwrap();
+        assert_eq!(ask(&e, "set\tk\tv").status, 0);
+        let pop = {
+            let e = e.clone();
+            std::thread::spawn(move || ask(&e, "pop\tk"))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(held);
+        assert_eq!(pop.join().unwrap().lines, ["k\tv"]);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "b\t2\nk\tv\nk\n");
+    }
+
+    #[test]
+    fn a_stop_s_refusal_takes_a_put_back_after_the_writes_answered() {
         // A stop has the engine refuse requests while its writer still writes the queue (here the
         // part's lock, held by the test, stalls it). A put-back made then goes through the engine,
-        // under its mutex and in its queue: it reads the write answered before it, the row written
+        // under its mutex, after them: it reads the write answered before it, the row written
         // since stays, and nothing is appended (0.2.4 made it on the files, once the writer had
         // ended: a read made before the queue's last batch overwrote that write, 13 of 3,000
         // forced stops at its final review). A request is refused meanwhile.
@@ -1894,8 +1924,8 @@ mod tests {
     fn two_put_backs_of_one_key_during_a_stop_are_made_one_at_a_time() {
         // Two pops of one key whose answers a stop cut off put their rows back: the second reads
         // the first's row, writes nothing, and says it (0.2.4's re-read found both appended, on the
-        // files, 55 of 64 forced stops). Here the part's lock is held, so that the first's row is
-        // still queued when the second comes.
+        // files, 55 of 64 forced stops). Here the part's lock is held, so that the first still
+        // waits for it when the second comes.
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
         fs::write(&p, "b\t2\n").unwrap();
@@ -1911,7 +1941,7 @@ mod tests {
                 std::thread::spawn(move || e.put_back(&back))
             })
             .collect();
-        within(10, "no put-back was queued", &|| {
+        within(10, "no put-back came to the lock", &|| {
             crate::lock::waiters_on(&p) == 1
         });
         drop(held);

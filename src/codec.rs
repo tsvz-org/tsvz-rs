@@ -293,9 +293,13 @@ impl Decoder {
     }
 }
 
-/// Room in `out` for at least 64 KiB more of output (a decoder fills it in one step).
+/// The room a decoder is given at least for its output.
+const ROOM: usize = 64 * 1024;
+
+/// Room in `out` for at least [`ROOM`] more of output (a decoder fills it in one step).
+#[cfg(any(feature = "bzip2", feature = "xz", feature = "zstd"))]
 fn reserve(out: &mut Vec<u8>) {
-    out.reserve(64 * 1024);
+    out.reserve(ROOM);
 }
 
 impl GzipDecoder {
@@ -321,12 +325,15 @@ impl GzipDecoder {
         // Fed until the input is taken and the inflater gives no more for it, or `room` is used.
         let mut more = true;
         while !*ended && more && out.len() - start < room {
-            let before_in = z.total_in();
+            let (before_in, before) = (z.total_in(), z.total_out());
             let before_out = out.len();
-            reserve(out);
-            let status = z
-                .decompress_vec(&input[used..], out, flate2::FlushDecompress::None)
-                .map_err(|_| ())?;
+            // 64 KiB at a time, not all that `out` has spare: this inflater zeroes the room it is
+            // given each time, for each small member as much as the largest before it took.
+            out.resize(before_out + ROOM, 0);
+            let none = flate2::FlushDecompress::None;
+            let status = z.decompress(&input[used..], &mut out[before_out..], none);
+            out.truncate(before_out + (z.total_out() - before) as usize);
+            let status = status.map_err(|_| ())?;
             used += (z.total_in() - before_in) as usize;
             self.crc.update(&out[before_out..]);
             self.size = self.size.wrapping_add((out.len() - before_out) as u32);
@@ -335,8 +342,8 @@ impl GzipDecoder {
             } else if z.total_in() == before_in && out.len() == before_out {
                 break;
             }
-            // Input left, or the output filled what was reserved (more may be pending).
-            more = used < input.len() || out.len() == out.capacity();
+            // Input left, or the output filled its room (more may be pending).
+            more = used < input.len() || out.len() - before_out == ROOM;
         }
         if !*ended {
             return Ok((used, false));

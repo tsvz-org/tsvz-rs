@@ -243,6 +243,9 @@ impl Sink for Table {
         if let Some(i) = self.index.remove(key) {
             self.slots[i] = None;
             self.live -= 1;
+            while self.slots.last().is_some_and(Option::is_none) {
+                self.slots.pop(); // a queue taken from its end steps over none
+            }
             self.compact();
         }
     }
@@ -670,8 +673,12 @@ impl Store {
         }
         let earlier = self.parts.len().saturating_sub(1);
         self.parts[..earlier].iter().enumerate().all(|(i, p)| {
-            let now = std::fs::metadata(&p.path).ok().map(|m| Stamp::of(&m));
-            now.is_some() && now == self.follow.stamps.get(i).copied().flatten()
+            let then = self.follow.stamps.get(i).copied().flatten();
+            match std::fs::metadata(&p.path) {
+                Ok(meta) => then == Some(Stamp::of(&meta)),
+                // One that could not be looked at then either was skipped, not changed.
+                Err(e) => then.is_none() && e.kind() != std::io::ErrorKind::NotFound,
+            }
         })
     }
 
@@ -943,7 +950,15 @@ impl Store {
             self.follow.stamps.push(meta.map(|m| Stamp::of(&m)));
         }
         let reason = match e {
-            Error::Io { source, .. } => source.to_string(),
+            Error::Io { source, .. } => {
+                use std::io::ErrorKind::{IsADirectory, NotFound, PermissionDenied};
+                if !matches!(source.kind(), IsADirectory | NotFound | PermissionDenied) {
+                    // It may pass (no free descriptor, a failed read), which the file does not
+                    // show: without a stamp the part is read again at the next look.
+                    self.follow.stamps[i] = None;
+                }
+                source.to_string()
+            }
             other => other.to_string(),
         };
         if let Some(w) = &self.options.warnings {
@@ -1132,15 +1147,17 @@ impl Store {
     /// in-place rewrite (the last part no longer begins with the bytes read of it, which are all
     /// compared: about 0.3 s a GB).
     pub fn refresh(&mut self) -> Result<Refreshed, Error> {
-        match self.catch_up()? {
+        match self.catch_up(None)? {
             Some(done) => Ok(done),
             None => self.reload(),
         }
     }
 
     /// [`Store::refresh`], but None where the store would have to be read again. It opens and closes
-    /// no part, so a classic lock that its caller holds on one stays (docs/limitations.md).
-    pub(crate) fn catch_up(&mut self) -> Result<Option<Refreshed>, Error> {
+    /// no part, so a classic lock that its caller holds on one stays (docs/limitations.md). `locked`:
+    /// the last part as its caller holds it locked, to read it through: a share mounted by an older
+    /// Linux client lets nothing else read it then, this process's other descriptors neither.
+    pub(crate) fn catch_up(&mut self, locked: Option<&File>) -> Result<Option<Refreshed>, Error> {
         let own = self.follow.own.take();
         if self.torn || !self.same_parts()? {
             return Ok(None);
@@ -1153,7 +1170,8 @@ impl Store {
             let last = i + 1 == self.parts.len();
             let same = self.follow.stamps.get(i).copied().flatten() == Some(stamp);
             if last && (!same || self.follow.racy) {
-                return self.follow_append(stamp, own == Some(stamp));
+                // (an append of its own moved the stamp: one that stands still is another program's)
+                return self.follow_append(stamp, !same && own == Some(stamp), locked);
             }
             if !same {
                 return Ok(None);
@@ -1194,13 +1212,19 @@ impl Store {
     }
 
     /// Replay what was appended to the last part, whose stamp is now `stamp`; None when it changed
-    /// some other way. `own`: only the reader's own appends came since the last look.
-    fn follow_append(&mut self, stamp: Stamp, own: bool) -> Result<Option<Refreshed>, Error> {
+    /// some other way. `own`: only the reader's own appends came since the last look. `locked`: see
+    /// [`Store::catch_up`].
+    fn follow_append(
+        &mut self,
+        stamp: Stamp,
+        own: bool,
+        locked: Option<&File>,
+    ) -> Result<Option<Refreshed>, Error> {
         let racy = stamp.recent();
         let last = self.parts.len() - 1;
         let old = self.follow.stamps.get(last).copied().flatten();
-        let (Some(old), Some(mut known), Some(file)) =
-            (old, self.follow.known.clone(), self.last.as_ref())
+        let file = locked.or(self.last.as_ref());
+        let (Some(old), Some(mut known), Some(file)) = (old, self.follow.known.clone(), file)
         else {
             return Ok(None);
         };
@@ -2417,40 +2441,66 @@ mod tests {
     fn a_rewrite_that_leaves_the_file_s_stamp_is_seen() {
         // Before Linux 6.13 the writes of up to 10 ms share one time: a stamp taken that soon after
         // a write does not say that no other followed it, nor does an own append that found it so.
-        for own in [false, true] {
+        // `looks`: at the file as it was opened, at an append followed, and again at that one.
+        for (looks, own) in (0..3).flat_map(|n| [(n, false), (n, true)]) {
             let dir = tempfile::tempdir().unwrap();
             let p = write(dir.path(), "s.tsvz", b"a\t1\nb\t1\n");
-            let at = fs::File::open(&p).unwrap();
-            let now = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
-            let same_time = || {
-                at.set_times(fs::FileTimes::new().set_modified(now))
-                    .unwrap()
-            };
-            same_time();
-            let _clock = parts::RunAhead::by(5); // the write was just now, however slow this test is
-            let stamp = Stamp::of(&fs::metadata(&p).unwrap());
+            let mut clock = parts::Stopped::after(&p, 1_000_000);
             let mut s = Store::open(&p, Options::default()).unwrap();
-            if !stamp.recent() {
-                eprintln!("skipped: this thread stood still for 10 ms");
-                return;
+            for look in 0..looks {
+                if look == 0 {
+                    append(&p, b"c\t1\n");
+                    drop(clock);
+                    clock = parts::Stopped::after(&p, 1_000_000);
+                }
+                s.follow.own = s.last_look().map(|(_, at)| at); // as a handler notes each look
+                let did = [Refreshed::Followed, Refreshed::Unchanged][look];
+                assert_eq!(s.refresh().unwrap(), did);
             }
             change(&p, 2, b"2");
-            same_time();
-            assert_eq!(Stamp::of(&fs::metadata(&p).unwrap()), stamp);
+            let stamp = Stamp::of(&fs::metadata(&p).unwrap());
+            *s.follow.stamps.last_mut().unwrap() = Some(stamp); // the time the last look found
+            s.follow.own = Some(stamp);
             if own {
                 let mut w = Writer::open(&p).unwrap();
                 let a = w.append_at(b"own\t1\n", 1 << 20).unwrap();
                 assert_eq!(a.before, stamp);
                 s.follow.own = Some(a.after);
             }
-            assert_eq!(s.refresh().unwrap(), Refreshed::Reloaded);
+            assert_eq!(s.refresh().unwrap(), Refreshed::Reloaded, "{looks} {own}");
             assert_eq!(s.get("a").unwrap().to_vec(), ["2"]);
             // Once a look came later than that, the stamp is enough.
-            let _later = parts::RunAhead::by(5);
+            drop(clock);
+            let _later = parts::Stopped::after(&p, 11_000_000);
             assert_eq!(s.refresh().unwrap(), Refreshed::Unchanged);
             let compared = COMPARED.with(|n| n.get());
             assert_eq!(s.refresh().unwrap(), Refreshed::Unchanged);
             assert_eq!(COMPARED.with(|n| n.get()), compared);
+        }
+    }
+
+    #[test]
+    fn a_rewrite_whose_time_was_set_back_is_seen() {
+        // `cp -p` and `rsync -t` leave the file its size and its modification time: only the change
+        // time tells, also an own append that comes after it.
+        for own in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = write(dir.path(), "s.tsvz", b"a\t1\nb\t1\n");
+            let _late = parts::RunAhead::by(5); // no look comes right after a write
+            let mut s = Store::open(&p, Options::default()).unwrap();
+            let (_, look) = s.last_look().unwrap();
+            // (a clock that ticks 100 times a second)
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let written = fs::metadata(&p).unwrap().modified().unwrap();
+            change(&p, 2, b"2");
+            fs::File::open(&p).unwrap().set_modified(written).unwrap();
+            if own {
+                let mut w = Writer::open(&p).unwrap();
+                let a = w.append_at(b"own\t1\n", 1 << 20).unwrap();
+                s.follow.own = (a.before == look).then_some(a.after); // as a handler notes it
+            }
+            assert_eq!(s.refresh().unwrap(), Refreshed::Reloaded, "{own}");
+            assert_eq!(s.get("a").unwrap().to_vec(), ["2"]);
         }
     }
 
@@ -2464,7 +2514,45 @@ mod tests {
         change(&p, 2, b"2");
         append(&p, b"other\t1\n");
         s.follow.racy = false; // as after a look that came late enough
-        assert_eq!(s.follow_append(looked, true).unwrap(), None);
+        assert_eq!(s.follow_append(looked, true, None).unwrap(), None);
+    }
+
+    #[test]
+    fn a_locked_part_is_compared_and_followed_through_the_locked_file() {
+        // An SMB share of an older Linux client lets no other descriptor read it then, this
+        // process's own neither: here the store's cannot be read.
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(dir.path(), "s.tsvz", b"a\t1\n");
+        let mut s = Store::open(&p, Options::default()).unwrap();
+        append(&p, b"b\t2\n");
+        s.last = Some(fs::OpenOptions::new().append(true).open(&p).unwrap());
+        let mut w = Writer::open(&p).unwrap();
+        let last = |s: &Store| crate::ops::popitem(s, false);
+        crate::ops::settle(&mut s, &mut w, false, &last).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"a\t1\nb\t2\nb\n");
+    }
+
+    #[test]
+    fn a_part_that_could_not_be_read_is_tried_again_at_the_next_look() {
+        // One moment without a free descriptor, or a failed read: nothing of the file shows that it
+        // can be read again (0.2.6 answered `could not read every part` until its next write).
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(dir.path(), "s.tsvz", b"a\t1\n");
+        let _late = parts::RunAhead::by(5);
+        for (errno, then) in [
+            (libc::EMFILE, Refreshed::Reloaded),
+            (libc::EIO, Refreshed::Reloaded),
+            // (one that ends with a change of the file, its mode's too, is waited for)
+            (libc::EACCES, Refreshed::Unchanged),
+        ] {
+            let mut s = Store::open(&p, Options::default()).unwrap();
+            let e = Error::io(&p, std::io::Error::from_raw_os_error(errno));
+            let part = parts::unnumbered(&p).unwrap();
+            s.skip(0, &part, &e);
+            assert!(s.incomplete());
+            assert_eq!(s.refresh().unwrap(), then, "{errno}");
+            assert_eq!(s.incomplete(), then == Refreshed::Unchanged, "{errno}");
+        }
     }
 
     #[test]
@@ -2538,6 +2626,8 @@ mod tests {
                 _ => format!("k{}{d}v{}{d}\n", below(9), below(9)),
             };
             let owns = round % 2 == 1;
+            // (no look comes right after a write, which would ask for one more compare)
+            let _late = owns.then(|| parts::RunAhead::by(5));
             let mut s = Store::open(&p, Options::default()).unwrap();
             for step in 0..25 {
                 let mut own = s.last_look().map(|(_, at)| at);

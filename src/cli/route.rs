@@ -160,6 +160,7 @@ fn deliver(
     handler: &pointer::Info,
     response: &Response,
 ) -> Result<i32, Error> {
+    NoSigpipe::for_good();
     let printed = write::print_taken(ctx, |ctx| print(ctx, response));
     if printed.is_ok() {
         return printed;
@@ -167,10 +168,7 @@ fn deliver(
     let row = &response.lines[0];
     let fields = decode_fields(row);
     let line = setdefault_line(&fields);
-    let put_back = {
-        let _sigpipe = NoSigpipe::new();
-        client.send(&line, None)
-    };
+    let put_back = client.send(&line, None);
     if let Ok(r) = &put_back {
         say(ctx, r);
     }

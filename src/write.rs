@@ -608,7 +608,9 @@ impl Writer {
                     }
                 };
                 Writer::write_batch(&file, path, &bytes, start, batch.fsync)?;
-                Ok::<_, Error>(Some((before, stamp(&file).map_err(io)?, batch.fsync)))
+                // Written: a look that fails now fails nothing (the next one finds it moved).
+                let after = stamp(&file).unwrap_or(before);
+                Ok::<_, Error>(Some((before, after, batch.fsync)))
             })();
             drop(guard);
             if let (Some(w), Some(warning)) = (&self.warn, &cut) {

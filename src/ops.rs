@@ -213,7 +213,7 @@ pub(crate) fn settle(
         let appended = writer.append_decided(&mut |lock| {
             #[cfg(test)]
             tests::act();
-            if store.catch_up()?.is_none() {
+            if store.catch_up(Some(lock.file()))?.is_none() {
                 if !again || lock.classic() {
                     return Ok(None);
                 }
@@ -738,10 +738,10 @@ mod tests {
             let before = fs::read(&p).unwrap();
             let (plan, none) = settle(&mut s, &mut writer, false, &|s| pop(s, "a")).unwrap();
             assert!(matches!(plan, Plan::Exit(3)) && none.is_none(), "{name}");
+            assert_eq!(fs::read(&p).unwrap(), before, "{name}");
             let row = Record::from_args("d", &strings(&["theirs"]));
             other.append(&[row]).unwrap();
             let after = fs::read(&p).unwrap();
-            assert!(after.len() > before.len());
             let set = |s: &Store| setdefault(s, "d", &strings(&["ours"]));
             match settle(&mut s, &mut writer, false, &set).unwrap() {
                 (Plan::Show { cells, .. }, None) => assert_eq!(cells, ["theirs"], "{name}"),

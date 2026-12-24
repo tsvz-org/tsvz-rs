@@ -16,12 +16,15 @@ pub struct Part {
     pub codec: Option<Codec>,
 }
 
-/// What identifies a part's bytes between a read and a later check: inode, size, mtime (ns).
+/// What identifies a part's bytes between a read and a later check: inode, size, modification and
+/// change time (ns). The last one shows a rewrite to the same size whose modification time was set
+/// back (`cp -p`, `rsync -t`): no program sets that one back ([`DirStamp`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
     pub ino: u64,
     pub size: u64,
     pub mtime: i128,
+    pub ctime: i128,
 }
 
 impl Stamp {
@@ -30,14 +33,21 @@ impl Stamp {
             ino: meta.ino(),
             size: meta.size(),
             mtime: meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128,
+            ctime: meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128,
         }
     }
 
     /// Whether the file was written so lately that it can be written again within the same tick of
     /// the clock that file times are taken from, at the same size, and keep this stamp: Linux
-    /// before 6.13 moves that clock on 100 to 1,000 times a second, 10 ms at most.
+    /// before 6.13 moves that clock on 100 to 1,000 times a second, 10 ms at most; a file system
+    /// that keeps whole seconds (ext3, HFS+) does once a second.
     pub(crate) fn recent(&self) -> bool {
-        (0..10_000_000).contains(&(now_ns() - self.mtime))
+        let tick = if self.ctime % 1_000_000_000 == 0 {
+            1_000_000_000
+        } else {
+            10_000_000
+        };
+        (0..tick).contains(&(now_ns() - self.ctime))
     }
 }
 
@@ -45,7 +55,7 @@ impl Stamp {
 /// exists, then the numbered parts `<store-without-codec>.<ordinal>[.<codec>]` by ordinal
 /// value. `.rotated` parts and unknown codec suffixes are skipped (§19.5). A missing
 /// directory gives no parts; a store path that is a directory, or a directory that cannot be
-/// listed or entered, is an error.
+/// listed, or cannot be entered and lists no numbered part, is an error.
 pub fn list(store: &Path) -> Result<Vec<Part>, Error> {
     list_linked(store).map(|(parts, _)| parts)
 }
@@ -214,14 +224,35 @@ impl DirStamp {
 }
 
 /// The time now, in nanoseconds since the epoch (in tests, as far ahead as this thread runs its
-/// clock, [`RunAhead`]).
+/// clock, [`RunAhead`], or where it stopped it, [`Stopped`]).
 fn now_ns() -> i128 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as i128);
     #[cfg(test)]
-    let now = now + AHEAD.with(|a| a.get());
+    let now = STOPPED.with(|s| s.get()).unwrap_or(now) + AHEAD.with(|a| a.get());
     now
+}
+
+/// While it lives, this thread's clock stands `ns` after the last change of a file, however long the
+/// test takes: for tests.
+#[cfg(test)]
+pub(crate) struct Stopped;
+
+#[cfg(test)]
+impl Stopped {
+    pub(crate) fn after(path: &Path, ns: i128) -> Stopped {
+        let stamp = Stamp::of(&std::fs::metadata(path).unwrap());
+        STOPPED.with(|s| s.set(Some(stamp.ctime + ns)));
+        Stopped
+    }
+}
+
+#[cfg(test)]
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        STOPPED.with(|s| s.set(None));
+    }
 }
 
 /// While it lives, this thread's clock (as the directory checks read it) runs `secs` seconds
@@ -471,6 +502,8 @@ thread_local! {
     pub(crate) static STATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How far ahead this thread's clock runs, in ns ([`RunAhead`]).
     static AHEAD: std::cell::Cell<i128> = const { std::cell::Cell::new(0) };
+    /// Where this thread's clock stands ([`Stopped`]).
+    static STOPPED: std::cell::Cell<Option<i128>> = const { std::cell::Cell::new(None) };
 }
 
 /// The unnumbered part 0 of `store`, the store's own path (§17.1).

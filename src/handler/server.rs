@@ -486,8 +486,8 @@ pub const FINISH: Duration = Duration::from_secs(5);
 /// deleted once its answer is made, so the answer is its only copy. Then the engine refuses
 /// requests not yet begun, and every queued write is written, as long as that takes. The pops'
 /// answers are given [`FINISH`] more to be written, then the rest is cut off: a row whose answer
-/// is cut off is put back by its connection's thread ([`give_back`]) through the engine, whose
-/// writer goes on until every connection's thread has ended; then the engine is closed, its last
+/// is cut off is put back by its connection's thread ([`give_back`]) through the engine, which takes
+/// put-backs until every connection's thread has ended; then the engine is closed, its last
 /// writes synced (§21.9.3). `finished` is set only then, so that the pointer file goes after the
 /// put-backs, and a `tsvz stop` that returns, or a new `serve` that starts, finds them written.
 /// That wait has no bound beyond the writes' own: a cut connection's thread ends at once, but for

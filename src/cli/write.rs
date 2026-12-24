@@ -122,13 +122,12 @@ fn print(ctx: &mut Ctx, key: &str, cells: &[String]) -> Result<i32, Error> {
 }
 
 /// Print with `print` a row that is deleted already: a closed pipe fails it, and does not end this
-/// process, which has the row's only copy. What standard output did not take is dropped, not
-/// written again at the end.
+/// process, which has the row's only copy ([`NoSigpipe::for_good`]). What standard output did not
+/// take is dropped, not written again at the end.
 pub(crate) fn print_taken(
     ctx: &mut Ctx,
     print: impl FnOnce(&mut Ctx) -> Result<i32, Error>,
 ) -> Result<i32, Error> {
-    let _sigpipe = NoSigpipe::new();
     let printed =
         print(ctx).and_then(|status| ctx.out.flush().map_err(stdout_error).map(|()| status));
     if printed.is_err() {
@@ -226,6 +225,7 @@ pub(crate) fn put_back(ctx: &Ctx, fields: &[String]) -> Result<String, String> {
 
 /// `pop` (§20.2): delete KEY's row, then print it; 3 when it is missing.
 pub(crate) fn pop(ctx: &mut Ctx) -> Result<i32, Error> {
+    NoSigpipe::for_good();
     let requested = ctx.args.args[0].clone();
     let scope = Scope::Keys(vec![requested.clone()]);
     // (the store is let go of once the row is printed: until then a kill loses it)
@@ -235,6 +235,7 @@ pub(crate) fn pop(ctx: &mut Ctx) -> Result<i32, Error> {
 
 /// `popitem [first|last]` (§20.2).
 pub(crate) fn popitem(ctx: &mut Ctx) -> Result<i32, Error> {
+    NoSigpipe::for_good();
     let first = ctx.args.args.first().map(String::as_str) == Some("first");
     let (done, _store) = settle(ctx, Scope::All, false, &|store| ops::popitem(store, first))?;
     answer(ctx, done)

@@ -1578,6 +1578,74 @@ fn a_pop_into_a_closed_pipe_puts_its_row_back() {
     panic!("the row was printed every time");
 }
 
+#[test]
+fn a_pop_whose_warnings_go_into_the_same_closed_pipe_puts_its_row_back() {
+    // `tsvz pop s.tsvz a 2>&1 | head -n1` of a store whose every read warns: `head` takes the
+    // warning and leaves. Neither that one, said again as the row is put back, nor the one of an
+    // unfinished line that is cut off may end the pop, which holds the row's only copy.
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    for content in [&b"x\xff\t1\na\t1\n"[..], b"x\xff\t1\na\t1\ncut"] {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("s.tsvz");
+        let put_back = (0..20).any(|_| {
+            fs::write(&p, content).unwrap();
+            let part = fs::OpenOptions::new().append(true).open(&p).unwrap();
+            let held = tsvz::lock::lock(&part).unwrap(); // the pop has read the store, and waits
+            let (theirs, mut ours) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut child = tsvz()
+                .current_dir(d.path())
+                .args(["--format", "records", "pop", "s.tsvz", "a"])
+                .stdin(Stdio::null())
+                .stdout(OwnedFd::from(theirs.try_clone().unwrap()))
+                .stderr(OwnedFd::from(theirs))
+                .spawn()
+                .unwrap();
+            assert!(ours.read(&mut [0; 4096]).unwrap() > 0, "no warning");
+            drop(ours);
+            drop(held);
+            let code = child.wait().unwrap().code();
+            let (_, now, _) = records(d.path(), &["get", "s.tsvz", "a"]);
+            // (printed: see the test above)
+            assert!(code == Some(0) || now == "a\t1\n", "{code:?} {now:?}");
+            code == Some(1)
+        });
+        assert!(put_back, "the row was printed every time");
+    }
+}
+
+#[test]
+fn a_setdefault_that_is_refused_makes_no_file() {
+    let d = tempfile::tempdir().unwrap();
+    let (code, _, err) = records(d.path(), &["setdefault", "new.tsv", "#k", "v"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(!d.path().join("new.tsv").exists());
+}
+
+#[test]
+fn a_key_that_programs_pop_at_once_is_given_to_one() {
+    let d = tempfile::tempdir().unwrap();
+    for (name, value) in [("s.tsvz", "\tv"), ("s.tsv", "\tv"), ("one.tsv", "")] {
+        let lines: String = (0..40).map(|i| format!("k{i}{value}\n")).collect();
+        let (code, _, err) = run_in(d.path(), &["set", name, "-"], lines.as_bytes());
+        assert_eq!(code, 0, "{err}");
+        let dir = d.path();
+        let given: usize = std::thread::scope(|scope| {
+            let pops = || {
+                let taken = |i: &i32| {
+                    let (code, _, err) = records(dir, &["pop", name, &format!("k{i}")]);
+                    assert!(code == 0 || code == 3, "{name}: {code} {err}");
+                    code == 0
+                };
+                (0..40).filter(taken).count()
+            };
+            let threads: Vec<_> = (0..3).map(|_| scope.spawn(pops)).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        assert_eq!(given, 40, "{name}");
+    }
+}
+
 /// `popitem` of `file`, by `workers` programs at a time, until it holds no row: the keys given.
 fn drained(dir: &Path, file: &str, workers: usize) -> Vec<String> {
     std::thread::scope(|scope| {

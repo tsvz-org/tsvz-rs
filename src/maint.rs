@@ -881,10 +881,15 @@ fn attempt(
     } else {
         None
     };
+    let mut expect = before[before.len() - 1];
+    if narrowed.is_some() {
+        // That moved the change time; the rest is to be as it was.
+        expect.ctime = stamp(&target.path).map_or(expect.ctime, |now| now.ctime);
+    }
     let written = rewrite(
         &target.path,
         &content,
-        before[before.len() - 1],
+        expect,
         target.codec,
         s.markers().member_size,
         recovery.as_deref(),
@@ -1617,6 +1622,14 @@ pub(crate) enum LooseDelete {
     Nothing,
 }
 
+/// Whether the first byte of the file at `path`, which this process holds locked, can be read through
+/// another descriptor.
+#[cfg(feature = "cli")]
+fn readable(path: &Path) -> bool {
+    use std::os::unix::fs::FileExt;
+    File::open(path).is_ok_and(|file| file.read_at(&mut [0], 0).is_ok())
+}
+
 /// Delete keys from a loose file (§20.2 `delete`, and a `pop` or `popitem` in a file of one column),
 /// from the file's column count alone: more than one column, a key alone is a deletion, appended
 /// for each key asked, live or not, and only while the file is as the read found it; one column,
@@ -1637,8 +1650,8 @@ pub(crate) fn delete_loose(
     let d = loose_delimiter(store, options)?.expect("a loose file");
     let mut meanwhile = "rewritten"; // what the file was being when it kept changing
     for _ in 0..ATTEMPTS {
-        let names = keys()?;
         let Some(part) = parts::list(store)?.into_iter().next() else {
+            keys()?; // (fails for a `pop`, which makes no file)
             Writer::open(store)?
                 .warnings(options.warnings.clone())
                 .delimiter(options.delimiter)
@@ -1678,6 +1691,9 @@ pub(crate) fn delete_loose(
             }
         };
         let one = head.one_column();
+        // After the head was read: a `pop`, which asks for lines to go at one column only, asks for
+        // none where the file has several by now, and decides again.
+        let names = keys()?;
         if one.is_none() || names.is_empty() {
             say();
             return Ok(LooseDelete::Nothing); // a key alone would set one column, and be a row
@@ -1710,11 +1726,12 @@ pub(crate) fn delete_loose(
             }
         }
         // One column: asked again, planned in a whole read and written in a second, all under the
-        // file's lock. A classic one goes with the first close of a read: it is taken again to
-        // write, and the stamp says whether another writer came between.
+        // file's lock. A classic one goes with the first close of a read, and one on an SMB share of
+        // an older Linux client keeps the reads out: such a lock is taken again to write, and the
+        // stamp says whether another writer came between.
         let file = open_to_rewrite(&part.path)?;
         let lock = || lock::lock(&file).map_err(|e| Error::io(&part.path, e));
-        let held = Some(lock()?).filter(|held| !held.classic());
+        let held = Some(lock()?).filter(|held| !held.classic() && readable(&part.path));
         let before = stamp(&part.path)?;
         let gone = keys()?.into_iter().collect();
         let plan = Arc::new(Mutex::new(loose::WithoutPlan::new(d, gone)));

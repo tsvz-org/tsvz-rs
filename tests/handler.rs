@@ -635,7 +635,7 @@ fn a_command_ended_as_it_waits_for_the_lock_leaves_the_file_as_it_was() {
         fs::write(&p, content).unwrap();
         let part = fs::OpenOptions::new().append(true).open(&p).unwrap();
         let held = tsvz::lock::lock(&part).unwrap();
-        let child = tsvz()
+        let mut child = tsvz()
             .current_dir(dir.path())
             .args(args)
             .stdin(Stdio::null())
@@ -646,7 +646,15 @@ fn a_command_ended_as_it_waits_for_the_lock_leaves_the_file_as_it_was() {
         wait_for_a_writer_on(&p);
         // SAFETY: kill only sends a signal to the child, which is still ours to reap.
         unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-        let out = child.wait_with_output().unwrap(); // the lock is still held
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("{args:?}: still there"); // (the lock is held)
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let out = child.wait_with_output().unwrap();
         assert_eq!(out.status.signal(), Some(libc::SIGTERM), "{args:?}");
         assert!(out.stdout.is_empty(), "{args:?}: {}", text(&out.stdout));
         drop(held);
@@ -918,16 +926,17 @@ fn a_pop_whose_client_went_away_after_its_key_was_written_prints_the_row_taken_e
     wait_for_the_tombstone_of_a(&s);
     assert_eq!(ask(&s, "--x-written\tset\ta\t9").status, 0);
     hang_up(conn);
+    let taken = format!("the row taken was: a\t{big}"); // (a read can find it half written)
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !served.stderr().contains("the row taken was") {
-        assert!(Instant::now() < deadline, "{}", served.stderr());
+    let mut said = String::new();
+    while !said.contains(&taken) {
+        let brief = &said[..said.len().min(500)];
+        assert!(Instant::now() < deadline, "{brief}");
         std::thread::sleep(Duration::from_millis(20));
+        said = served.stderr();
     }
-    let said = served.stderr();
     let brief = &said[..said.len().min(500)];
     assert!(said.contains("its key reads a\t9"), "{brief}");
-    let taken = format!("the row taken was: a\t{big}");
-    assert!(said.contains(&taken), "{brief}");
     assert!(!said.contains("it was put back"), "{brief}");
     let after = format!("a\t{big}\nb\t2\na\na\t9\n");
     assert!(fs::read_to_string(&s).unwrap() == after);
@@ -2033,6 +2042,13 @@ fn a_store_whose_directory_was_closed_meanwhile_is_not_called_missing() {
         eprintln!("skipped: root enters every directory");
         return;
     }
+    /// A directory closed until this is dropped, by a test that fails too: `TempDir` removes it.
+    struct Closed<'p>(&'p Path);
+    impl Drop for Closed<'_> {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
     let dir = tempfile::tempdir().unwrap();
     let closed = dir.path().join("closed");
     fs::create_dir(&closed).unwrap();
@@ -2041,11 +2057,12 @@ fn a_store_whose_directory_was_closed_meanwhile_is_not_called_missing() {
     let mut conn = connect(&s).unwrap();
     assert_eq!(send(&mut conn, b"get\ta\n").lines, ["a\t1"]);
     fs::set_permissions(&closed, fs::Permissions::from_mode(0o600)).unwrap();
+    let shut = Closed(&closed);
     let answers: Vec<Response> = ["get\ta", "pop\ta", "setdefault\tb\t2"]
         .iter()
         .map(|line| send(&mut conn, format!("{line}\n").as_bytes()))
         .collect();
-    fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+    drop(shut);
     for r in answers {
         assert!(r.status == 1 && r.lines.is_empty(), "{r:?}");
         assert!(r.message.contains("Permission denied"), "{r:?}");
@@ -2152,27 +2169,34 @@ fn a_handler_whose_standard_error_is_closed_keeps_serving() {
     // `tsvz serve s 2>&1 | tee log` whose tee dies: every request's -v line hits a closed pipe.
     let dir = tempfile::tempdir().unwrap();
     let s = store(dir.path(), "a\t1\n");
-    let mut child = tsvz()
+    let child = tsvz()
         .args(["-v", "serve"])
         .arg(&s)
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("TMPDIR", dir.path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let mut served = Served {
+        child,
+        stderr: dir.path().join("none"),
+    };
     let deadline = Instant::now() + Duration::from_secs(10);
     while connect(&s).is_none() {
         assert!(Instant::now() < deadline, "no handler");
         std::thread::sleep(Duration::from_millis(20));
     }
-    drop(child.stderr.take());
+    drop(served.child.stderr.take());
     for _ in 0..5 {
         assert_eq!(ask(&s, "len").lines, ["1"]);
     }
-    assert!(child.try_wait().unwrap().is_none(), "the handler died");
+    let died = served.child.try_wait().unwrap();
+    assert!(died.is_none(), "the handler died");
     let stop = run(dir.path(), &["stop", "s.tsvz"], b"");
     assert_eq!(stop.status.code(), Some(0));
-    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert_eq!(served.wait(), 0);
     assert!(!pointer::path_of(&s).exists());
 }
 
