@@ -151,6 +151,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1131, 2026-12-23, not the user's words. To undo, the user says: "a read must fail when a
   scrub was cut".
 
+### Behind a `scrub` of a large `.bz2` or `.xz` store beside a busy writer, other programs wait for the compression
+- Kind: deferred
+- What the operator sees: where a write overtook a `scrub`'s first read, other programs' writes wait until the store is read again,
+  compressed and rewritten: for 100 MB of text up to 7 s in `.bz2` and 15 s in `.xz` (0.2.10; `.gz` 4 s at 200 MB). 0.2.9 gave up instead,
+  with nothing written.
+- The way out: keep such a store in `.gz` or `.zst`, or scrub it when nobody writes.
+- Why: the file is compressed under its lock, on one core. Compressing before the lock is what lost the race in 0.2.9; its members could be
+  compressed side by side, for which xz's memory for each worker needs a look first.
+- Revisit when: 0.2.11.
+- Noted: 2026-12-24, found by the review of 0.2.10; a deferral, not asked.
+
 ### A loose scrub does not follow a TSVZ.py reader given a one-column header for a multi-column file
 - Kind: known limitation
 - What the operator sees: a TSVZ.py program that reads a multi-column loose file through a header of one cell (or
