@@ -18,6 +18,8 @@ Open work lives here and nowhere else (RULES, "Long work: the progress file"). E
 
 ### tsvz-rs 0.2.9 (after 0.2.8)
 - **A file copied over a served store at the moment a write lands can cost that write,** and an append gives up after three tries where files are renamed over the store all the time. In 0.2.6 to 0.2.8. State: not started. Where: `cut_torn_tail` and `append_batch` in src/write.rs: on an early end, look at the size again; nothing says why three tries. Entry: "A file copied over a served store at the moment a write lands can cost that write". From: 0.2.8's final review, 2026-12-23, a deferral, not asked.
+- **Rows shorter than a loose file's others are written as they are:** `tsvz set F.tsv x NEW` in a file of three columns; strict readers leave the row out and give the key's old one. TSVZ.py pads them from 5.24 on, in every writer, to what the file's first lines say. State: not started; read in the code, not run. From: TSVZ 5.24's build, 2026-12-23, not asked.
+- **A handler's `scrub` of a missing store answers `<path>: no such store`,** where the other requests say `no such store` alone, as the spec's 21.10.4 words it from TSVZ 5.24 on (a SHOULD: the conformance check warns). State: not started. From: TSVZ 5.24's final review, 2026-12-24, not asked.
 
 ### Standing rows
 - **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited: readers take no lock (TSVZ 5.3's read lock and gate), revisited when someone shares a file between tsvz-rs and another writer that rewrites it. The others there are known limitations, each with its approval.
