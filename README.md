@@ -84,8 +84,9 @@ among them), the command exits 1: it may or may not have been applied.
 `pop`, `popitem` and `setdefault` are one step, on the files, through a handler, and beside each
 other, also with TSVZ.py's `tsvz`, `TSVZClient` and `tsvz serve` from 5.22 on: no two `pop`s or
 `popitem`s are given the same row, and no two `setdefault`s both set a key. Not covered: a `TSVZed`'s
-or `TSVZedLite`'s own `pop`, `popitem` and `setdefault`, older versions, and a file system that does
-not pass locks on to other hosts. On the files every command reads the whole store: run many workers
+or `TSVZedLite`'s own `pop`, `popitem` and `setdefault`, older versions, a file system that does
+not pass locks on to other hosts, and an SMB mount of a Linux client, where a row can still be given
+twice and an append be lost. On the files every command reads the whole store: run many workers
 on a big one through `tsvz serve`. A loose file of one column is rewritten for each row taken: keep a
 queue in two.
 
@@ -170,8 +171,10 @@ running can take a row that another was given.
   TSVZ.py's `tsvz`, `TSVZClient` and `tsvz serve` from 5.22 on: no two `pop`s or `popitem`s are given
   the same row, and no two `setdefault`s both set a key. With 0.2.6, two workers on the files and two
   through a handler were given 569 of 7,500 rows twice. Not covered: a `TSVZed`'s or `TSVZedLite`'s own
-  `pop`, `popitem` and `setdefault` (take rows with a `TSVZClient`), older versions, and a file system
-  that does not pass locks on to other hosts. <!-- SMB mounts: here, once they were run. --> Through a
+  `pop`, `popitem` and `setdefault` (take rows with a `TSVZClient`), older versions, a file system
+  that does not pass locks on to other hosts, and an SMB mount of a Linux client (measured on RHEL 8's
+  4.18): there rows are given twice far less often than with 0.2.6, not never, an append can be lost, and
+  a `pop` beside other workers can fail with `Permission denied` more often than before; run it again. Through a
   handler, every other request, a `set` too, waits while a pop is written, also while that pop waits for
   another program's lock.
 - **A `pop` or `popitem` on the files deletes its row, then prints it**, as through a handler; 0.2.6
