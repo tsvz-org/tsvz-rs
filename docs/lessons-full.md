@@ -542,14 +542,14 @@ entries go last, in the same commit as the change:
   without that part's rows, and without a word.
 - What it costs: nothing for most file systems, whose listing says what each name is; one look for a link.
 - At the store's own name too: a directory `s.tsvz` beside `s.tsvz.1` failed every operation, and a `set` into a
-  FIFO `s.tsvz` exited 0 with its row in no file. There the path was taken for the store's before anyone asked what
-  stands at it. One function says it now, for every operation, before the path is opened.
+  FIFO `s.tsvz` with no numbered part exited 0 with its row in no file. There the path was taken for the store's before
+  anyone asked what stands at it. One function says it now, for every operation, before the path is opened.
 - Lesson: a name is not enough to take a thing for a store's: look at what it is, and let a look that fails keep it.
 
 ## 2026-12-23 A `set` looks at no file
 - Changed: a handler answers a `set`, `append` or `delete` from the state it holds. A `#_write_ack_#` or `#_member_size_#` that
-  another program writes straight to the file applies once a request that reads has come upon it, as in TSVZ.py, where the next
-  `set` obeyed it before. One set through the handler applies at once, as before.
+  another program writes straight to the file applies once a request that reads has come upon it, as in TSVZ.py; before, the next
+  `set` obeyed it. One set through the handler applies at once, as before.
 - Why we had to change: each `set` asked the system for every part's stamp, and since 0.2.7 a write of another program found so had
   all that was read of the store compared: with a row appended directly to a 100 MB store every 10 ms, one client made 200
   sets a second, where 0.2.6 made 24,000. And the first findings of two of 0.2.7's three review rounds were in that look: the

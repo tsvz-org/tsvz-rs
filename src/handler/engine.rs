@@ -5,9 +5,10 @@
 //! through `Store::refresh`, like any other writer's (§21.1.2). A request that reads waits until
 //! every queued write is written, then refreshes, so it sees every write acknowledged before it
 //! and every record committed to the files before it (§21.8.1), and what it answers is what a
-//! reader of the files returns (§21.8.5). A `set`, `append` or `delete` needs nothing of the files
-//! and looks at none ([`Engine::submit`]). Requests are serialized by one mutex; acknowledgements
-//! are waited for outside it.
+//! reader of the files returns (§21.8.5). A `set`, `append` or `delete` looks at none
+//! ([`Engine::submit`] says when it must), but a `delete` of a key that ends in whitespace reads
+//! first (§20.2.7). Requests are serialized by one mutex; acknowledgements are waited for outside
+//! it.
 
 use std::collections::HashMap;
 use std::fs::File;

@@ -28,11 +28,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   7.4, outside the targets, answering `EINVAL`; or a mount that refuses `flock` on macOS, answering `ENOTSUP`,
   `EOPNOTSUPP` or `EINVAL`; any other error fails the write, as in TSVZ.py), the lock is a classic POSIX lock, as
   TSVZ.py's own fallback (`lockf`) is, and the process loses it when any of its threads closes another descriptor of
-  that file. A `tsvz serve` that takes a write while another writer changes the store (its follow can close the
-  store's descriptor of the part while its writer thread appends a batch), or a program that reads a store in one
-  thread while it appends in another, can then lose the lock for a moment, and a TSVZ.py writer appending at that
-  moment can interleave with it, so a record could be lost. A single command (`tsvz set`, `scrub`) opens no other
-  descriptor of a file it holds locked.
+  that file. A program that reads a store in one thread while it appends in another can then lose the lock for a
+  moment, and a TSVZ.py writer appending at that moment can interleave with it, so a record could be lost. `tsvz serve`
+  reads only once its writer is done, and a single command (`tsvz set`, `scrub`) opens no other descriptor of a file it
+  holds locked.
 - Why: 0.1.x kept every descriptor of a locked file open until the lock was released (`tsvz::lock::Handle`, a
   process-wide table), because macOS took classic locks then. Once macOS takes `flock`, the table would guard only
   the cases above, for 278 code and 240 test lines (the net the removal took out: `src/` above each file's
@@ -78,7 +77,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   reach it (the entry above).
 - Why: each step would have to ask the server for the file's size and bytes again. 0.2.7 asks for the file's end under the
   lock, which ended most of it.
-- Revisit when: someone shares a store on such a mount. The compressed store's case is taken up in 0.2.8.
+- Revisit when: someone shares a store on such a mount. 0.2.8 mends one cause of the compressed store's case; its count
+  has not been taken again on a real mount.
 - Approved: chief's decision C1181, 2026-12-23, not the user's words. To undo, the user says: "make stores safe on SMB
   mounts". Asked for: no.
 

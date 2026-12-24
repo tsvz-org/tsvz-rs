@@ -354,8 +354,16 @@ impl Hold {
 /// How many times a store is read when an earlier part changes under the read.
 const READS: usize = 3;
 
+/// How much of what was appended is read and replayed at a time: a handler that was only written to
+/// has gigabytes to take in at its first read. Not less, as each piece asks for a compare of all that
+/// was read (0.2 s a GB) while another program goes on writing: this much is replayed in 0.09 to 0.6 s.
+const PIECE: u64 = 1 << 26;
+
 #[cfg(test)]
 thread_local! {
+    /// The piece this thread's looks take ([`PIECE`]), and the most a look held: for tests.
+    static PIECES: std::cell::Cell<u64> = const { std::cell::Cell::new(PIECE) };
+    static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many more reads this thread takes as torn: for tests.
     static TORN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many times this thread compared what was read of a part ([`begins_with`]): for tests.
@@ -1206,7 +1214,21 @@ impl Store {
             let same = self.follow.stamps.get(i).copied().flatten() == Some(stamp);
             if last && (!same || self.follow.racy) {
                 // (an append of its own moved the stamp: one that stands still is another program's)
-                return self.follow_append(stamp, !same && own == Some(stamp), locked);
+                let mut own = !same && own == Some(stamp);
+                let mut done = Refreshed::Unchanged;
+                // A piece at a time ([`PIECE`]), each a look that read less than the size says.
+                while let Some(step) = self.follow_append(stamp, own, locked)? {
+                    if step == Refreshed::Unchanged {
+                        return Ok(Some(done));
+                    }
+                    done = step;
+                    if self.last_look().is_some_and(|at| at.size >= stamp.size) {
+                        return Ok(Some(done));
+                    }
+                    // Nobody wrote since, while the stamp stands (one too young does not tell).
+                    own = !self.follow.racy;
+                }
+                return Ok(None);
             }
             if !same {
                 return Ok(None);
@@ -1245,9 +1267,9 @@ impl Store {
         Ok(self.last_look().is_some_and(|at| at.ino == meta.ino()))
     }
 
-    /// Replay what was appended to the last part, whose stamp is now `stamp`; None when it changed
-    /// some other way. `own`: only the reader's own appends came since the last look. `locked`: see
-    /// [`Store::catch_up`].
+    /// Replay what was appended to the last part, whose stamp is now `stamp`, or the first [`PIECE`] of
+    /// it; None when it changed some other way. `own`: only the reader's own appends came since the
+    /// last look. `locked`: see [`Store::catch_up`].
     fn follow_append(
         &mut self,
         stamp: Stamp,
@@ -1276,10 +1298,24 @@ impl Store {
         }
         let path = self.parts[last].path.clone();
         let io = |e: std::io::Error| Error::io(&path, e);
-        let mut data = Vec::new();
+        #[cfg(not(test))]
+        let piece = held as u64 + PIECE;
+        #[cfg(test)]
+        let piece = held as u64 + PIECES.with(|p| p.get());
+        let there = stamp.size.saturating_sub(offset).min(piece);
+        let mut data = Vec::with_capacity(there as usize + 1);
         let mut reader: &File = file;
         reader.seek(SeekFrom::Start(offset)).map_err(io)?;
-        reader.read_to_end(&mut data).map_err(io)?;
+        let mut first = Read::take(reader, piece);
+        first.read_to_end(&mut data).map_err(io)?;
+        if data.len() as u64 == piece {
+            match memchr::memrchr(b'\n', &data) {
+                Some(i) => data.truncate(i + 1), // whole lines: the next piece begins with the rest
+                None => _ = reader.read_to_end(&mut data).map_err(io)?, // (a line longer than that)
+            }
+        }
+        #[cfg(test)]
+        HELD.with(|h| h.set(h.get().max(data.len())));
         // Now, not before the rest was read, so that a rewrite during that read shows too. An
         // append by this process cuts an unfinished line, so one is always compared.
         let own = own && held == 0 && Stamp::of(&file.metadata().map_err(io)?) == stamp;
@@ -2500,7 +2536,9 @@ mod tests {
     fn a_rewrite_that_leaves_the_file_s_stamp_is_seen() {
         // Before Linux 6.13 the writes of up to 10 ms share one time: a stamp taken that soon after
         // a write does not say that no other followed it, nor does an own append that found it so.
-        // `looks`: at the file as it was opened, at an append followed, and again at that one.
+        // `looks`: at the file as it was opened, at an append followed (in two pieces), and again at
+        // that one.
+        PIECES.with(|p| p.set(4));
         for (looks, own) in (0..3).flat_map(|n| [(n, false), (n, true)]) {
             let dir = tempfile::tempdir().unwrap();
             let p = write(dir.path(), "s.tsvz", b"a\t1\nb\t1\n");
@@ -2508,7 +2546,7 @@ mod tests {
             let mut s = Store::open(&p, Options::default()).unwrap();
             for look in 0..looks {
                 if look == 0 {
-                    append(&p, b"c\t1\n");
+                    append(&p, b"c\t1\nd\t1\n");
                     drop(clock);
                     clock = parts::Stopped::after(&p, 1_000_000);
                 }
@@ -2536,6 +2574,7 @@ mod tests {
             assert_eq!(s.refresh().unwrap(), Refreshed::Unchanged);
             assert_eq!(COMPARED.with(|n| n.get()), compared);
         }
+        PIECES.with(|p| p.set(PIECE));
     }
 
     #[test]
@@ -2784,6 +2823,7 @@ mod tests {
                     }
                 }
                 s.follow.own = own.filter(|_| owns);
+                PIECES.with(|p| p.set([7, 20, PIECE][(round + step as usize) % 3]));
                 let compared = COMPARED.with(|n| n.get());
                 let did = s.refresh().unwrap();
                 let compared = COMPARED.with(|n| n.get()) > compared;
@@ -2798,7 +2838,38 @@ mod tests {
                 assert_eq!(known(&s), known(&fresh), "{at}");
             }
         }
+        PIECES.with(|p| p.set(PIECE));
         assert!(unmoved > 500, "own appends followed uncompared: {unmoved}");
+    }
+
+    #[test]
+    fn what_came_since_the_last_look_is_held_a_piece_at_a_time() {
+        // All of it was held at once: a handler that was only written to took a gigabyte of memory
+        // for a gigabyte of rows at its first read, though they were of fifty keys.
+        let dir = tempfile::tempdir().unwrap();
+        for own in [false, true] {
+            let p = write(dir.path(), "s.tsvz", b"a\t1\n");
+            let _late = parts::RunAhead::by(5); // (no look comes right after a write)
+            let mut s = Store::open(&p, Options::default()).unwrap();
+            let rows_: String = (0..1000).map(|i| format!("k{}\t{i}\n", i % 50)).collect();
+            append(&p, &[rows_.as_bytes(), b"a\ntorn"].concat());
+            s.follow.own = own.then(|| Stamp::of(&fs::metadata(&p).unwrap()));
+            PIECES.with(|p| p.set(100));
+            HELD.with(|h| h.set(0));
+            let compared = COMPARED.with(|n| n.get());
+            let did = s.refresh().unwrap();
+            PIECES.with(|p| p.set(PIECE));
+            assert_eq!(did, Refreshed::Followed);
+            let held = HELD.with(|h| h.get());
+            assert!((1..=100).contains(&held), "{own}: {held}");
+            // Nobody wrote meanwhile: what was read before is compared once, not at each piece.
+            let compared = COMPARED.with(|n| n.get()) - compared;
+            assert_eq!(compared, usize::from(!own));
+            let fresh = Store::open(&p, Options::default()).unwrap();
+            assert_eq!(rows(&s), rows(&fresh));
+            assert_eq!((s.len(), &s.follow.tail[..]), (50, &b"torn"[..]));
+            assert_eq!(s.refresh().unwrap(), Refreshed::Unchanged);
+        }
     }
 
     #[test]
