@@ -561,3 +561,49 @@ entries go last, in the same commit as the change:
   it holds no state (the store was missing at the last read), as an empty state would relax a store that says `disk`.
 - Lesson: a request that needs nothing of a shared thing asks nothing of it: to have an advisory value exact at every request is
   paid by every request, and each guard that makes the look cheaper is a state that can be wrong.
+
+## 2026-12-24 Every request words a missing store alike
+- Changed: a handler's `scrub` of a store without a part answers `no such store`, as its other requests do and as the
+  specification's §21.10.4 says since TSVZ 5.24. It answered `<path>: no such store`, and so did a `pop` whose store went away
+  while it was made.
+- Why we had to change: a client tells a missing store from one that could not be read by these words, and nothing else.
+- Original design was wrong because: each request that expected a missing store turned the error into the words by itself. The two
+  that passed another part's error on did not.
+- Lesson: an answer that programs go by is worded in the one place that makes every answer, not by each request that expects to
+  give it.
+
+## 2026-12-24 An append looks twice at an end that is no line's end
+- Changed: where a part that is not compressed does not end with a newline, or ends before the size it was said to have, an
+  append lets go of it, looks again after 10 ms, and takes the end as it is only where it is still the same: then it cuts it (in a
+  store), ends it (in a loose file), or, where the size still promises more than can be read, refuses the write. And it looks the
+  active part up again for as long as other programs put files in its place, where it gave up after three times.
+- Why we had to change: `cp new.tsvz s.tsvz` over a served store. A batch whose file the copy cut between two looks was refused, in
+  200 of 200 forced rounds. Worse, and not known before: a batch that came in the middle of the copy took the copy's last bytes for
+  what a killed writer had left, and cut them off, and the copy went on behind the gap. Beside one client that set without a pause, 82
+  of 200 copies of 100 KB and 193 of 200 of 5 MB lacked rows afterwards. None did in the same runs with the change, and 1 of some 2,400
+  in all, a copy of 50 MB that stood still for longer than the 10 ms.
+- Original design was wrong because: one look at a file cannot tell what a dead writer left from what a live one is writing. And
+  nothing said why three times.
+- What does not do: to look again at once. The batch then lands in the middle of the copy that made the second look necessary, and the
+  copy goes on over it: 161 of 200 forced writes to a store of 5 MB were answered and gone, where each had been refused before.
+- What ends the turns without a count: past the second look, another turn follows only a change that another program made since the
+  last one. A program that goes on ending the file within a line holds an append for as long as it does, as one that kept the lock
+  would. What stays as it is does not change, so it has to be known for an answer: a link that leads nowhere, and the same end twice
+  (an SMB mount can go on with an old size for as long as the file is open).
+- Lesson: before you cut off or give up on what looks left behind, look twice with some time between; a second try at once lands in the
+  middle of what made it necessary. A loop that only others can prolong needs no count, but every state that lasts needs an answer.
+
+## 2026-12-24 A loose row is as wide as its file says
+- Changed: a row that holds a value and has fewer cells than a loose file's first keyed line is written with empty cells to that
+  line's count, by every append (`set`, `append`, `setdefault`, a row put back, `Writer::append` and `append_payload`), as TSVZ.py 5.24's
+  writers write it. The append looks at the file's first lines under the lock it writes under, through the locked file.
+- Why we had to change: `tsvz set F.tsv x NEW` in a file of three columns wrote two cells, and TSVZ.py's strict readers left the line
+  out and gave the old row of `x`.
+- Original design was wrong because: tsvz-rs's reader pads what it reads, so none of its own reads showed the short line, and the
+  test against TSVZ.py's reads asked its command line, which pads as well.
+- What it costs: under 1 µs an append (plain, `.gz`, `.xz`), and the first block of a `.zst` (0.08 ms) or a `.bz2` (2 ms). The first page
+  is 256 bytes: with 4 KiB, a `.xz` took 0.4 ms more, for text that nobody asked for. A batch for a compressed loose file is
+  compressed under the lock now, as TSVZ.py does it, and others wait for that; the guess before the lock whether the batch needs a
+  newline first is gone for it.
+- Lesson: that your own reader reads back what you wrote proves nothing about a file that others read: read it back with the
+  strictest reader that any of its other owners has.

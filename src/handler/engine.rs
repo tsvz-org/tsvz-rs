@@ -624,9 +624,13 @@ impl Engine {
         }
     }
 
-    /// Build a response from a result and the warnings raised for it.
+    /// Build a response from a result and the warnings raised for it. A store without a part has words
+    /// of its own, by which a client tells it from any other failure (§21.10.4).
     fn answer(result: Result<Response, Error>, said: Vec<String>) -> Response {
-        let mut response = result.unwrap_or_else(|e| Response::failed(1, e.to_string()));
+        let mut response = result.unwrap_or_else(|e| match e {
+            Error::Missing(_) => Response::failed(1, NO_STORE),
+            e => Response::failed(1, e.to_string()),
+        });
         response.diagnostics = said;
         response
     }
@@ -776,9 +780,9 @@ impl Engine {
             };
             st.store = None;
             self.fresh(st)?;
-            Ok(match outcome {
-                Ok(Outcome::Written | Outcome::Unchanged) => Response::status(0),
-                Ok(Outcome::Partial { backup }) => {
+            Ok(match outcome? {
+                Outcome::Written | Outcome::Unchanged => Response::status(0),
+                Outcome::Partial { backup } => {
                     let kept = backup
                         .map(|b| format!("; its original bytes are in {}", b.display()))
                         .unwrap_or_default();
@@ -787,7 +791,6 @@ impl Engine {
                         format!("the read stopped at damaged data; rewrote what was read{kept}"),
                     )
                 }
-                Err(e) => Response::failed(1, e.to_string()),
             })
         });
         Engine::answer(result, said)
@@ -801,11 +804,7 @@ impl Engine {
                 verify: true,
                 ..Engine::options(&st.said, &self.log)
             };
-            let store = match Store::open(&self.path, options) {
-                Ok(store) => store,
-                Err(Error::Missing(_)) => return Ok(Response::failed(1, NO_STORE)),
-                Err(e) => return Err(e),
-            };
+            let store = Store::open(&self.path, options)?;
             let mut out = Lines::default();
             let status = ops::verify(&store, &mut out)?;
             let message = if store.incomplete() { INCOMPLETE } else { "" };
@@ -823,14 +822,11 @@ impl Engine {
         let (result, said) = self.locked(false, |_| {
             self.batcher.barrier();
             let mut out = Lines::default();
-            match ops::parts(&self.path, &mut out) {
-                Ok(status) => Ok(Response {
-                    lines: out.0,
-                    ..Response::status(status)
-                }),
-                Err(Error::Missing(_)) => Ok(Response::failed(1, NO_STORE)),
-                Err(e) => Err(e),
-            }
+            let status = ops::parts(&self.path, &mut out)?;
+            Ok(Response {
+                lines: out.0,
+                ..Response::status(status)
+            })
         });
         Engine::answer(result, said)
     }
@@ -1043,8 +1039,19 @@ mod tests {
         assert_eq!(fs::read(&p).unwrap(), b"");
         assert_eq!(ask(&e, "len").lines, ["0"]);
         fs::remove_file(&p).unwrap();
-        let r = ask(&e, "len");
-        assert_eq!((r.status, r.message.as_str()), (1, "no such store"));
+        // Every request that needs the store says so in the same words, by which a client tells a
+        // missing store from one that could not be read (§21.10.4).
+        for line in [
+            "read", "get\tk", "has\tk", "keys", "len", "pop\tk", "popitem", "verify", "parts",
+            "scrub",
+        ] {
+            let r = ask(&e, line);
+            assert_eq!(
+                (r.status, r.message.as_str()),
+                (1, "no such store"),
+                "{line}"
+            );
+        }
         assert_eq!(ask(&e, "--x-written\tset\tk\tv,w").status, 0);
         // The protocol is TAB-delimited whatever the store's variant (§21.4.2).
         assert_eq!(ask(&e, "read").lines, ["k\tv,w"]);

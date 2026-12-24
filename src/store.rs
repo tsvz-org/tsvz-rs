@@ -13,6 +13,7 @@ use hashbrown::HashMap;
 use crate::codec::{self, Item};
 use crate::escape;
 use crate::frame::{Framer, Line};
+use crate::loose;
 use crate::name::{self, Codec, Format};
 use crate::parts::{self, Stamp};
 use crate::replay::{
@@ -383,7 +384,7 @@ pub enum Refreshed {
     Reloaded,
 }
 
-fn unsupported(part: &parts::Part) -> Error {
+pub(crate) fn unsupported(part: &parts::Part) -> Error {
     Error::UnsupportedCodec {
         path: part.path.clone(),
         codec: part.codec.map_or("", Codec::name),
@@ -446,24 +447,40 @@ impl SnapshotLines {
     }
 }
 
-/// The lines at the start of a compressed part, decoded a page at a time from `reader`, member
-/// after member (a line can span members; gzip's zero padding between them is skipped), and
-/// given to `on_line` as they come out, until it returns false, the part ends or a data error
-/// stops it. What a page decodes before an error is dropped with it. The output is used before
-/// its member's check, so what it says is only a first look.
-fn first_lines(codec: Codec, reader: &mut impl Read, on_line: &mut dyn FnMut(&Line<'_>) -> bool) {
-    let mut decoder = codec::Decoder::new(codec);
-    // A member ended: what follows begins another. A gzip part may begin with zero padding, which
-    // `codec::read_items` skips before its first member too.
-    let mut between = codec == Codec::Gzip;
+/// The lines at the start of a part, read from `reader` a page at a time, the first of `first` bytes
+/// and each twice as long as the one before, and given to `on_line` as they come, until it returns
+/// false, the part ends or a data error stops it; a compressed one's decoded member after member (a
+/// line can span members; gzip's zero padding between them is skipped). What a page decodes before an
+/// error is dropped with it. The output is used before its member's check, so what it says is only a
+/// first look. The framer, for a last line that no newline ends.
+fn first_lines(
+    codec: Option<Codec>,
+    reader: &mut impl Read,
+    first: usize,
+    on_line: &mut dyn FnMut(&Line<'_>) -> bool,
+) -> std::io::Result<Framer> {
+    // (one is made where a member begins)
+    let mut decoder = codec::Decoder::Unsupported;
+    let mut between = true;
     let mut framer = Framer::new();
-    let (mut page, mut out) = (vec![0u8; SNAPSHOT_HINT], Vec::new());
+    let (mut page, mut out) = (Vec::new(), Vec::new());
+    let mut next = first;
     loop {
+        page.resize(next, 0);
         let n = match reader.read(&mut page) {
-            Ok(n) if n > 0 => n,
-            _ => return,
+            Ok(0) => return Ok(framer),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         };
+        next = (2 * next).min(1 << 16); // (no longer than what a decoder gives at a time)
         let mut input = &page[..n];
+        let Some(codec) = codec else {
+            if !framer.push(input, on_line) {
+                return Ok(framer);
+            }
+            continue;
+        };
         // The last step filled its room: the decoder may have output still to give.
         let mut pending = false;
         while !input.is_empty() || pending {
@@ -483,10 +500,10 @@ fn first_lines(codec: Codec, reader: &mut impl Read, on_line: &mut dyn FnMut(&Li
             // compresses.
             let room = DEFAULT_MEMBER_SIZE as usize;
             let Ok((used, ended)) = decoder.feed_upto(input, &mut out, room) else {
-                return;
+                return Ok(framer);
             };
             if !framer.push(&out, on_line) {
-                return;
+                return Ok(framer);
             }
             pending = !ended && out.len() >= room;
             if ended {
@@ -502,43 +519,65 @@ fn first_lines(codec: Codec, reader: &mut impl Read, on_line: &mut dyn FnMut(&Li
     }
 }
 
+/// The first page that a loose file's first keyed line is looked for in: 256 bytes hold a header and a
+/// row, and of a compressed file they are 1 to 2 KB of text. Every append decodes them, so more would be
+/// paid for each time (with a first page of 4 KiB, one to a `.xz` took 0.6 ms, and 0.17 without the
+/// look).
+const COUNT_HINT: usize = 1 << 8;
+
+/// How many cells the first keyed line has, its key's included, of the loose file `file`, open to be
+/// read: what a reader counts its columns by. None where its first `size` bytes hold no keyed line.
+/// It reads them no further than that line, a compressed file's as they decode ([`first_lines`]): an
+/// append asks this under its lock, and does not wait until a member of 100 MB has passed its
+/// check. It opens nothing, so a classic lock stays (docs/limitations.md).
+pub(crate) fn first_count(
+    mut file: &File,
+    size: u64,
+    codec: Option<Codec>,
+    d: u8,
+) -> std::io::Result<Option<usize>> {
+    // (a byte-order mark, which the framer takes off, is part of line 1 to a reader of a loose file)
+    let count = |raw: &[u8], mark: bool| match mark {
+        true => loose::count(&["\u{feff}".as_bytes(), raw].concat(), d),
+        false => loose::count(raw, d),
+    };
+    if size == 0 {
+        return Ok(None); // (nor has a terminal, `s.tsv -> /dev/tty`, a start to seek to)
+    }
+    let mut cells = None;
+    file.seek(SeekFrom::Start(0))?;
+    let framer = first_lines(codec, &mut file.take(size), COUNT_HINT, &mut |l| {
+        cells = count(l.raw, l.bom);
+        cells.is_none()
+    })?;
+    Ok(cells.or_else(|| count(framer.tail(), framer.tail_after_bom())))
+}
+
 /// Whether the first lines of `part` look like a snapshot part's (§19.10.1): its first committed
 /// line, or its second after a comment, is `#_snapshot_#` without a value. Only the start of the
 /// part is read, a page at a time, until those lines say yes or no (a compressed one's before its
 /// member's check, and as far as the first block of a bzip2 one: up to 900 kB of text). A look
-/// only chooses where a read begins: the read of that part confirms it (`Store::marked`).
+/// only chooses where a read begins: the read of that part confirms it (`Store::marked`), and says
+/// what keeps this one from reading it.
 fn looks_marked(part: &parts::Part, format: Format) -> bool {
     let Ok(file) = File::open(&part.path) else {
         return false;
     };
-    let mut reader: &File = &file;
-    let mut lines = SnapshotLines::new(format.delimiter);
-    match part.codec {
-        Some(c) if !c.supported() => return false,
-        Some(c) => first_lines(c, &mut reader, &mut |l| lines.line(l)),
-        None => {
-            let mut framer = Framer::new();
-            // A snapshot part's marker follows at most one comment, a long one read on.
-            let mut buf = vec![0u8; SNAPSHOT_HINT];
-            let mut first = true;
-            loop {
-                let n = match reader.read(&mut buf) {
-                    Ok(n) if n > 0 => n,
-                    _ => break,
-                };
-                if std::mem::take(&mut first) {
-                    // A first line that is not a comment settles it before it is read whole.
-                    let start = buf[..n].strip_prefix(b"\xef\xbb\xbf").unwrap_or(&buf[..n]);
-                    if start.first().is_some_and(|&b| b != b'#') {
-                        return false;
-                    }
-                }
-                if !framer.push(&buf[..n], &mut |l| lines.line(l)) {
-                    break;
-                }
-            }
+    if part.codec.is_none() {
+        // A first line that is not a comment settles it before it is read whole. (A snapshot part's
+        // marker follows at most one comment, a long one read on.)
+        let mut start = [0u8; 4];
+        let n = file.read_at(&mut start, 0).unwrap_or(0);
+        let start = &start[..n];
+        let start = start.strip_prefix(b"\xef\xbb\xbf").unwrap_or(start);
+        if start.first().is_some_and(|&b| b != b'#') {
+            return false;
         }
     }
+    let mut lines = SnapshotLines::new(format.delimiter);
+    let _ = first_lines(part.codec, &mut &file, SNAPSHOT_HINT, &mut |l| {
+        lines.line(l)
+    });
     lines.verdict == Some(true)
 }
 
@@ -2162,7 +2201,8 @@ mod tests {
                     read: 0,
                 };
                 let mut lines = SnapshotLines::new(b'\t');
-                first_lines(codec, &mut reader, &mut |l| lines.line(l));
+                let mut on_line = |l: &Line<'_>| lines.line(l);
+                first_lines(Some(codec), &mut reader, SNAPSHOT_HINT, &mut on_line).unwrap();
                 (lines.verdict, reader.read, member.len())
             };
             // A first line that is not a comment, or a second that is not the marker, and the

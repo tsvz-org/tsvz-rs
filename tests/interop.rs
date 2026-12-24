@@ -554,6 +554,67 @@ fn loose_rows_are_padded_to_the_width_of_the_first_keyed_line() {
 }
 
 #[test]
+fn a_loose_row_a_command_writes_is_read_by_tsvz_pys_strict_reader() {
+    let py = need_tsvz_py!();
+    let dir = tempfile::tempdir().unwrap();
+    // A strict reader leaves out a row of fewer cells than the first keyed line, and goes on giving
+    // the key's old one: each command pads its row to that line's count.
+    for (name, text, args, stdin, row) in [
+        (
+            "a.tsv",
+            "id\tv\tw\nx\t1\t2\n",
+            &["set", "x", "NEW"][..],
+            "",
+            "x\tNEW\t",
+        ),
+        (
+            "b.tsv",
+            "x\t1\t2\n",
+            &["append", "x", "NEW"],
+            "",
+            "x\tNEW\t",
+        ),
+        (
+            "c.tsv",
+            "#h\nx\t1\t2\n",
+            &["set", "-"],
+            "y\t1\nx\tNEW\n",
+            "x\tNEW\t",
+        ),
+        (
+            "d.csv",
+            "a,1,2,3\n",
+            &["setdefault", "x", "NEW"],
+            "",
+            "x,NEW,,",
+        ),
+        ("e.tsv", "a\t1\t2", &["set", "x", "NEW"], "", "x\tNEW\t"),
+        (
+            "f.tsv",
+            "#_defaults_#\t\tQ\nx\t1\t2\n",
+            &["set", "x", "NEW"],
+            "",
+            "x\tNEW\tQ",
+        ),
+        ("g.tsv", "", &["set", "-"], "x\t1\t2\nx\tNEW\n", "x\tNEW\t"),
+    ] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, text).unwrap();
+        let file = file.to_str().unwrap();
+        let mut all = vec![args[0], file];
+        all.extend_from_slice(&args[1..]);
+        assert!(rust(&all, stdin.as_bytes()).status.success(), "{name}");
+        for how in [&["--x-strict"][..], &[]] {
+            let mut read = how.to_vec();
+            read.extend(["get", file, "x"]);
+            let got = python(&py, &read, b"");
+            let got = String::from_utf8_lossy(&got.stdout).into_owned();
+            assert_eq!(got, format!("{row}\n"), "{name} {how:?}");
+        }
+    }
+}
+
+#[test]
 fn a_loose_scrub_changes_nothing_tsvz_py_reads() {
     let py = need_tsvz_py!();
     let dir = tempfile::tempdir().unwrap();

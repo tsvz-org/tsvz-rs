@@ -447,9 +447,10 @@ fn loose_files_are_read_as_tsvz_py_reads_them() {
         records(dir, &["get", "f.tsv", "zz"]),
         (3, String::new(), String::new())
     );
-    // A write ends the unterminated last line first, as TSVZ.py's does.
+    // A write ends the unterminated last line first, and its row is as wide as the first keyed line,
+    // as TSVZ.py's are.
     assert_eq!(records(dir, &["set", "f.tsv", "n", "7"]).0, 0);
-    assert!(file(dir, "f.tsv").ends_with("last\t5\nn\t7\n"));
+    assert!(file(dir, "f.tsv").ends_with("last\t5\nn\t7\t\n"));
     assert_eq!(
         records(dir, &["get", "f.tsv", "last", "n"]).1,
         "last\t5\tQ\nn\t7\tQ\n"
@@ -2068,9 +2069,16 @@ fn a_multi_part_clear_is_synced_before_it_answers() {
 #[test]
 fn a_write_that_fails_part_way_leaves_nothing_of_its_batch() {
     // A batch answered as failed must not be partly in the file: a refused bulk set would
-    // leave some of its rows, and a pop whose batch failed would lose its row.
+    // leave some of its rows, and a pop whose batch failed would lose its row. Behind a torn end too,
+    // which it has cut off by then.
+    for text in ["k\tv\n", "k\tv\ntorn"] {
+        a_write_fails_part_way(text);
+    }
+}
+
+fn a_write_fails_part_way(text: &str) {
     use std::os::unix::process::CommandExt;
-    let dir = store("k\tv\n");
+    let dir = store(text);
     let mut input = String::new();
     for i in 0..100 {
         input.push_str(&format!("r{i}\t{}\n", "x".repeat(20)));

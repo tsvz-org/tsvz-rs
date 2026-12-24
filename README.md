@@ -42,10 +42,10 @@ with only `a` in the file they name no row (TSVZ.py's `get` reaches `a`:
 [docs/silent-choices.md](docs/silent-choices.md)); a blank at its end goes. Writes encode cells as
 TSVZ.py's do, and refuse a line that would not read back as its cells (a key such as `#tag`,
 a cell holding `</sep/>`), saying why; a `delete` of a key no row can have writes nothing and is
-no failure. An append ends an unterminated last line first, in a
-compressed file too (TSVZ.py's joins the compressed one's). A rewrite writes each
-line it keeps as the file has it, but for three things: the key a one-column `delete` puts where the
-line that set the column count went, and the empty line 1 and blank `#_defaults_#` line a `clear`
+no failure. A row that holds a value and has fewer cells than the file's first row gets empty ones to as
+many, as from TSVZ.py 5.24. An append ends an unterminated last line first, in a compressed file too
+(TSVZ.py's joins the compressed one's). A rewrite writes each line it keeps as the file has it, but for
+three things: the key a one-column `delete` puts where the line that set the column count went, and the empty line 1 and blank `#_defaults_#` line a `clear`
 may write before the defaults it keeps. `scrub` keeps the lines a read of the whole file depends on, for both
 command lines and for TSVZ.py's library reads that take their column count and defaults from the file, strict
 or not, given no header or one, but one that counts one column where the command line counts more (a key's
@@ -137,6 +137,34 @@ against TSVZ.py on random stores, with and without its handler. Rust and Python 
 share a store: their file locks exclude each other. Where the specification leaves a choice open,
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
+
+## Upgrading to 0.2.9 from 0.2.8
+
+Stores and the handler protocol need nothing, nor does the library's documented API. Restart a running
+`tsvz serve` after upgrading.
+
+- **A short row written to a loose file gets empty cells up to the count of the file's first row** (a
+  header, a `#_defaults_#` line; comment lines do not count), as from TSVZ.py 5.24: in a file of three
+  columns `tsvz set F.tsv x NEW` writes `x<TAB>NEW<TAB>`, as do `append`, `setdefault` and a Rust `Writer`.
+  0.2.8 wrote `x<TAB>NEW`, which TSVZ.py's strict readers (`readTabularFile()` by default, a `TSVZedLite`,
+  `--x-strict`) leave out, giving the key's old row. Short rows already in a file stay: set them again. An
+  append to a loose `.zst` file takes 0.08 ms longer, to a loose `.bz2` one 2 ms.
+- **A write hardly ever cuts lines out of a local `cp new.tsvz s.tsvz` under way** over a store that is not
+  compressed (in 1 of some 2,400 copies), and no longer fails beside it (`failed to fill whole buffer`): it
+  waits until the file ends where a line does, or has not changed for 10 ms. A copy that comes slower, as
+  over a network, can still lose lines, and
+  a write made before a copy is done can still be answered and then gone. So copy the new file beside the
+  store, give it the store's owner and mode, then `mv` it into place (the commands:
+  [docs/limitations.md](docs/limitations.md)). If you have copied over a store that programs were writing
+  to, compare it with its source.
+- **Beside a program that appends to the store directly and without a pause**, in blocks that end within a
+  line, a write waits too, and a server's reads and its stop with it: 0.2 s in the median for lines of 50
+  bytes, about 2 s for lines of 1,000. Where that program pauses for longer than 10 ms, a write breaks the
+  line it is at, as before.
+- **A `set` or `append` goes on for as long as other programs move files into the store's place** (`mv new
+  s.tsvz`); it gave up after three tries (`the active part kept changing`).
+- `tsvz scrub` of a missing store through a handler says `no such store` without the path before it, as
+  the other requests do (§21.10.4 of the specification since TSVZ 5.24).
 
 ## Upgrading to 0.2.8 from 0.2.7
 
