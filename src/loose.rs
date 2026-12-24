@@ -249,6 +249,48 @@ impl<'l> Split<'l> {
     }
 }
 
+/// How many cells the line `raw` has, its key's included; None for a line read as nothing.
+pub(crate) fn count(raw: &[u8], d: u8) -> Option<usize> {
+    let (text, terminated) = text_of(raw);
+    split(&text, d, terminated).map(|line| line.count())
+}
+
+/// `rows`, encoded lines that each end in `\n`, as they are written to a file whose first keyed line
+/// has as many cells as `first` says; where it says None, no line of the file is keyed, and the first
+/// of `rows` that is will be that line. A row that holds a value and has fewer cells gets empty ones to
+/// as many, as TSVZ.py 5.24 writes it: a strict reader leaves a shorter row out, and goes on giving the
+/// key's old one. A wider row is whole, and a line that holds no value is as it was: a deletion, or a
+/// row in a file of one column. `first` is asked only where a row holds a value.
+pub(crate) fn as_wide<E>(
+    rows: &[u8],
+    d: u8,
+    first: impl FnOnce() -> Result<Option<usize>, E>,
+) -> Result<Cow<'_, [u8]>, E> {
+    let lines = || rows.split_inclusive(|&b| b == b'\n');
+    // The cells of a line that holds a value.
+    let held = |raw: &[u8]| {
+        let (text, terminated) = text_of(raw);
+        let line = split(&text, d, terminated)?;
+        (!line.valueless()).then(|| line.count())
+    };
+    if !lines().any(|raw| held(raw).is_some()) {
+        return Ok(Cow::Borrowed(rows));
+    }
+    let width = match first()? {
+        Some(cells) => cells,
+        None => lines().find_map(|raw| count(raw, d)).unwrap_or(0),
+    };
+    let mut out = Vec::with_capacity(rows.len() + 16);
+    for raw in lines() {
+        let missing = held(raw).map_or(0, |cells| width.saturating_sub(cells));
+        let end = raw.len() - usize::from(raw.ends_with(b"\n"));
+        out.extend_from_slice(&raw[..end]);
+        out.extend(std::iter::repeat_n(d, missing));
+        out.extend_from_slice(&raw[end..]);
+    }
+    Ok(Cow::Owned(out))
+}
+
 /// Whether a line's cells after its key are none or all empty: a deletion, a reset of the
 /// defaults, or, in a one-column file, a row.
 pub(crate) fn valueless(cells: &[Cow<'_, str>]) -> bool {

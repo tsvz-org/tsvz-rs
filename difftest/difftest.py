@@ -19,7 +19,8 @@ a row, rows narrower and wider than the column count, keys alone, `#_defaults_#`
 value (narrower ones too) and resets. tsvz-rs reads them by TSVZ.py's rules (§20.2.4 leaves the
 data semantics to the implementation), so the reads must agree byte for byte; then a copy is
 changed by tsvz-rs (a `delete` of a key it holds, a `set` of a new one) and TSVZ.py must read the
-copy as the original with that change, as tsvz-rs reads it. With --scrub as well, the copy is
+copy as the original with that change, as tsvz-rs reads it; its strict library read must read a `set`
+as TSVZ.py's own, which must leave the same bytes in a plain file. With --scrub as well, the copy is
 scrubbed instead, and TSVZ.py's library reads, loaded in this process, must read it as the
 original too (strict or not, given no header or the header line 1 holds, or lenient given
 another), as must TSVZ.py's command line given line 1 for its `--x-header`. A reader given a
@@ -415,7 +416,8 @@ def changed_reads(rust, python, store, delimiter, directory, how, library=None):
     """Problems where a copy of a loose file that tsvz-rs changed by `how` (a delete of a key it
     holds, a set of a new one, a scrub) is read otherwise by TSVZ.py than the original with that
     change, or otherwise by the two tools; for a scrub, also by TSVZ.py's library reads
-    (`library`, TSVZ.py loaded as a module)."""
+    (`library`, TSVZ.py loaded as a module), and for a set by its strict one, against TSVZ.py's own
+    set, which must leave a plain file with the same bytes."""
     copy = directory + '-changed'
     shutil.copytree(directory, copy)
     try:
@@ -458,6 +460,7 @@ def changed_reads(rust, python, store, delimiter, directory, how, library=None):
                               stderr=subprocess.PIPE, timeout=60)
         if done.returncode != 0:
             return ['  %s: tsvz-rs exit %d: %s' % (' '.join(op), done.returncode, done.stderr[-300:])]
+        problems = []
         if want is None:
             mine = directory + '-theirs'
             shutil.copytree(directory, mine)
@@ -472,9 +475,19 @@ def changed_reads(rust, python, store, delimiter, directory, how, library=None):
                 subprocess.run(python + ['-q', 'set', theirs, 'new', 'v'], stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, timeout=60)
                 want = [line for line in ask(python, theirs, ['read'])[1].split(b'\n') if line]
+                # A strict reader leaves out a row narrower than the first keyed line, without a word in the
+                # rows: the row must be as wide as TSVZ.py's own set writes it.
+                strict = [library_read(library, path, delimiter, True, '') for path in (changed, theirs)]
+                if strict[0] != strict[1]:
+                    problems.append('  %s, then TSVZ.py library read (strict): %r\n    after its own set %r' % (
+                        ' '.join(op), strict[0][-5:], strict[1][-5:]))
+                if not compressed:
+                    with open(changed, 'rb') as f, open(theirs, 'rb') as g:
+                        ends = f.read()[-80:], g.read()[-80:]
+                    if ends[0] != ends[1]:
+                        problems.append('  %s: tsvz-rs left %r\n    TSVZ.py %r' % (' '.join(op), ends[0], ends[1]))
             finally:
                 shutil.rmtree(mine, ignore_errors=True)
-        problems = []
         python_after = ask(python, changed, ['read'])
         got = [line for line in python_after[1].split(b'\n') if line]
         if got != want:
@@ -637,7 +650,7 @@ def main():
     if args.handler:
         python.append('--x-direct')  # the files, not the handler that serves them
     keep = args.keep or None
-    library = load_library(args.tsvz) if args.loose and args.scrub else None
+    library = load_library(args.tsvz) if args.loose else None
     failed = 0
     refused = {}
     ops = [['read'], ['len'], ['keys'], ['verify'], ['parts'], ['get', 'a', 'zz', 'tr  ', '#x', ' sp'],

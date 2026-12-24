@@ -590,3 +590,17 @@ entries go last, in the same commit as the change:
   end twice (an SMB mount can go on with an old size for as long as the file is open).
 - Lesson: before you cut off or give up on what looks left behind, look twice with some time between; a second try at once lands in the
   middle of what made it necessary. A loop that only others can prolong needs no count, but every state that lasts needs an answer.
+
+## 2026-12-24 A loose row is as wide as its file says
+- Changed: a row that holds a value and has fewer cells than a loose file's first keyed line is written with empty cells to that
+  line's count, by every append (`set`, `append`, `setdefault`, a row put back, `Writer::append` and `append_payload`), as TSVZ.py 5.24's
+  writers write it. The append looks at the file's first lines under the lock it writes under, through the locked file.
+- Why we had to change: `tsvz set F.tsv x NEW` in a file of three columns wrote two cells, and TSVZ.py's strict readers left the line
+  out and gave the old row of `x`.
+- Original design was wrong because: tsvz-rs's reader pads what it reads, so none of its own reads showed the short line, and the
+  test against TSVZ.py's reads asked its command line, which pads as well.
+- What it costs: about 1 µs an append (plain, `.gz`, `.zst`), and the first block of a `.bz2`. A batch for a compressed loose file is
+  compressed under the lock now, as TSVZ.py does it, where others wait for it; what goes for it is the guess before the lock whether
+  the batch needs a newline first.
+- Lesson: that your own reader reads back what you wrote proves nothing about a file that others read: read it back with the
+  strictest reader that any of its other owners has.

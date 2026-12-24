@@ -10,7 +10,8 @@ use std::time::Duration;
 use crate::escape::{self, is_marker_key};
 use crate::name::{self, Format};
 use crate::replay::DEFAULT_MEMBER_SIZE;
-use crate::{Error, WarnFn, Warning, codec, lock, parts};
+use crate::store::{first_count, unsupported};
+use crate::{Error, WarnFn, Warning, codec, lock, loose, parts};
 
 /// A record to append.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -244,27 +245,21 @@ pub(crate) struct Batch<'a> {
     pub fsync: bool,
 }
 
-impl Batch<'_> {
-    /// The batch as `part` stores it; with `lead`, after a newline.
-    fn stored(&self, lead: bool, part: &parts::Part) -> Result<Cow<'_, [u8]>, Error> {
-        let text: Cow<[u8]> = if lead {
-            [&b"\n"[..], &self.payload].concat().into()
-        } else {
-            Cow::Borrowed(&self.payload)
-        };
-        let Some(codec) = part.codec else {
-            return Ok(text);
-        };
-        let size = usize::try_from(self.member_size)
-            .unwrap_or(usize::MAX)
-            .max(1);
-        codec::encode_members(codec, &text, size)
-            .map(Cow::Owned)
-            .ok_or_else(|| Error::UnsupportedCodec {
-                path: part.path.clone(),
-                codec: codec.name(),
-            })
-    }
+/// `text`, what `batch` appends, as `part` stores it.
+fn stored<'t>(
+    text: Cow<'t, [u8]>,
+    batch: &Batch<'_>,
+    part: &parts::Part,
+) -> Result<Cow<'t, [u8]>, Error> {
+    let Some(codec) = part.codec else {
+        return Ok(text);
+    };
+    let size = usize::try_from(batch.member_size)
+        .unwrap_or(usize::MAX)
+        .max(1);
+    codec::encode_members(codec, &text, size)
+        .map(Cow::Owned)
+        .ok_or_else(|| unsupported(part))
 }
 
 /// What [`Writer::append_decided`] asks once the part is locked, by this lock; again at each turn, where
@@ -408,7 +403,8 @@ fn bytes_at(file: &File, at: u64, len: usize) -> io::Result<Option<Vec<u8>>> {
 /// Each append holds the write lock shared with TSVZ.py (an open file description lock on
 /// Linux, `flock` on macOS). Where the kernel or file system refuses it, the lock is a classic
 /// POSIX lock, which closing any other descriptor of the part in this process releases
-/// (docs/limitations.md).
+/// (docs/limitations.md). Where a part that is not compressed does not end with a newline, an append
+/// waits until it does, or has held still for 10 ms: another program may be writing it (`cp` over it).
 pub struct Writer {
     store: PathBuf,
     format: Format,
@@ -473,7 +469,8 @@ impl Writer {
 
     /// Append `records` as one batch (§18.2), creating a missing store (§20.2.2): a loose file
     /// begins with an empty line 1 (a newline), as TSVZ.py creates one, also when `records` is
-    /// empty. A compressed batch is written in members of the writer's member size, also when it
+    /// empty, and a row of fewer cells than its first keyed line gets empty ones to as many
+    /// (TSVZ.py's strict readers leave a shorter one out). A compressed batch is written in members of the writer's member size, also when it
     /// sets `#_member_size_#` itself (§16.7 is a SHOULD): the writer's size does not follow the
     /// marker (the handler passes it on to its next batch with [`Writer::append_at`]).
     pub fn append(&mut self, records: &[Record]) -> Result<(), Error> {
@@ -482,8 +479,9 @@ impl Writer {
             .map(|_| ())
     }
 
-    /// Append encoded records (each ending in `\n`) as one batch. A `#_snapshot_#` line in a
-    /// strict store is refused, as [`Writer::append`] refuses it.
+    /// Append encoded records (each ending in `\n`) as one batch; a loose file's get empty cells as
+    /// [`Writer::append`] gives them. A `#_snapshot_#` line in a strict store is refused, as it
+    /// refuses it.
     pub fn append_payload(&mut self, payload: &[u8]) -> Result<(), Error> {
         if self.format.strict {
             let d = self.format.delimiter;
@@ -566,38 +564,24 @@ impl Writer {
                 Some(part) => part,
                 None => parts::unnumbered(&self.store)?,
             };
+            if part.codec.is_some_and(|c| !c.supported()) {
+                return Err(unsupported(&part)); // before a file is made
+            }
             let path = part.path.as_path();
             let io = |e: io::Error| Error::io(path, e);
-            // A newline first, read as nothing, in a loose file: one that this append creates
-            // begins with the empty line 1 TSVZ.py writes (a program that reads the file with a
-            // header takes line 1 for it), also when nothing else is appended (0.2.3 wrote the
-            // first row there); a compressed one that holds something gets one too, since its
-            // decoded text may not end with one (TSVZ.py reads such a last line as a row), but
-            // an append of nothing to it writes nothing (0.2.1 did not, 0.2.2's first build added
-            // a member of a newline to each). A batch that is given is encoded for the length
-            // seen now, and again under the lock in the rare case that it was empty and is no
-            // longer, or the other way round.
-            let leads = |held: bool, batch: &Batch<'_>| {
-                !self.format.strict
-                    && if held {
-                        !batch.payload.is_empty() && part.codec.is_some()
-                    } else {
-                        create
-                    }
-            };
-            let held = std::fs::metadata(path).is_ok_and(|m| m.len() > 0);
+            // Compressed before the part is locked, where what is written is known by then: a loose
+            // file's first lines say, under the lock, how wide its rows are.
             let encoded = match what {
-                What::Given(batch) => {
-                    let lead = leads(held, batch);
-                    Some((lead, batch.stored(lead, &part)?))
+                What::Given(batch) if self.format.strict => {
+                    Some(stored(Cow::Borrowed(&batch.payload), batch, &part)?)
                 }
-                What::Decided(_) => None,
+                _ => None,
             };
             let mut options = OpenOptions::new();
             options
                 .append(true)
                 .create(create)
-                .read(part.codec.is_none() || matches!(what, What::Decided(_)));
+                .read(part.codec.is_none() || encoded.is_none());
             meanwhile("listed");
             let file = match options.open(path) {
                 Ok(file) => file,
@@ -639,8 +623,10 @@ impl Writer {
                         None => return Ok(Turn::Nothing),
                     },
                 };
-                let mut lead = leads(before.size > 0, batch);
+                // Where the last whole line ends: what a failed write is cut back to.
                 let mut start = before.size;
+                // Whether what is appended goes behind bytes that end no line.
+                let mut open = part.codec.is_some() && before.size > 0;
                 if part.codec.is_none() {
                     let now = last_line(&file).map_err(io)?;
                     let (size, line) = now;
@@ -650,14 +636,13 @@ impl Writer {
                     let line = line.ok_or_else(|| {
                         io(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
-                            format!("ends before the {size} bytes that its size says; nothing was written"),
+                            format!(
+                                "ends before the {size} bytes that its size says; nothing was written"
+                            ),
                         ))
                     })?;
-                    if !self.format.strict {
-                        // TSVZ.py ends a loose file's unterminated last line, which it reads as a
-                        // row, before it appends.
-                        lead |= line < size;
-                    } else if line < size {
+                    open = line < size;
+                    if open && self.format.strict {
                         // An uncommitted tail would join the first appended record, so it is cut
                         // first, as TSVZ.py does in a store (§4.3).
                         file.set_len(line).map_err(io)?;
@@ -672,9 +657,35 @@ impl Writer {
                         });
                     }
                 }
-                let bytes = match &encoded {
-                    Some((led, bytes)) if *led == lead => Cow::Borrowed(&bytes[..]),
-                    _ => batch.stored(lead, &part)?,
+                let bytes = match encoded {
+                    Some(bytes) => bytes,
+                    None if self.format.strict => {
+                        stored(Cow::Borrowed(&batch.payload), batch, &part)?
+                    }
+                    None => {
+                        let d = self.format.delimiter;
+                        let rows = loose::as_wide(&batch.payload, d, || {
+                            first_count(&file, before.size, part.codec, d).map_err(io)
+                        })?;
+                        // A newline first, read as nothing, in a file that this append creates: line 1,
+                        // empty, as TSVZ.py writes it (a program that reads the file with a header
+                        // takes line 1 for it), also when nothing else is appended (0.2.3 wrote the first
+                        // row there). And in one whose last line may have none: TSVZ.py reads such a
+                        // line as a row, and ends it before it appends. The last line of a compressed
+                        // one is not decoded to be looked at, so there it is always written, but not for
+                        // an append of nothing (0.2.2's first build added a member of a newline to each).
+                        let lead = if before.size == 0 {
+                            create
+                        } else {
+                            open && !(part.codec.is_some() && rows.is_empty())
+                        };
+                        let text = if lead {
+                            Cow::Owned([&b"\n"[..], &rows].concat())
+                        } else {
+                            rows
+                        };
+                        stored(text, batch, &part)?
+                    }
                 };
                 Writer::write_batch(&file, path, &bytes, start, batch.fsync)?;
                 // The part's stamp is this append's only where the part grew by that and nothing else:
@@ -1664,6 +1675,165 @@ mod tests {
             .append(&[Record::from_args("c", &["3".into()])])
             .unwrap();
         assert_eq!(fs::read(&p).unwrap(), b"a\t1\nb\t2\nc\t3\n");
+    }
+
+    /// What the file at `p` holds, decompressed.
+    fn text_at(p: &Path) -> String {
+        let bytes = fs::read(p).unwrap();
+        let Some(codec) = name::split_codec(p.to_str().unwrap()).1 else {
+            return String::from_utf8_lossy(&bytes).into_owned();
+        };
+        let mut out = Vec::new();
+        for item in codec::items(codec, &bytes) {
+            match item {
+                codec::Item::Data(d) => out.extend_from_slice(&d),
+                other => panic!("{other:?}"),
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[test]
+    fn a_loose_row_is_written_as_wide_as_the_files_first_keyed_line() {
+        // A strict reader leaves a shorter row out, and goes on giving the key's old one (0.2.8 wrote
+        // it as it was). (the file, what is written, what that is in the file)
+        #[rustfmt::skip]
+        let table = [
+            ("id\tv\tw\nx\t1\t2\n", "x\tNEW\n", "x\tNEW\t\n"),
+            ("x\t1\t2\n", "x\tNEW\n#_defaults_#\tP\ny\t\tb\n", "x\tNEW\t\n#_defaults_#\tP\t\ny\t\tb\n"),
+            // a `#_defaults_#` line and a deletion are keyed lines, a comment is none, on line 1 either
+            ("#_defaults_#\tP\tQ\n", "x\t1\n", "x\t1\t\n"),
+            ("#h\n\n#c\ta\tb\tc\n \t1\na\t\t\nb\t1\n", "x\t1\n", "x\t1\t\n"),
+            ("#id\tv\tw\n", "x\t1\n", "x\t1\n"),
+            // but behind a byte-order mark, where it is no comment to a reader
+            ("\u{feff}#id\tv\tw\n", "x\t1\n", "x\t1\t\n"),
+            // a wider row is whole, and what holds no value as it was: a deletion, a row of one column
+            ("x\t1\n", "x\t1\t2\t3\n", "x\t1\t2\t3\n"),
+            ("x\t1\t2\n", "x\nx\t\n", "x\nx\t\n"),
+            ("a\nb\n", "c\nd\t1\n", "c\nd\t1\n"),
+            // where no line is keyed yet, the first that is written says it, a deletion too
+            ("#h\n", "x\t1\t2\ny\t1\nz\nw\t1\t2\t3\n", "x\t1\t2\ny\t1\t\nz\nw\t1\t2\t3\n"),
+            ("", "x\ny\t1\nz\t1\t2\n", "x\ny\t1\nz\t1\t2\n"),
+            ("a\t1\t2\r\n", "x\t1\n", "x\t1\t\n"),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for (i, (text, rows, want)) in table.into_iter().enumerate() {
+            let put = |p: &Path, text: &str| {
+                let bytes = match name::split_codec(p.to_str().unwrap()).1 {
+                    Some(codec) if !text.is_empty() => {
+                        codec::encode_member(codec, text.as_bytes()).unwrap()
+                    }
+                    _ => text.into(),
+                };
+                fs::write(p, bytes).unwrap();
+            };
+            for ext in ["tsv", "tsv.gz", "csv"] {
+                let d = |s: &str| match ext {
+                    "csv" => s.replace('\t', ","),
+                    _ => s.to_string(),
+                };
+                let p = dir.path().join(format!("{i}.{ext}"));
+                put(&p, &d(text));
+                Writer::open(&p)
+                    .unwrap()
+                    .append_payload(d(rows).as_bytes())
+                    .unwrap();
+                let got = text_at(&p);
+                let got = got.strip_prefix(&d(text)).unwrap();
+                let got = got.strip_prefix('\n').unwrap_or(got); // (a compressed append's)
+                assert_eq!(got, d(want), "{i} {ext}");
+            }
+        }
+        // The last line, which no newline ends, is a line; and a file that the append makes.
+        let p = dir.path().join("t.tsv");
+        fs::write(&p, "a\t1\t2").unwrap();
+        let mut w = Writer::open(&p).unwrap();
+        w.append(&[Record::from_args("x", &["1".into()])]).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "a\t1\t2\nx\t1\t\n");
+        let p = dir.path().join("n.tsv");
+        let rows = [
+            Record::from_args("a", &["1".into(), "2".into()]),
+            Record::from_args("x", &["1".into()]),
+        ];
+        Writer::open(&p).unwrap().append(&rows).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "\na\t1\t2\nx\t1\t\n");
+    }
+
+    #[test]
+    fn the_first_keyed_line_is_found_wherever_a_loose_file_has_it() {
+        // Behind more comments than a page holds, longer than a page itself, over the end of a page
+        // and of a member, for each codec.
+        use crate::name::Codec::{Bzip2, Gzip, Xz, Zstd};
+        let comments: String = (0..2000).map(|i| format!("# note {i}\n")).collect();
+        let wide = format!("k\t{}\t\n", "v".repeat(300_000));
+        let dir = tempfile::tempdir().unwrap();
+        for (ext, codec) in [
+            ("", None),
+            (".gz", Some(Gzip)),
+            (".bz2", Some(Bzip2)),
+            (".xz", Some(Xz)),
+            (".zst", Some(Zstd)),
+        ] {
+            if codec.is_some_and(|c| !c.supported()) {
+                continue;
+            }
+            for (i, pieces) in [
+                [&comments[..], "k\t1\t2\n"],
+                [&comments[..], &wide],
+                ["#h\nk\t1", "\t2\nz\t1\n"],
+                ["\n", "k\t1\t2\n"],
+            ]
+            .iter()
+            .enumerate()
+            {
+                let p = dir.path().join(format!("{i}.tsv{ext}"));
+                let mut bytes = Vec::new();
+                for piece in pieces {
+                    match codec {
+                        Some(c) => bytes.extend(codec::encode_member(c, piece.as_bytes()).unwrap()),
+                        None => bytes.extend_from_slice(piece.as_bytes()),
+                    }
+                }
+                fs::write(&p, bytes).unwrap();
+                let mut w = Writer::open(&p).unwrap();
+                w.append(&[Record::from_args("x", &["1".into()])]).unwrap();
+                assert!(text_at(&p).ends_with("\nx\t1\t\n"), "{i} {ext}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_loose_row_is_as_wide_as_the_file_says_once_it_is_locked() {
+        // Rewritten while the append waited for its lock.
+        for name in ["s.tsv", "s.tsv.gz"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(name);
+            let stored = |text: &str| match name {
+                "s.tsv" => text.as_bytes().to_vec(),
+                _ => codec::encode_member(name::Codec::Gzip, text.as_bytes()).unwrap(),
+            };
+            fs::write(&p, stored("a\t1\n")).unwrap();
+            let (q, new) = (p.clone(), stored("a\t1\t2\t3\n"));
+            another_program(move |at| {
+                if at == "opened" {
+                    fs::write(&q, &new).unwrap();
+                }
+            });
+            let mut w = Writer::open(&p).unwrap();
+            w.append(&[Record::from_args("x", &["1".into()])]).unwrap();
+            assert!(text_at(&p).ends_with("\nx\t1\t\t\n"), "{name}");
+        }
+    }
+
+    #[cfg(target_os = "linux")] // (elsewhere a device may take no lock)
+    #[test]
+    fn a_device_at_a_loose_files_name_is_not_read() {
+        // /dev/zero has no first line, and no end.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsv");
+        std::os::unix::fs::symlink("/dev/zero", &p).unwrap();
+        let mut w = Writer::open(&p).unwrap();
+        w.append(&[Record::from_args("x", &["1".into()])]).unwrap();
     }
 
     #[test]

@@ -447,9 +447,10 @@ fn loose_files_are_read_as_tsvz_py_reads_them() {
         records(dir, &["get", "f.tsv", "zz"]),
         (3, String::new(), String::new())
     );
-    // A write ends the unterminated last line first, as TSVZ.py's does.
+    // A write ends the unterminated last line first, and its row is as wide as the first keyed line,
+    // as TSVZ.py's are.
     assert_eq!(records(dir, &["set", "f.tsv", "n", "7"]).0, 0);
-    assert!(file(dir, "f.tsv").ends_with("last\t5\nn\t7\n"));
+    assert!(file(dir, "f.tsv").ends_with("last\t5\nn\t7\t\n"));
     assert_eq!(
         records(dir, &["get", "f.tsv", "last", "n"]).1,
         "last\t5\tQ\nn\t7\tQ\n"
