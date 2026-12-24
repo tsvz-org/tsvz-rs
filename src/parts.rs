@@ -126,6 +126,17 @@ pub(crate) fn list_linked(store: &Path) -> Result<(Vec<Part>, bool), Error> {
             if n.rotated {
                 continue;
             }
+            // Only a file is a part (§17.2), not a directory or a FIFO of such a name. A link whose
+            // target cannot be looked at is one that cannot be read.
+            let kind = match entry.file_type() {
+                Ok(link) if link.is_symlink() => {
+                    std::fs::metadata(entry.path()).map(|m| m.file_type())
+                }
+                kind => kind,
+            };
+            if kind.is_ok_and(|k| !k.is_file()) {
+                continue;
+            }
             numbered.push((name::ordinal_key(&n.ordinal), entry_name.to_string(), n));
         }
     }
@@ -739,6 +750,29 @@ mod tests {
     fn relative_store_path_keeps_relative_part_paths() {
         let parts = list(std::path::Path::new("no-such-dir-xyz/s.tsvz")).unwrap();
         assert!(parts.is_empty());
+    }
+
+    #[test]
+    fn only_a_file_or_a_link_to_one_is_a_part() {
+        use std::os::unix::fs::symlink;
+        // `s.tsvz.d` beside `s.tsvz`: every write went to the directory, and a FIFO took them.
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        fs::write(at("s.tsvz"), "a\t1\n").unwrap();
+        fs::write(at("far"), "b\t2\n").unwrap();
+        fs::create_dir(at("s.tsvz.d")).unwrap();
+        symlink(dir.path(), at("s.tsvz.e")).unwrap();
+        let fifo = std::ffi::CString::new(at("s.tsvz.f").to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(names(&list(&at("s.tsvz")).unwrap()), ["s.tsvz"]);
+        // A link counts as what it points to; one to nothing is a part that cannot be read.
+        symlink("far", at("s.tsvz.1")).unwrap();
+        symlink("gone", at("s.tsvz.2")).unwrap();
+        assert_eq!(
+            names(&list(&at("s.tsvz")).unwrap()),
+            ["s.tsvz", "s.tsvz.1", "s.tsvz.2"]
+        );
     }
 
     #[test]

@@ -130,7 +130,7 @@ fn missing_and_unreadable_stores_exit_1_naming_the_path() {
         "{err}"
     );
     fs::write(d.path().join("p.tsvz"), "a\tx\n").unwrap();
-    fs::create_dir(d.path().join("p.tsvz.1")).unwrap();
+    std::os::unix::fs::symlink("p.tsvz.1", d.path().join("p.tsvz.1")).unwrap();
     let (code, _, err) = records(d.path(), &["read", "p.tsvz"]);
     assert!(
         code == 1 && err.contains("p.tsvz.1") && !err.contains("panicked"),
@@ -144,7 +144,7 @@ fn missing_and_unreadable_stores_exit_1_naming_the_path() {
 fn a_part_that_cannot_be_read_is_skipped_and_the_read_fails() {
     // §21.8.5 and §4.10: print what could be read, exit 1; change nothing on such a read.
     let d = store("a\t1\n");
-    fs::create_dir(d.path().join("s.tsvz.1")).unwrap();
+    std::os::unix::fs::symlink("s.tsvz.1", d.path().join("s.tsvz.1")).unwrap();
     let last = d.path().join("s.tsvz.2");
     fs::write(&last, "b\t2\n").unwrap();
     let (code, out, err) = records(d.path(), &["read", "s.tsvz"]);

@@ -1923,7 +1923,7 @@ fn an_unreadable_part_reads_the_same_through_the_handler() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let s = store(d, "a\t1\n");
-    fs::create_dir(d.join("s.tsvz.1")).unwrap();
+    std::os::unix::fs::symlink("s.tsvz.1", d.join("s.tsvz.1")).unwrap();
     fs::write(d.join("s.tsvz.2"), "b\t2\n").unwrap();
     let _served = Served::start(&s, &[]);
     let routed = cli(d, &["--format", "records", "read", "s.tsvz"], b"");

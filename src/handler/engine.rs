@@ -1742,7 +1742,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
         fs::write(&p, "a\t1\n").unwrap();
-        fs::create_dir(dir.path().join("s.tsvz.1")).unwrap();
+        std::os::unix::fs::symlink("s.tsvz.1", dir.path().join("s.tsvz.1")).unwrap();
         let last = dir.path().join("s.tsvz.2");
         fs::write(&last, "b\t2\n").unwrap();
         let e = engine(dir.path(), "s.tsvz");

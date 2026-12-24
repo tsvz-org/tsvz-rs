@@ -1727,10 +1727,10 @@ mod tests {
 
     #[test]
     fn the_parts_before_a_snapshot_part_are_not_read() {
-        // Part 1 cannot be read (a directory): the read never opens it.
+        // Part 1 cannot be read (a link to itself): the read never opens it.
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "s.tsvz", b"x\t0\n");
-        fs::create_dir(dir.path().join("s.tsvz.1")).unwrap();
+        std::os::unix::fs::symlink("s.tsvz.1", dir.path().join("s.tsvz.1")).unwrap();
         write(dir.path(), "s.tsvz.2", b"#_snapshot_#\nb\t2\n");
         let s = Store::open(dir.path().join("s.tsvz"), Options::default()).unwrap();
         assert_eq!(keys(&s), ["b"]);
@@ -2803,7 +2803,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = write(dir.path(), "s.tsvz", b"#_defaults_#\td1\td2\na\t1\n");
         let hole = dir.path().join("s.tsvz.1");
-        fs::create_dir(&hole).unwrap();
+        std::os::unix::fs::symlink("s.tsvz.1", &hole).unwrap();
         write(dir.path(), "s.tsvz.2", b"b\t2\n");
         assert!(matches!(
             Store::open(&p, Options::default()),
@@ -2827,6 +2827,19 @@ mod tests {
         );
     }
 
+    /// A part at `path` that can be looked at and not read; false as root, who reads every file.
+    fn shut(path: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid only reads the process's user id.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root reads every file");
+            return false;
+        }
+        fs::write(path, "").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        true
+    }
+
     fn warned_none() -> Arc<std::sync::Mutex<Vec<crate::Warning>>> {
         Arc::new(std::sync::Mutex::new(Vec::new()))
     }
@@ -2836,7 +2849,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = write(dir.path(), "s.tsvz", b"a\t1\n");
         let hole = dir.path().join("s.tsvz.1");
-        fs::create_dir(&hole).unwrap();
+        if !shut(&hole) {
+            return;
+        }
         let last = write(dir.path(), "s.tsvz.2", b"b\t2\n");
         let mut s = Store::open(&p, skipping(&warned_none())).unwrap();
         assert_eq!(s.refresh().unwrap(), Refreshed::Unchanged);
@@ -2844,7 +2859,7 @@ mod tests {
         assert_eq!(s.refresh().unwrap(), Refreshed::Followed);
         assert_eq!(keys(&s), vec!["a", "b", "c"]);
         assert!(s.incomplete());
-        fs::remove_dir(&hole).unwrap();
+        fs::remove_file(&hole).unwrap();
         fs::write(&hole, "x\t9\n").unwrap();
         assert_eq!(s.refresh().unwrap(), Refreshed::Reloaded);
         assert_eq!(keys(&s), vec!["a", "x", "b", "c"]);
@@ -2917,10 +2932,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = write(dir.path(), "s.tsvz", b"a\t1\n");
         let hole = dir.path().join("s.tsvz.1");
-        fs::create_dir(&hole).unwrap();
+        if !shut(&hole) {
+            return;
+        }
         let mut s = Store::open(&p, skipping(&warned_none())).unwrap();
         assert_eq!(s.refresh().unwrap(), Refreshed::Unchanged);
-        fs::remove_dir(&hole).unwrap();
+        fs::remove_file(&hole).unwrap();
         fs::write(&hole, "b\t2\n").unwrap();
         assert_eq!(s.refresh().unwrap(), Refreshed::Reloaded);
         assert_eq!(keys(&s), vec!["a", "b"]);

@@ -528,3 +528,16 @@ entries go last, in the same commit as the change:
 - Lesson: decide under the lock you write under: look again there and decide again, where the file stands still, rather
   than try until nothing moved; check that what you looked at is what you locked; and answer from what you decided, not
   from a second look after the lock is gone.
+
+## 2026-12-23 Only a file is a part
+- Changed: a name with a part's form (`s.tsvz.d`) is a part only where a regular file is there, or a symbolic link to one, as the
+  specification's §17.2 says since TSVZ 5.23. A look that fails leaves it a part, which cannot be read.
+- Why we had to change: a directory `s.tsvz.d` beside `s.tsvz` was the store's last part: every write failed there and a read
+  exited 1. A FIFO of such a name hung a read, and a `set` wrote its row into it and exited 0: the row was in
+  no file.
+- Original design was wrong because: any hexadecimal number is an ordinal, and so are names that people give (`d`, `bad`,
+  `2026`); the name alone was taken for proof that a part is there.
+- A link that leads nowhere stays a part: left out, a store with a part on a disk that is not mounted would read as whole,
+  without that part's rows, and without a word.
+- What it costs: nothing for most file systems, whose listing says what each name is; one look for a link.
+- Lesson: a name is not enough to take a thing for a store's: look at what it is, and let a look that fails keep it.
