@@ -535,6 +535,14 @@ fn whole(options: &Options) -> Options {
     }
 }
 
+/// `options` for one more read of what a first one read: that one said the warnings.
+fn quiet(options: &Options) -> Options {
+    Options {
+        warnings: None,
+        ..options.clone()
+    }
+}
+
 /// The delimiter of the loose file `store` as a read takes it (`-d`, else its name's), or None for
 /// a strict store.
 fn loose_delimiter(store: &Path, options: &Options) -> Result<Option<u8>, Error> {
@@ -560,11 +568,7 @@ fn write_kept(
     kept: loose::Kept,
 ) -> Result<Option<Vec<u8>>, Error> {
     let writer = Arc::new(Mutex::new(loose::Writer::new(kept)));
-    let quiet = Options {
-        warnings: None, // the first read said them
-        ..options.clone()
-    };
-    Store::open(store, planned(&quiet, &writer))?;
+    Store::open(store, planned(&quiet(options), &writer))?;
     let mut w = writer.lock().expect("a planner never panics");
     if !w.same_lines() {
         return Ok(None);
@@ -783,7 +787,7 @@ fn attempt(
     };
     let why = match (multi, slot) {
         (true, Some(ordinal)) => {
-            match snapshot_part(store, options, prefix, &ordinal, &s, &before)? {
+            match snapshot_part(store, &quiet(options), prefix, &ordinal, &s, &before)? {
                 Snapshotted::Done(outcome) => return Ok(Step::Done(outcome)),
                 Snapshotted::Again(gone) => return Ok(Step::Again(gone)),
                 Snapshotted::Refused(why) => return Ok(Step::Refused(why)),
@@ -837,7 +841,7 @@ fn attempt(
         None
     } else {
         let earlier = read!(
-            Store::open_prefix(store, whole(options), others.len()),
+            Store::open_prefix(store, whole(&quiet(options)), others.len()),
             Step::Again
         );
         if !read_parts(&earlier, others) {
@@ -858,7 +862,7 @@ fn attempt(
         }
         (None, None) => snapshot(&s).into_bytes(),
         (Some(earlier), None) => match read!(
-            live_after_any_prefix(store, options, others, earlier),
+            live_after_any_prefix(store, &quiet(options), others, earlier),
             Step::Again
         ) {
             Some(deleted) => marked(&s, restating_snapshot(&s, &deleted)).into_bytes(),

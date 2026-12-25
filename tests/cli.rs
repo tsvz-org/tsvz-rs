@@ -2440,3 +2440,20 @@ fn no_limit_on_the_address_space_costs_a_row_in_xz() {
 fn no_limit_on_the_address_space_costs_a_row_in_zst() {
     no_limit_costs_a_row("zst", &[]);
 }
+
+#[test]
+fn a_scrub_says_once_that_a_line_is_damaged() {
+    // It reads a store of several parts two or three times: each read said it again.
+    for (rotate, last) in [
+        ("keep", "s.tsvz.2"), // compacted in place
+        ("keep", "s.tsvz.9"), // into a new part
+        ("rename", "s.tsvz.9"),
+    ] {
+        let dir = store(&format!("#_rotate_#\t{rotate}\na\t1\n\0\0b\t2\n"));
+        fs::write(dir.path().join("s.tsvz.1"), "c\t3\n").unwrap();
+        fs::write(dir.path().join(last), "d\t4\n").unwrap();
+        let (code, _, err) = run_in(dir.path(), &["scrub", "s.tsvz"], b"");
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(err.matches("holds zero bytes").count(), 1, "{err}");
+    }
+}

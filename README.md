@@ -149,6 +149,7 @@ after upgrading.
   exit 134) or took a healthy `.bz2` or `.zst` store for damaged: `len` said 0, and a `scrub` could leave a `.zst` one
   without its rows, with exit 0. Where there is no memory for the rows themselves, the program still ends, and the
   store is as it was.
+- One `scrub` of a store of several parts says once, not two or three times, that a line of it is damaged.
 
 ## Upgrading to 0.2.11 from 0.2.10
 
