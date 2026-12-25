@@ -558,29 +558,17 @@ fn whole(options: &Options) -> Options {
         verify: false,
         skip_unreadable: false,
         every_part: true,
+        stamped: true,
         lines: None,
         ..options.clone()
     }
 }
 
 /// `options`, whose callback hears each warning once: a rewrite reads a store more than once, and begins
-/// again where another program wrote to it meanwhile. (Kept as hashes: a file in another encoding than
-/// UTF-8 can warn at each of its lines.)
+/// again where another program wrote to it meanwhile.
 fn once(options: &Options) -> Options {
-    use std::hash::BuildHasher;
-    let Some(warn) = options.warnings.clone() else {
-        return options.clone();
-    };
-    let said = Mutex::new(std::collections::HashSet::new());
-    let state = std::hash::RandomState::new();
     Options {
-        warnings: Some(Arc::new(move |w: &Warning| {
-            let hash = state.hash_one((&w.part, w.offset, &w.message));
-            let new = said.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
-            if new {
-                warn(w);
-            }
-        })),
+        warnings: crate::error::once(options.warnings.clone()),
         ..options.clone()
     }
 }

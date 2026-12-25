@@ -1,9 +1,10 @@
 //! Errors and warnings.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Why an operation on a store failed.
 #[derive(Debug)]
@@ -90,3 +91,23 @@ pub struct Warning {
 
 /// Where warnings go.
 pub type WarnFn = Arc<dyn Fn(&Warning) + Send + Sync>;
+
+/// `warn`, told each warning once: what reads a store again, since another program changed it under the
+/// read, or to check it, meets again what it warned of. (By the hashes of the first 65,536, 1 MB of them: a
+/// file in another encoding can warn at each of its lines, and nobody reads more.)
+pub(crate) fn once(warn: Option<WarnFn>) -> Option<WarnFn> {
+    use std::hash::BuildHasher;
+    let warn = warn?;
+    let said = Mutex::new(HashSet::new());
+    let state = std::hash::RandomState::new();
+    Some(Arc::new(move |w: &Warning| {
+        let hash = state.hash_one((&w.part, w.offset, &w.message));
+        let new = {
+            let mut said = said.lock().unwrap_or_else(|e| e.into_inner());
+            !said.contains(&hash) && (said.len() >= 1 << 16 || said.insert(hash))
+        };
+        if new {
+            warn(w);
+        }
+    }))
+}

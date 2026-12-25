@@ -207,7 +207,8 @@ pub(crate) fn settle(
     let mut again = false;
     loop {
         let now = plan(store);
-        if now.records().is_empty() {
+        // (one that others rewrote under every read says nothing for sure: it is read under the lock)
+        if now.records().is_empty() && !store.overtaken() {
             return Ok((now, None));
         }
         let mut settled = None;
