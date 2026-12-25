@@ -2220,28 +2220,32 @@ fn a_store_on_a_file_system_without_hard_links_is_still_scrubbed() {
 #[test]
 fn a_scrub_compresses_a_store_on_several_cores() {
     // Beside a busy writer it compresses with the store locked: on one core, others waited up to 30 s
-    // for 100 MB in `.xz` (0.2.10). Its four members take long enough here for its threads to be seen.
-    // With a limit on the address space, however large, it uses one: each thread takes 64 MiB of it in glibc,
-    // and an encoder without room aborts.
+    // for 100 MB in `.xz` (0.2.10). Its 17 members, for two cores, take long enough here for its threads
+    // to be seen. With a limit on the address space, however large, it uses one: each thread takes 64 MiB of
+    // it in glibc, and an encoder without room aborts.
     use std::os::unix::process::CommandExt;
     if std::thread::available_parallelism().map_or(1, |cores| cores.get()) == 1 {
         eprintln!("skipped: one core");
         return;
     }
     let mut x: u64 = 1;
-    let mut rows = String::from("#_member_size_#\t262144\n");
-    for i in 0..36_000 {
-        x = x
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        rows.push_str(&format!("k{i:06}\t{x:020}\n"));
+    let mut rows = String::new();
+    for i in 0..2_000 {
+        rows.push_str(&format!("k{i:06}\t"));
+        for _ in 0..450 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            rows.push_str(&format!("{x:020}"));
+        }
+        rows.push('\n');
     }
     let dir = tempfile::tempdir().unwrap();
-    let (code, _, err) = run_in(dir.path(), &["set", "s.tsvz.xz", "-"], rows.as_bytes());
+    let (code, _, err) = run_in(dir.path(), &["set", "s.tsvz.gz", "-"], rows.as_bytes());
     assert_eq!(code, 0, "{err}");
     for limited in [false, true] {
         let mut scrub = tsvz();
-        scrub.current_dir(dir.path()).args(["scrub", "s.tsvz.xz"]);
+        scrub.current_dir(dir.path()).args(["scrub", "s.tsvz.gz"]);
         if limited {
             // SAFETY: the closure runs in the forked child, before exec, and calls only setrlimit.
             unsafe {
@@ -2269,6 +2273,6 @@ fn a_scrub_compresses_a_store_on_several_cores() {
         assert!(status.success());
         assert_eq!(most > 1, !limited, "{most} threads");
     }
-    let (_, len, _) = records(dir.path(), &["len", "s.tsvz.xz"]);
-    assert_eq!(len, "36000\n");
+    let (_, len, _) = records(dir.path(), &["len", "s.tsvz.gz"]);
+    assert_eq!(len, "2000\n");
 }

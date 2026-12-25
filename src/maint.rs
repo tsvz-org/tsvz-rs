@@ -997,11 +997,14 @@ fn snapshot_part(
     );
     let bytes = match last.codec {
         Some(c) if !content.is_empty() => {
-            codec::encode_members(c, content.as_bytes(), s.markers().member_size as usize)
-                .ok_or_else(|| Error::UnsupportedCodec {
-                    path: last.path.clone(),
-                    codec: c.name(),
-                })?
+            let bytes =
+                codec::encode_members(c, content.as_bytes(), s.markers().member_size as usize)
+                    .ok_or_else(|| Error::UnsupportedCodec {
+                        path: last.path.clone(),
+                        codec: c.name(),
+                    })?;
+            drop(content); // the checks below read the rows twice more
+            bytes
         }
         _ => content.into_bytes(),
     };

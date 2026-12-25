@@ -144,16 +144,18 @@ Stores, the handler protocol and the library's documented API need nothing. Rest
 after upgrading.
 
 - **Behind a `scrub` of a large compressed store beside a busy writer, other programs wait less:** the store is
-  compressed on every core, not on one. For 100 MB of text on 32 cores and a fast disk they wait up to 4 s in
-  `.bz2` and in `.xz` (0.2.10 in the same runs: 8 and 21 s) and 1 s in `.gz` (2 s); on 4 cores 5 s in `.bz2` and
-  7 s in `.xz`. A large `set -` or `append -` is compressed so too. Each core takes 11 MB of memory meanwhile in
-  `.xz`, 5 MB in `.bz2`; what else a `scrub` takes is a quarter less (370 MB for 100 MB of text). Under
-  `ulimit -v` it uses one core, as before.
+  compressed on several cores, one for each 8 MB of text at most, not on one. For 100 MB of text on 32 cores and
+  a fast disk they wait about 4 s in `.bz2` and in `.xz` (0.2.10 in the same runs: 7 and 19 s) and 1 s in `.gz`
+  (2 s); on 4 cores 5 s in `.bz2` and 6 s in `.xz`; on one core, and under `ulimit -v`, as long as before. A large
+  `set -` or `append -` is compressed so too; for 100 MB into `.xz` it takes up to a quarter more memory (520 MB).
+- A `scrub` of a store of one part takes less memory: 370 MB for 100 MB of text (0.2.10: 490 MB).
+- The first `scrub` of an `.xz` store that 0.2.10 has scrubbed writes it anew, though nothing has changed.
 - **A `scrub` of a store of several parts keeps a copy (`<part>.damaged-<time>`) only of a part that is damaged.**
   Where only an earlier part was, it copied the healthy one that it compacts into and called that damaged, at every
   scrub where the parts stay (`#_rotate_#` is `keep`, the default).
-- A message that comes through `tsvz serve` names the store once (`tsvz: s.tsvz: scrub skipped: ...`): what the
-  handler answers no longer begins with the store's path.
+- What `tsvz serve` answers to a request that failed no longer begins with the store's path: a command names the
+  store once (`tsvz: s.tsvz: scrub skipped: ...`), and a program that uses the library's `Client` says itself which
+  store it asked.
 
 ## Upgrading to 0.2.10 from 0.2.9
 

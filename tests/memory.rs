@@ -135,18 +135,19 @@ fn a_scrub_makes_no_copy_of_the_rows() {
     );
 }
 
-/// A scrub of a `.xz` store compresses its members side by side, one on each core, and the encoder at
-/// work on each holds some 11 MiB for a member of 1 MiB: a dictionary larger than the data finds
-/// nothing more in it. With the 8 MiB of `xz -6` it holds 23, so 3 GB on 128 cores. Above a scrub of
-/// the same store uncompressed, the test build peaked 9 MiB a core, 15 with that dictionary and 0.2.10's
-/// 13 on its one (2026-12-24); the test allows 12.
+/// A scrub of a `.xz` store compresses its members side by side, and takes little more memory for it than
+/// one of the same store uncompressed, however many cores there are: the encoder at work on a member of
+/// 1 MiB holds some 11 MiB, and not the 23 of `xz -6`, whose dictionary of 8 MiB finds nothing more in
+/// it, and there is one for each 8 MiB at most. Above the uncompressed scrub, the test build peaked 9 MiB
+/// at one member, 15 with that dictionary (2026-12-24); the test allows 12. At twelve it peaks no higher;
+/// with one encoder for each member, some 100 MiB above it.
 #[cfg(feature = "xz")]
 #[test]
-fn a_scrub_in_xz_holds_little_for_each_core() {
+fn a_scrub_in_xz_takes_little_more_than_one_uncompressed() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
-    for members in [1, 8] {
-        let text = loose_rows(&dir.join("s.tsvz"), members * 17_000, u64::MAX) as i64 / 1024;
+    for members in [1, 12] {
+        let text = loose_rows(&dir.join("s.tsvz"), members * 17_000, u64::MAX) / 1024;
         let rows = File::open(dir.join("s.tsvz")).unwrap();
         let status = Command::new(env!("CARGO_BIN_EXE_tsvz"))
             .current_dir(dir)
@@ -159,11 +160,9 @@ fn a_scrub_in_xz_holds_little_for_each_core() {
         assert_eq!(code, 0);
         let (code, kib) = peak_rss_kib(dir, &["scrub", &format!("{members}.tsvz.xz")]);
         assert_eq!(code, 0);
-        let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
-        let workers = cores.min(members as usize) as i64;
         assert!(
-            kib - plain < workers * 12 * 1024,
-            "a scrub of {text} KiB on {workers} cores peaked at {kib} KiB in xz, at {plain} KiB uncompressed"
+            kib - plain < 12 * 1024,
+            "a scrub of {text} KiB peaked at {kib} KiB in xz, at {plain} KiB uncompressed"
         );
     }
 }
