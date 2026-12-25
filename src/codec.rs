@@ -16,12 +16,11 @@ pub enum Alone {
     Corrupt(Vec<u8>),
 }
 
-/// A compressed part as the framer takes it (§16.6). `for_each_item` lends each member's output
-/// from a buffer it reuses; `items` collects owned copies.
+/// A compressed part as the framer takes it (§16.6). `read_items` lends each member's output from a
+/// buffer it reuses; `items` collects owned copies.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Item<'a> {
-    /// The output of a member that passed its check: all of it, or a page of it from a part
-    /// reader that keeps less than the member's output ([`read_items`]).
+    /// The output of a member that passed its check.
     Data(Cow<'a, [u8]>),
     /// A member cut short: its output is used, with a warning.
     CutShort { offset: usize, out: Cow<'a, [u8]> },
@@ -34,7 +33,7 @@ pub enum Item<'a> {
 
 impl Item<'_> {
     /// The item with its bytes owned.
-    pub fn into_owned(self) -> Item<'static> {
+    fn into_owned(self) -> Item<'static> {
         match self {
             Item::Data(d) => Item::Data(Cow::Owned(d.into_owned())),
             Item::CutShort { offset, out } => Item::CutShort {
@@ -574,51 +573,44 @@ impl Source for std::fs::File {
     }
 }
 
-/// The first `len` bytes of `src`, as a source of their own: past them it ends.
-pub(crate) struct Prefix<'a, S: ?Sized> {
-    pub(crate) src: &'a S,
-    pub(crate) len: u64,
-}
-
-impl<S: Source + ?Sized> Source for Prefix<'_, S> {
-    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        let left = self.len.saturating_sub(offset);
-        let n = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-        if n == 0 {
-            return Ok(0);
-        }
-        self.src.read_at(&mut buf[..n], offset)
-    }
-}
-
 /// How many compressed bytes are read at a time: what `decode_alone` feeds a decoder in one call.
 const PAGE: usize = 1 << 16;
 
 /// How the member at a position ended, judged by decoding it.
 enum Verdict {
-    /// It passed its check: this many bytes long, and whether its output was all kept.
-    Complete(u64, bool),
+    /// It passed its check: this many bytes long.
+    Complete(u64),
     /// It is damaged: cut short, or not valid (§16.6 rule 2).
     Damaged,
+}
+
+/// Add `more` to `member`, the bytes read of a member so far, and say where in them the next member
+/// begins, if one does: where a damaged member's bytes end (§16.6 rule 2).
+pub(crate) fn next_start(
+    member: &mut Vec<u8>,
+    more: &[u8],
+    codec: Codec,
+) -> io::Result<Option<usize>> {
+    let magic = codec.magic();
+    // (past the member's own start, and from where one that ends in `more` can begin)
+    let from = member.len().saturating_sub(magic.len() - 1).max(1);
+    member.try_reserve(more.len())?;
+    member.extend_from_slice(more);
+    let rest = member.get(from..).unwrap_or_default();
+    Ok(memchr::memmem::find(rest, magic).map(|i| from + i))
 }
 
 /// The items of the compressed part read from `src` (§16.6), one at a time: `each` gets every item
 /// as it is found and returns false to stop. Mirrors `decompress_items` in the runner, but reads
 /// the part a page at a time and holds one member's output at a time, in a buffer reused from
-/// member to member, so a part costs its largest member's output, not the part. A member whose
-/// output passes `keep` bytes is judged without keeping it, and once it has passed its check it is
-/// decoded again and given `keep` bytes at a time (several `Item::Data`): a read that stops early,
-/// at a part's first lines, then costs the time of decoding the member to its check and holds
-/// less than three times `keep` whatever the member's size or ratio (a decoder is given room for
-/// `keep` more at a time, and fills what its buffer has spare, which `keep` bounds). Only a
-/// damaged member's bytes, which run to the next member start (rule 2), are held whole.
+/// member to member, so a part costs its largest member's output, not the part. Only a damaged
+/// member's bytes, which run to the next member start (rule 2), are held whole too.
 /// Returns where the part ended as it was read: the offset at which a read gave nothing
 /// (meaningless once `each` stopped). A page read before can have reached past it, where a file
 /// system shows a size and then an older one for a moment (an SMB mount).
 pub(crate) fn read_items<S: Source + ?Sized>(
     codec: Codec,
     src: &S,
-    keep: usize,
     each: &mut dyn FnMut(Item<'_>) -> bool,
 ) -> io::Result<u64> {
     let mut page = vec![0u8; PAGE];
@@ -628,39 +620,19 @@ pub(crate) fn read_items<S: Source + ?Sized>(
         if codec == Codec::Gzip {
             pos = past_zeros(src, pos, &mut page)?; // padding before a member
         }
-        let verdict = match judge(codec, src, pos, keep, &mut page, &mut buf)? {
+        match judge(codec, src, pos, &mut page, &mut buf)? {
             None => return Ok(pos), // the part ends here
-            Some(v) => v,
-        };
-        if let Verdict::Complete(len, kept) = verdict {
-            if kept {
+            Some(Verdict::Complete(len)) => {
                 if !each(Item::Data(Cow::Borrowed(&buf))) {
                     return Ok(pos);
                 }
-            } else {
-                match redecode(codec, src, pos, len, keep, &mut page, &mut buf, each)? {
-                    Redone::Whole => {}
-                    Redone::Stopped => return Ok(pos),
-                    // The bytes ended sooner than they did a moment ago (a failed batch cut back
-                    // from the active part, which a reader holds no lock against): what was given
-                    // is what is left of the member, and its unfinished line goes.
-                    Redone::Cut => {
-                        let cut = Item::CutShort {
-                            offset: pos as usize,
-                            out: Cow::Borrowed(&[]),
-                        };
-                        if !each(cut) || !each(Item::Break) {
-                            return Ok(pos);
-                        }
-                    }
-                }
+                pos += len.max(1);
+                continue;
             }
-            pos += len.max(1);
-            continue;
+            Some(Verdict::Damaged) => {}
         }
         // A damaged member's bytes run to the next member start, complete or not (rule 2), which is
         // looked for in the bytes as they are read, once: a second read could give more of the part.
-        let magic = codec.magic();
         let mut region = Vec::new();
         let (mut at, mut following) = (pos, None);
         while following.is_none() {
@@ -668,15 +640,10 @@ pub(crate) fn read_items<S: Source + ?Sized>(
             if n == 0 {
                 break;
             }
-            // (past the member's own start, and from where one that ends in this page can begin)
-            let from = region.len().saturating_sub(magic.len() - 1).max(1);
-            region.try_reserve(n)?;
-            region.extend_from_slice(&page[..n]);
             at += n as u64;
-            let rest = region.get(from..).unwrap_or_default();
-            if let Some(i) = memchr::memmem::find(rest, magic) {
-                region.truncate(from + i);
-                following = Some(pos + (from + i) as u64);
+            if let Some(next) = next_start(&mut region, &page[..n], codec)? {
+                region.truncate(next);
+                following = Some(pos + next as u64);
             }
         }
         if codec == Codec::Gzip {
@@ -720,137 +687,40 @@ fn past_zeros<S: Source + ?Sized>(src: &S, mut pos: u64, page: &mut [u8]) -> io:
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// The most output this thread's reads of a part held at once ([`judge`], [`redecode`]).
-    static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Note what `out` holds now, for a test.
-fn held(_out: &[u8]) {
-    #[cfg(test)]
-    HELD.with(|h| h.set(h.get().max(_out.len())));
-}
-
-/// Decode the member at `pos` to judge it, its output in `out` while it is no longer than `keep`
-/// bytes; None when the part ends at `pos`.
+/// Decode the member at `pos` into `out` to judge it; None when the part ends at `pos`.
 fn judge<S: Source + ?Sized>(
     codec: Codec,
     src: &S,
     pos: u64,
-    keep: usize,
     page: &mut [u8],
     out: &mut Vec<u8>,
 ) -> io::Result<Option<Verdict>> {
     let mut decoder = Decoder::new(codec)?;
     out.clear();
-    let mut kept = true;
     let mut at = pos;
     loop {
         let n = src.read_at(page, at)?;
         if n == 0 {
             return Ok((at > pos).then_some(Verdict::Damaged)); // cut short, or the end
         }
-        // The page is fed only as far as the output may grow past `keep` before it is looked at:
-        // a member that decodes to more is never held whole, however well it compresses.
-        let mut fed = 0;
-        loop {
-            let room = keep.saturating_sub(out.len()).saturating_add(1);
-            match decoder.feed_upto(&page[fed..n], out, room)? {
-                None => return Ok(Some(Verdict::Damaged)),
-                Some((used, true)) => {
-                    held(out);
-                    return Ok(Some(Verdict::Complete(
-                        at + (fed + used) as u64 - pos,
-                        kept,
-                    )));
-                }
-                Some((used, false)) => {
-                    fed += used;
-                    held(out);
-                    let filled = out.len() > keep;
-                    if filled {
-                        kept = false;
-                        out.clear();
-                    } else if fed < n {
-                        // A decoder that takes less than it was given and has not ended takes
-                        // no more.
-                        return Ok(Some(Verdict::Damaged));
-                    } else {
-                        break; // the page is taken
-                    }
-                    // Its room filled: on with the rest of the page, or what it still gives.
-                }
-            }
+        match decoder.feed(&page[..n], out)? {
+            Some((used, true)) => return Ok(Some(Verdict::Complete(at + used as u64 - pos))),
+            Some((used, false)) if used == n => at += n as u64,
+            // Not valid, or a decoder that takes less than it was given and has not ended: it takes
+            // no more.
+            _ => return Ok(Some(Verdict::Damaged)),
         }
-        at += n as u64;
     }
 }
 
-/// How [`redecode`] ended.
-enum Redone {
-    /// The member decoded to its end again.
-    Whole,
-    /// `each` stopped.
-    Stopped,
-    /// The bytes no longer decode as they did: the part was rewritten meanwhile.
-    Cut,
-}
-
-/// Decode again the member at `pos`, `len` bytes that passed their check, giving its output to
-/// `each` a page at a time.
-#[allow(clippy::too_many_arguments)]
-fn redecode<S: Source + ?Sized>(
-    codec: Codec,
-    src: &S,
-    pos: u64,
-    len: u64,
-    keep: usize,
-    page: &mut [u8],
-    out: &mut Vec<u8>,
-    each: &mut dyn FnMut(Item<'_>) -> bool,
-) -> io::Result<Redone> {
-    let mut decoder = Decoder::new(codec)?;
-    let room = keep.max(1);
-    let mut at = pos;
-    while at < pos + len {
-        let want = (pos + len - at).min(page.len() as u64) as usize;
-        let n = src.read_at(&mut page[..want], at)?;
-        // Given `keep` at a time at most (and what `out` has spare), as `judge` holds it.
-        let mut fed = 0;
-        loop {
-            out.clear();
-            let step = decoder.feed_upto(&page[fed..n], out, room)?;
-            held(out);
-            if !out.is_empty() && !each(Item::Data(Cow::Borrowed(out))) {
-                return Ok(Redone::Stopped);
-            }
-            match step {
-                Some((_, true)) => return Ok(Redone::Whole),
-                Some((used, false)) if out.len() >= room => fed += used, // on with the rest
-                Some((used, false)) if n > 0 && fed + used == n => break,
-                _ => return Ok(Redone::Cut),
-            }
-        }
-        at += n as u64;
-    }
-    Ok(if len == 0 { Redone::Whole } else { Redone::Cut })
-}
-
-/// A compressed part's bytes as items for the framer (§16.6), one at a time: `each` gets every
-/// item as it is found and returns false to stop. Every member's output is one `Item::Data`.
-pub fn for_each_item(codec: Codec, data: &[u8], each: &mut dyn FnMut(Item<'_>) -> bool) {
-    read_items(codec, data, usize::MAX, each).expect("bytes in memory read without error");
-}
-
-/// All the items of a compressed part, owned (`for_each_item` streams them instead).
-pub fn items(codec: Codec, data: &[u8]) -> Vec<Item<'static>> {
+/// All the items of a compressed part, owned. An error where a decoder gets no memory.
+pub fn items(codec: Codec, data: &[u8]) -> io::Result<Vec<Item<'static>>> {
     let mut all = Vec::new();
-    for_each_item(codec, data, &mut |item| {
+    read_items(codec, data, &mut |item| {
         all.push(item.into_owned());
         true
-    });
-    all
+    })?;
+    Ok(all)
 }
 
 /// One member holding `data`. An error where the codec gets no memory (`OutOfMemory`; `flate2` ends the
@@ -1058,6 +928,11 @@ mod tests {
         super::decode_alone(codec, data).unwrap()
     }
 
+    /// [`super::items`], with memory for it.
+    fn items(codec: Codec, data: &[u8]) -> Vec<Item<'static>> {
+        super::items(codec, data).unwrap()
+    }
+
     /// How the member at the start of some bytes decoded (§16.6 rule 1).
     #[derive(Debug, PartialEq, Eq)]
     enum Member {
@@ -1253,27 +1128,6 @@ mod tests {
         }
     }
 
-    /// A part that shrinks once its first member has passed its check: from the `shrink_at`th read
-    /// from its start on, that member has only its first `cut` bytes (a failed batch cut back from
-    /// the active part while a reader holds no lock).
-    struct Shrinking<'a> {
-        data: &'a [u8],
-        first: usize,
-        cut: usize,
-        shrink_at: usize,
-        starts: std::cell::Cell<usize>,
-    }
-
-    impl Source for Shrinking<'_> {
-        fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-            if offset == 0 {
-                self.starts.set(self.starts.get() + 1);
-            }
-            let shrunk = self.starts.get() >= self.shrink_at && (offset as usize) < self.first;
-            self.data[..if shrunk { self.cut } else { self.data.len() }].read_at(buf, offset)
-        }
-    }
-
     #[test]
     fn a_damaged_member_ends_with_a_break_also_when_it_is_the_last() {
         // Its unfinished last line goes: nothing follows to join it to, and a reader must not
@@ -1313,11 +1167,7 @@ mod tests {
                 b"junk".to_vec(),
                 Vec::new(),
             ] {
-                let src = Prefix {
-                    src: &part[..],
-                    len: u64::MAX,
-                };
-                let end = read_items(codec, &src, usize::MAX, &mut |_| true).unwrap();
+                let end = read_items(codec, &part[..], &mut |_| true).unwrap();
                 assert_eq!(end, part.len() as u64, "{codec:?}");
             }
         }
@@ -1339,7 +1189,7 @@ mod tests {
             let first = fixture(codec, b"a\t1\n");
             let part = [first.clone(), fixture(codec, b"a\n")].concat();
             let mut got = Vec::new();
-            let end = read_items(codec, &Back(&part, first.len()), usize::MAX, &mut |item| {
+            let end = read_items(codec, &Back(&part, first.len()), &mut |item| {
                 got.push(item.into_owned());
                 true
             });
@@ -1382,7 +1232,7 @@ mod tests {
                         during: from..to,
                     };
                     let mut given = false;
-                    let end = read_items(codec, &src, usize::MAX, &mut |item| {
+                    let end = read_items(codec, &src, &mut |item| {
                         given = item == Item::Data(b"a\n".to_vec().into());
                         true
                     });
@@ -1393,53 +1243,6 @@ mod tests {
                 }
             }
             assert!(whole >= 16, "{codec:?}: {whole}"); // (those that saw no older size at least)
-        }
-    }
-
-    #[test]
-    fn a_member_that_shrinks_between_its_two_passes_is_cut_short_and_ends_with_a_break() {
-        // Judged complete, then given again a page at a time: bytes that end sooner are reported,
-        // and the member's unfinished line goes, as for any damaged member; the next member is
-        // read as it was.
-        for codec in codecs() {
-            // longer than a page of compressed bytes and than a bzip2 block, so that it is judged as it is read
-            let first = fixture(codec, &noise(50_000));
-            assert!(first.len() > PAGE, "{codec:?}");
-            let part = [first.clone(), fixture(codec, b"z\t1\n")].concat();
-            let src = Shrinking {
-                data: &part,
-                first: first.len(),
-                cut: first.len() / 2,
-                // the reads from the start: gzip looks for padding, the judging, the second pass
-                shrink_at: if codec == Codec::Gzip { 3 } else { 2 },
-                starts: 0.into(),
-            };
-            let mut got = Vec::new();
-            read_items(codec, &src, 100, &mut |item| {
-                got.push(item.into_owned());
-                true
-            })
-            .unwrap();
-            let kinds: Vec<String> = got
-                .iter()
-                .map(|i| match i {
-                    Item::Data(d) => format!("Data({})", d.len()),
-                    Item::CutShort { offset, out } => format!("CutShort({offset}, {})", out.len()),
-                    Item::Corrupt { offset, out } => format!("Corrupt({offset}, {})", out.len()),
-                    Item::Break => "Break".into(),
-                })
-                .collect();
-            assert!(got.len() >= 3, "{codec:?}: {kinds:?}");
-            let n = got.len();
-            let cut = Item::CutShort {
-                offset: 0,
-                out: Vec::new().into(),
-            };
-            assert_eq!(
-                got[n - 3..],
-                [cut, Item::Break, Item::Data(b"z\t1\n".to_vec().into())],
-                "{codec:?}: {kinds:?}"
-            );
         }
     }
 
@@ -1456,95 +1259,6 @@ mod tests {
             .collect()
     }
 
-    /// `items` with each run of `Item::Data` joined into one.
-    fn glue(items: Vec<Item<'static>>) -> Vec<Item<'static>> {
-        let mut out: Vec<Item<'static>> = Vec::new();
-        for item in items {
-            match (item, out.last_mut()) {
-                (Item::Data(d), Some(Item::Data(last))) => last.to_mut().extend_from_slice(&d),
-                (item, _) => out.push(item),
-            }
-        }
-        out
-    }
-
-    /// Every item a part reader keeping `keep` bytes of a member gives.
-    fn read_all(codec: Codec, data: &[u8], keep: usize) -> Vec<Item<'static>> {
-        let mut all = Vec::new();
-        read_items(codec, data, keep, &mut |item| {
-            all.push(item.into_owned());
-            true
-        })
-        .unwrap();
-        all
-    }
-
-    #[test]
-    fn a_member_longer_than_what_is_kept_is_given_in_pieces_once_it_passed_its_check() {
-        for codec in codecs() {
-            // more than one bzip2 block (900 kB), which gives its output whole
-            let big = noise(50_000);
-            let part = [
-                fixture(codec, b"a\tx\n"),
-                fixture(codec, &big),
-                fixture(codec, b"z\t1\n"),
-            ]
-            .concat();
-            assert_eq!(items(codec, &part).len(), 3, "{codec:?}");
-            let got = read_all(codec, &part, 1000);
-            assert!(got.len() > 3, "{codec:?}: {} items", got.len());
-            let data: Vec<u8> = got
-                .iter()
-                .flat_map(|i| match i {
-                    Item::Data(d) => d.to_vec(),
-                    other => panic!("{codec:?}: {other:?}"),
-                })
-                .collect();
-            assert_eq!(
-                data,
-                [&b"a\tx\n"[..], &big, b"z\t1\n"].concat(),
-                "{codec:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn what_is_kept_changes_no_item_of_a_damaged_part() {
-        // The damage of §16.6 is judged the same whatever part of a member is held: a member cut
-        // short before another, a corrupt one in the middle, a cut tail, gzip's zero padding.
-        for codec in codecs() {
-            let big = noise(5_000);
-            let a = fixture(codec, &big);
-            let mut corrupt = fixture(codec, &big);
-            let n = corrupt.len();
-            if codec == Codec::Gzip {
-                corrupt[n - 8] ^= 1
-            } else {
-                corrupt[n / 2] ^= 0xff
-            }
-            let z = fixture(codec, b"z\t1\n");
-            let mut parts = vec![
-                [&a[..a.len() / 2], &z[..]].concat(),
-                [&a[..], &corrupt, &z].concat(),
-                [&a[..], &z, &a[..a.len() - 5]].concat(),
-                Vec::new(),
-            ];
-            if codec == Codec::Gzip {
-                parts.push([&a[..], &[0u8; 70_000], &z].concat());
-            }
-            for (i, part) in parts.iter().enumerate() {
-                let want = glue(items(codec, part));
-                for keep in [0, 100, 70_000] {
-                    assert_eq!(
-                        glue(read_all(codec, part, keep)),
-                        want,
-                        "{codec:?} part {i} keep {keep}"
-                    );
-                }
-            }
-        }
-    }
-
     #[test]
     fn a_read_that_stops_at_the_first_member_reads_no_further_than_it_needs() {
         for codec in codecs() {
@@ -1557,7 +1271,7 @@ mod tests {
                 reached: std::cell::Cell::new(0),
             };
             let mut seen = 0;
-            read_items(codec, &src, usize::MAX, &mut |_| {
+            read_items(codec, &src, &mut |_| {
                 seen += 1;
                 false
             })
@@ -1569,30 +1283,6 @@ mod tests {
                 src.reached.get(),
                 part.len()
             );
-        }
-    }
-
-    /// A member that compresses at the formats' best ratios (deflate 1032 to one, zstd far
-    /// more): one 64 KiB page of it decoded at once was 64 MiB of output for deflate, 2 GiB for
-    /// zstd, before the read looked at it. A read that keeps 1 MiB holds no more than a few.
-    #[test]
-    fn a_read_that_keeps_little_holds_little_of_a_member_that_compresses_well() {
-        let zeros = vec![0u8; 16 << 20];
-        for codec in codecs() {
-            let data = encode_member(codec, &zeros).unwrap();
-            HELD.with(|h| h.set(0));
-            let (mut total, mut largest) = (0, 0);
-            read_items(codec, &data[..], 1 << 20, &mut |item| {
-                if let Item::Data(out) = item {
-                    total += out.len();
-                    largest = largest.max(out.len());
-                }
-                true
-            })
-            .unwrap();
-            assert_eq!(total, zeros.len(), "{codec:?}: every byte, in pieces");
-            let held = HELD.with(|h| h.get()).max(largest);
-            assert!(held < 3 << 20, "{codec:?} held {held} bytes at once");
         }
     }
 

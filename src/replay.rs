@@ -191,8 +191,6 @@ pub struct Replay {
     /// Where a loose file's lines go, as the file has them, for a rewrite that plans from them or
     /// writes them ([`crate::loose`]); None unless asked for. Rows are then not read.
     pub(crate) lines: Option<crate::loose::Sink>,
-    /// Stop reading a loose file at its first keyed line.
-    pub(crate) head: bool,
     first_line: bool,
     part: PathBuf,
     warn: Option<WarnFn>,
@@ -315,7 +313,6 @@ impl Replay {
             loose_defaults: Vec::new(),
             lines_read: 0,
             lines: None,
-            head: false,
             first_line: false,
             part: PathBuf::new(),
             warn,
@@ -395,7 +392,8 @@ impl Replay {
         }
         if !self.format.strict {
             let mark = first && line.bom;
-            return self.loose(line.raw, body, mark, (line.number, line.offset), sink);
+            self.loose(line.raw, body, mark, (line.number, line.offset), sink);
+            return true;
         }
         let text = String::from_utf8_lossy(body);
         if matches!(text, Cow::Owned(_)) {
@@ -424,7 +422,7 @@ impl Replay {
         mark: bool,
         at: (u64, u64),
         sink: &mut dyn Sink,
-    ) -> bool {
+    ) {
         const BOM: &[u8] = b"\xef\xbb\xbf";
         let marked: Vec<u8>;
         let body = if mark {
@@ -444,14 +442,13 @@ impl Replay {
                 Cow::Borrowed(raw)
             };
             lines.lock().expect("a planner never panics").line(&raw);
-            return true;
+            return;
         }
         let text = String::from_utf8_lossy(body);
         if matches!(text, Cow::Owned(_)) {
             self.not_utf8(at.0, at.1);
         }
         self.loose_line(&text, raw.last() == Some(&b'\n'), sink);
-        !(self.head && self.one_column.is_some())
     }
 
     fn not_utf8(&self, number: u64, offset: u64) {

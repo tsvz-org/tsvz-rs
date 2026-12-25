@@ -287,60 +287,6 @@ fn stamp(file: &File) -> io::Result<parts::Stamp> {
     file.metadata().map(|m| parts::Stamp::of(&m))
 }
 
-/// How many of a loose file's last bytes a delete compares ([`Seen`]).
-#[cfg(feature = "cli")]
-const CHECK_BYTES: u64 = 4096;
-
-/// A loose file as a delete found it, which appends only while the file has only grown since: the
-/// file (its inode), how long it was, and its last bytes ([`CHECK_BYTES`]). A clear, which leaves
-/// the file shorter, and a rewrite, which changes those bytes or the file, show; an append by
-/// another writer does not. (Not enough to go on from what was read, as [`crate::Store::refresh`]
-/// does: a rewrite that keeps those bytes can change any row. The delete rests on the column count
-/// alone.)
-#[cfg(feature = "cli")]
-#[derive(Debug)]
-pub(crate) struct Seen {
-    ino: u64,
-    size: u64,
-    tail: Vec<u8>,
-}
-
-#[cfg(feature = "cli")]
-impl Seen {
-    /// How `path` is now; None when it was truncated between its length and its last bytes being
-    /// read (the caller reads it again).
-    pub(crate) fn of(path: &Path) -> io::Result<Option<Seen>> {
-        use std::os::unix::fs::MetadataExt;
-        let file = File::open(path)?;
-        let meta = file.metadata()?;
-        let want = meta.len().min(CHECK_BYTES);
-        Ok(
-            bytes_at(&file, meta.len() - want, want as usize)?.map(|tail| Seen {
-                ino: meta.ino(),
-                size: meta.len(),
-                tail,
-            }),
-        )
-    }
-
-    /// How long the file was: an append made on [`Seen::grew`] is made to a file that still has
-    /// those bytes' length (the same file, no shorter; only its last bytes are compared).
-    pub(crate) fn size(&self) -> u64 {
-        self.size
-    }
-
-    /// Whether `file` is the file seen, no shorter, with the bytes it ended in.
-    fn grew(&self, file: &File) -> io::Result<bool> {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata()?;
-        if meta.ino() != self.ino || meta.len() < self.size {
-            return Ok(false);
-        }
-        let at = self.size - self.tail.len() as u64;
-        Ok(bytes_at(file, at, self.tail.len())?.is_some_and(|tail| tail == self.tail))
-    }
-}
-
 /// How `file` ends: how long it is, and where its last whole line ends, 0 where it holds none. None
 /// for that where it was not that long when it was read: a program that takes no lock cut it in
 /// between.
@@ -523,28 +469,6 @@ impl Writer {
         decide: &mut Decide<'a>,
     ) -> Result<Option<Appended>, Error> {
         self.append_batch(What::Decided(decide))
-    }
-
-    /// Append `records` only while the part is the file `seen` took, which has only grown since:
-    /// false, with nothing written, when it was cleared, rewritten or replaced (a loose delete
-    /// decides from the head of the file it read, which other writers' appends leave as it was).
-    #[cfg(feature = "cli")]
-    pub(crate) fn append_if_grown(
-        &mut self,
-        records: &[Record],
-        seen: &Seen,
-    ) -> Result<bool, Error> {
-        let payload = encode(records, self.format)?;
-        let (store, member_size, fsync) = (self.store.clone(), self.member_size as u64, self.fsync);
-        let appended = self.append_decided(&mut |lock| {
-            let grew = seen.grew(lock.file()).map_err(|e| Error::io(&store, e))?;
-            Ok(grew.then(|| Batch {
-                payload: payload.as_bytes().into(),
-                member_size,
-                fsync,
-            }))
-        })?;
-        Ok(appended.is_some())
     }
 
     fn append_batch(&mut self, mut what: What<'_, '_>) -> Result<Option<Appended>, Error> {
@@ -1501,7 +1425,7 @@ mod tests {
         w.append(&[Record::from_args("c", &["3".into()])]).unwrap();
         let all = fs::read(&p).unwrap();
         assert!(all.starts_with(&first));
-        assert_eq!(crate::codec::items(crate::name::Codec::Gzip, &all).len(), 3);
+        assert_eq!(crate::codec::items(crate::name::Codec::Gzip, &all).unwrap().len(), 3);
         assert_eq!(
             read(&p).into_iter().map(|r| r.0).collect::<Vec<_>>(),
             vec!["a", "bbbbbbbbbbbbbbbbbbbb", "c"]
@@ -1521,7 +1445,7 @@ mod tests {
         w.append(&[row("a"), row("b"), marker, row("c"), row("d")])
             .unwrap();
         let members: Vec<usize> =
-            crate::codec::items(crate::name::Codec::Gzip, &fs::read(&p).unwrap())
+            crate::codec::items(crate::name::Codec::Gzip, &fs::read(&p).unwrap()).unwrap()
                 .iter()
                 .map(|i| match i {
                     crate::codec::Item::Data(out) => out.iter().filter(|&&b| b == b'\n').count(),
@@ -1760,54 +1684,10 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "cli")]
-    #[test]
-    fn an_append_made_on_what_was_read_is_made_to_a_file_that_only_grew() {
-        // A loose delete appends its key alone only to the file it read, or that file with more
-        // appended: cleared meanwhile, with no keyed line left, the key alone would be a row.
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("s.tsv");
-        fs::write(&p, "a\t1\nb\t2\n").unwrap();
-        let seen = Seen::of(&p).unwrap().unwrap();
-        let gone = [Record::from_args("a", &[])];
-        let mut w = Writer::open(&p).unwrap();
-        // another writer appended meanwhile: the head is as it was
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&p)
-            .unwrap()
-            .write_all(b"c\t3\n")
-            .unwrap();
-        assert!(w.append_if_grown(&gone, &seen).unwrap());
-        assert_eq!(fs::read(&p).unwrap(), b"a\t1\nb\t2\nc\t3\na\n");
-        // cleared, then rows of other columns written until it is as long again: not that file
-        fs::write(&p, "").unwrap();
-        assert!(!w.append_if_grown(&gone, &seen).unwrap());
-        fs::write(&p, "x\ny\nzzzzzzzzzzzzzzzzzzzz\n").unwrap();
-        assert!(!w.append_if_grown(&gone, &seen).unwrap());
-        // rewritten in place at the same length
-        fs::write(&p, "a\t1\nb\t3\n").unwrap();
-        assert!(!w.append_if_grown(&gone, &seen).unwrap());
-        // replaced by another file with the same bytes: renamed over it while the old one is held
-        // open, so that the new one cannot take its inode (ext4 gives a freed inode to the next
-        // file made, and a file with the same bytes and inode is the file the delete read)
-        let held = fs::File::open(&p).unwrap();
-        let other = dir.path().join("s.tsv.new");
-        fs::write(&other, "a\t1\nb\t2\n").unwrap();
-        fs::rename(&other, &p).unwrap();
-        assert!(!w.append_if_grown(&gone, &seen).unwrap());
-        drop(held);
-        assert_eq!(fs::read(&p).unwrap(), b"a\t1\nb\t2\n", "nothing written");
-        let now = Seen::of(&p).unwrap().unwrap();
-        assert!(w.append_if_grown(&gone, &now).unwrap());
-        assert_eq!(fs::read(&p).unwrap(), b"a\t1\nb\t2\na\n");
-    }
-
-    #[cfg(feature = "cli")]
     #[test]
     fn bytes_beyond_the_end_of_a_file_truncated_meanwhile_are_none_not_an_error() {
-        // `Seen::of` and `grew` take a length, then read the bytes before it: another process
-        // may truncate the file between the two.
+        // `last_line` takes a length, then reads the bytes before it: another process may truncate
+        // the file between the two.
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsv");
         fs::write(&p, "a\t1\nb\t2\n").unwrap();
@@ -1838,7 +1718,7 @@ mod tests {
             return String::from_utf8_lossy(&bytes).into_owned();
         };
         let mut out = Vec::new();
-        for item in codec::items(codec, &bytes) {
+        for item in codec::items(codec, &bytes).unwrap() {
             match item {
                 codec::Item::Data(d) => out.extend_from_slice(&d),
                 other => panic!("{other:?}"),
@@ -2036,20 +1916,10 @@ mod tests {
         // Its decoded text may not end with a newline, which an append does not decode to see:
         // each member it appends to a file that holds something begins with one (an empty line,
         // read as nothing), so the last line is ended (0.2.1 joined it: `b<TAB>2c<TAB>3`).
-        use crate::codec::{Item, for_each_item};
         use crate::name::Codec;
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsv.gz");
-        let text = |p: &Path| {
-            let mut out = Vec::new();
-            for_each_item(Codec::Gzip, &fs::read(p).unwrap(), &mut |item| {
-                if let Item::Data(d) = item {
-                    out.extend_from_slice(&d);
-                }
-                true
-            });
-            String::from_utf8(out).unwrap()
-        };
+        let text = text_at;
         let row = |k: &str, v: &str| Record::from_args(k, &[v.into()]);
         fs::write(
             &p,

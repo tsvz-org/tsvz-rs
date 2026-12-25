@@ -558,45 +558,26 @@ fn a_loose_delete_of_a_key_of_only_whitespace_writes_nothing() {
     assert_eq!(records(dir, &["keys", "o.tsv"]).1, "a\nb\n");
 }
 
-/// What the read of the head warns of is said once, though a file of one column is read again
-/// from the start.
+/// A delete in a loose file of one column reads all of it, and says once what it is warned of; one that
+/// only appends deletions, or writes nothing, reads no row and says nothing, as a `set` does.
 #[test]
-fn a_loose_delete_says_what_the_head_warns_of_once() {
-    let d = tempfile::tempdir().unwrap();
-    let dir = d.path();
-    let warned = |name: &str, bytes: &[u8]| {
-        fs::write(dir.join(name), bytes).unwrap();
-        records(dir, &["delete", name, "zz"])
-            .2
-            .matches("line 1 is not valid UTF-8")
-            .count()
-    };
-    assert_eq!(warned("w1.tsv", b"#\xff\na\nb\n"), 1);
-    assert_eq!(warned("w2.tsv", b"#\xff\na\t1\n"), 1);
-    assert_eq!(warned("w3.tsv", b"#\xff\n"), 1);
-}
-
-/// What the read of a compressed file's head says is said once, with the file's name, whether
-/// the head finds a keyed line (and the read stops there) or not (and the whole file is read).
-#[test]
-fn a_compressed_loose_delete_says_its_warnings_once_and_names_the_file() {
+fn a_loose_delete_says_once_what_the_rows_it_reads_warn_of() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     let gz = |t: &[u8]| tsvz::codec::encode_member(tsvz::name::Codec::Gzip, t).unwrap();
-    for (name, bytes) in [
-        ("w4.tsv.gz", gz(b"#\xff\na\t1\n")),
-        ("w5.tsv.gz", [gz(b"#\xff\n"), gz(b"a\t1\n")].concat()),
-        ("w6.tsv.gz", gz(b"#\xff\n")),
-        ("w7.tsv.gz", gz(b"#\xff\na\nb\n")),
+    for (text, said) in [
+        (&b"#\xff\na\nb\n"[..], 1),
+        (b"#\xff\na\t1\n", 0),
+        (b"#\xff\n", 0),
     ] {
-        fs::write(dir.join(name), bytes).unwrap();
-        let (code, _, err) = records(dir, &["delete", name, "zz"]);
-        assert_eq!(code, 0, "{name}: {err}");
-        assert_eq!(err.lines().count(), 1, "{name}: {err}");
-        assert!(
-            err.contains(&format!("{name}: line 1 is not valid UTF-8")),
-            "{name}: {err}"
-        );
+        for (name, bytes) in [("w.tsv", text.to_vec()), ("w.tsv.gz", gz(text))] {
+            fs::write(dir.join(name), bytes).unwrap();
+            let (code, _, err) = records(dir, &["delete", name, "zz"]);
+            assert_eq!(code, 0, "{name}: {err}");
+            assert_eq!(err.lines().count(), said, "{name}: {err}");
+            let line_1 = format!("{name}: line 1 is not valid UTF-8");
+            assert_eq!(err.matches(&line_1).count(), said, "{name}: {err}");
+        }
     }
 }
 
@@ -1128,65 +1109,44 @@ fn a_loose_scrub_and_clear_read_no_row() {
     assert!(over.is_empty(), "{over:?}");
 }
 
-/// A delete of a compressed loose file of more than one column decodes it as far as the end of the
-/// member that holds its first keyed line: the damage of that member is found and said, once, with
-/// the file's name. A first member with no keyed line, or only a header, is no matter: the read
-/// goes on into the next.
+/// A delete in a compressed loose file of more than one column reads as far as its first keyed line, in
+/// whichever member that is, and not to the member's check: damage behind it is no matter to a deletion
+/// that is appended.
 #[test]
-fn a_compressed_loose_delete_says_the_damage_of_the_member_with_its_first_key_once() {
+fn a_compressed_loose_delete_reads_no_further_than_its_first_keyed_line() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
-    let mut text = String::from("#key\tv1\tv2\tv3\n");
+    let gz = |t: &str| tsvz::codec::encode_member(tsvz::name::Codec::Gzip, t.as_bytes()).unwrap();
+    let mut rows = String::new();
     for i in 0..20_000u64 {
         let x = i
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        text.push_str(&format!("key{i:07}\t{x:016x}\t{x:016x}\tsome text here\n"));
+        rows.push_str(&format!("key{i:07}\t{x:016x}\t{x:016x}\tsome text here\n"));
     }
-    let mut member = tsvz::codec::encode_member(tsvz::name::Codec::Gzip, text.as_bytes()).unwrap();
-    assert!(member.len() > 1 << 16, "{} bytes", member.len());
-    let whole = member.clone();
-    fs::write(dir.join("ok.tsv.gz"), &whole).unwrap();
-    let middle = member.len() / 2;
-    member[middle] ^= 0xff;
-    fs::write(dir.join("big.tsv.gz"), &member).unwrap();
-    assert!(
-        records(dir, &["len", "big.tsv.gz"]).2.contains("corrupt"),
-        "a read of the whole damaged member says so"
-    );
-    let says_once = |name: &str| {
-        let (code, _, err) = records(dir, &["delete", name, "key0000005"]);
-        assert_eq!(code, 0, "{name}: {err}");
-        assert_eq!(err.lines().count(), 1, "{name}: {err}");
-        assert!(err.contains(&format!("{name}: ")), "{name}: {err}");
-        assert!(err.contains("corrupt"), "{name}: {err}");
-    };
-    says_once("big.tsv.gz");
-    // The same delete of the undamaged file: the key is gone, and the others are not.
-    assert_eq!(records(dir, &["delete", "ok.tsv.gz", "key0000005"]).0, 0);
-    assert_eq!(records(dir, &["has", "ok.tsv.gz", "key0000005"]).0, 3);
-    assert_eq!(records(dir, &["has", "ok.tsv.gz", "key0000006"]).0, 0);
-    // A header that a member holds alone, as a `clear` and a later write leave a file, and rows in a
-    // damaged member.
-    let gz = |t: &str| tsvz::codec::encode_member(tsvz::name::Codec::Gzip, t.as_bytes()).unwrap();
-    let rows = &text[text.find('\n').unwrap() + 1..];
-    let mut second = gz(rows);
+    let header = "#key\tv1\tv2\tv3\n";
+    let one = gz(&format!("{header}{rows}"));
+    let mut bad = one.clone();
+    let middle = bad.len() / 2;
+    bad[middle] ^= 0xff;
+    let mut second = gz(&rows);
     let middle = second.len() / 2;
     second[middle] ^= 0xff;
-    fs::write(
-        dir.join("hdr.tsv.gz"),
-        [gz("#key\tv1\tv2\tv3\n"), second].concat(),
-    )
-    .unwrap();
-    says_once("hdr.tsv.gz");
-    // A first member with no keyed line: the read goes on into the next.
-    fs::write(
-        dir.join("two.tsv.gz"),
-        [gz("#h\n"), gz("a\t1\nb\t2\n")].concat(),
-    )
-    .unwrap();
-    assert_eq!(records(dir, &["delete", "two.tsv.gz", "a"]).0, 0);
-    assert_eq!(records(dir, &["keys", "two.tsv.gz"]).1, "b\n");
+    // (a header that a member holds alone is what a `clear` and a later write leave)
+    for (name, bytes, damaged) in [
+        ("ok.tsv.gz", one, false),
+        ("bad.tsv.gz", bad, true),
+        ("two.tsv.gz", [gz(header), second].concat(), true),
+    ] {
+        fs::write(dir.join(name), &bytes).unwrap();
+        let err = records(dir, &["len", name]).2;
+        assert_eq!(err.contains("corrupt"), damaged, "{name}: {err}");
+        let (code, _, err) = records(dir, &["delete", name, "key0000005"]);
+        assert_eq!((code, err.as_str()), (0, ""), "{name}");
+        assert_eq!(records(dir, &["has", name, "key0000005"]).0, 3, "{name}");
+        assert_eq!(records(dir, &["has", name, "key0000006"]).0, 0, "{name}");
+        assert!(fs::read(dir.join(name)).unwrap().starts_with(&bytes));
+    }
 }
 
 /// A compressed loose delete decides from the file as the whole read sees it, also when a member
@@ -1243,7 +1203,12 @@ fn a_compressed_loose_delete_after_a_cut_comment_member_decides_as_the_whole_rea
             assert!(key.starts_with("k7"), "{why}: {key}");
             let (code, _, err) = records(dir, &["delete", name, &key]);
             assert_eq!(code, 0, "{why}: {err}");
-            assert_eq!(err.matches("cut short").count(), 1, "{why}: {err}");
+            // (a deletion that is appended reads no row, and so says nothing)
+            assert_eq!(
+                err.matches("cut short").count(),
+                usize::from(one),
+                "{why}: {err}"
+            );
             assert_eq!(
                 records(dir, &["has", name, &key]).0,
                 3,

@@ -1651,9 +1651,8 @@ thread_local! {
         Default::default();
 }
 
-/// A step of an attempt (of a loose delete: after it took the file's size, after its head read, before
-/// a rewrite; of a scrub and a clear: before the read, after it): where a test lets another process
-/// act ([`BETWEEN`]).
+/// A step of an attempt (of a scrub and a clear: before the read, after it; of a loose delete's rewrite:
+/// before it is written): where a test lets another process act ([`BETWEEN`]).
 fn between() {
     #[cfg(test)]
     {
@@ -1676,108 +1675,92 @@ pub(crate) enum LooseDelete {
     Nothing,
 }
 
-/// Delete keys from a loose file (§20.2 `delete`, and a `pop` or `popitem` in a file of one column),
-/// from the file's column count alone: more than one column, a key alone is a deletion, appended
-/// for each key asked, live or not, and only while the file is as the read found it; one column,
-/// where a key alone is a row and no line can delete, a rewrite without the lines of the keys
-/// ([`loose::WithoutPlan`]); no keyed line yet, nothing, since a key alone would set one column and
-/// be a row. The file is read only as far as its first keyed line (a compressed one to the end of
-/// the member that holds it); the whole file is read for a rewrite, at one column only. A missing
-/// file is created (§20.2.2).
-///
-/// `keys` gives the keys, as a reader names them ([`loose::name`]), at each attempt, and once more
-/// just before the read that a rewrite is planned from: what a `pop` takes is what is there then.
+/// Delete `keys`, as a reader names them ([`loose::name`]), from a loose file (§20.2 `delete`), as the
+/// file's column count says: more than one column, a key alone is a deletion, appended for each key
+/// asked, live or not; one column, where a key alone is a row and no line can delete, a rewrite
+/// without the lines of the keys ([`take_out`]); no keyed line yet, nothing, since a key alone would
+/// set one column and be a row. The count is taken from the file's first keyed line under the lock that
+/// the append holds ([`crate::store::first_count`]), so that no other writer clears or rewrites the file
+/// in between. A missing file is created (§20.2.2).
 #[cfg(feature = "cli")]
 pub(crate) fn delete_loose(
     store: &Path,
     options: &Options,
-    keys: &mut dyn FnMut() -> Result<Vec<String>, Error>,
+    keys: &[String],
 ) -> Result<LooseDelete, Error> {
     let d = loose_delimiter(store, options)?.expect("a loose file");
-    let mut meanwhile = "rewritten"; // what the file was being when it kept changing
+    let codec = parts::unnumbered(store)?.codec;
+    let mut writer = Writer::open(store)?
+        .warnings(options.warnings.clone())
+        .delimiter(options.delimiter);
+    if keys.is_empty() && !parts::list(store)?.is_empty() {
+        return Ok(LooseDelete::Nothing);
+    }
+    let tombstones: Vec<crate::write::Record> = keys
+        .iter()
+        .map(|key| crate::write::Record::Tombstone { key: key.clone() })
+        .collect();
+    let payload = crate::write::encode(&tombstones, writer.format())?;
     for _ in 0..ATTEMPTS {
-        let Some(part) = parts::list(store)?.into_iter().next() else {
-            keys()?; // (fails for a `pop`, which makes no file)
-            Writer::open(store)?
-                .warnings(options.warnings.clone())
-                .delimiter(options.delimiter)
-                .append(&[])?;
-            return Ok(LooseDelete::Nothing);
-        };
-        let Some(seen) =
-            crate::write::Seen::of(&part.path).map_err(|e| Error::io(&part.path, e))?
-        else {
-            meanwhile = "read"; // truncated while its end was being read
-            continue;
-        };
-        between();
-        // The head's warnings are held: at one column the whole read below says them again.
-        let held: Arc<Mutex<Vec<Warning>>> = Arc::default();
-        let hold: crate::WarnFn = {
-            let held = held.clone();
-            Arc::new(move |w: &Warning| held.lock().unwrap().push(w.clone()))
-        };
-        // No further than the size seen: the decision (the column count) never rests on a first
-        // keyed line appended since.
-        let head = Store::open(
-            store,
-            Options {
-                scope: Scope::KeysOnly,
-                verify: false,
-                skip_unreadable: false,
-                head: Some(seen.size()),
-                warnings: Some(hold),
-                ..options.clone()
-            },
-        )?;
-        between();
-        let say = || {
-            for w in held.lock().unwrap().iter() {
-                options.warnings.iter().for_each(|f| f(w));
+        let mut cells = None;
+        let done = writer.append_decided(&mut |lock| {
+            let io = |e: io::Error| Error::io(store, e);
+            let size = lock.file().metadata().map_err(io)?.len();
+            cells = crate::store::first_count(lock.file(), size, codec, d).map_err(io)?;
+            Ok(cells.filter(|&n| n > 1).map(|_| crate::write::Batch {
+                payload: payload.as_bytes().into(),
+                member_size: DEFAULT_MEMBER_SIZE,
+                fsync: false,
+            }))
+        });
+        match (done, cells) {
+            (Err(Error::Missing(_)), _) => {
+                writer.append(&[])?;
+                return Ok(LooseDelete::Nothing);
             }
+            (Ok(Some(_)), _) => return Ok(LooseDelete::Appended(tombstones.len())),
+            (Ok(None), None) => return Ok(LooseDelete::Nothing),
+            (Err(e), _) => return Err(e),
+            (Ok(None), Some(_)) => {}
+        }
+        if let Some(done) = take_out(store, options, &mut || Ok(keys.to_vec()))? {
+            return Ok(done);
+        }
+        // Another program has written the file anew since, with more columns or none.
+    }
+    Err(kept_changing(store))
+}
+
+#[cfg(feature = "cli")]
+fn kept_changing(store: &Path) -> Error {
+    Error::Refused(format!(
+        "{}: delete skipped: the file kept changing while it was being rewritten; nothing was written",
+        store.display()
+    ))
+}
+
+/// Rewrite a loose file of one column without the lines of some keys (its `delete`, `pop` and
+/// `popitem`), read, planned and written under the file's lock ([`loose::WithoutPlan`]). `keys` gives
+/// the keys, as a reader names them, just before the read that the rewrite is planned from: what a
+/// `pop` takes is what is there then. None, with nothing written, where the file does not have one
+/// column, or is gone.
+#[cfg(feature = "cli")]
+pub(crate) fn take_out(
+    store: &Path,
+    options: &Options,
+    keys: &mut dyn FnMut() -> Result<Vec<String>, Error>,
+) -> Result<Option<LooseDelete>, Error> {
+    let d = loose_delimiter(store, options)?.expect("a loose file");
+    let codec = parts::unnumbered(store)?.codec;
+    for _ in 0..ATTEMPTS {
+        let file = match open_to_rewrite(store) {
+            Err(e) if gone(&e) => return Ok(None),
+            file => file?,
         };
-        let one = head.one_column();
-        // After the head was read: a `pop`, which asks for lines to go at one column only, asks for
-        // none where the file has several by now, and decides again.
-        let names = keys()?;
-        if one.is_none() || names.is_empty() {
-            say();
-            return Ok(LooseDelete::Nothing); // a key alone would set one column, and be a row
-        }
-        if one == Some(false) {
-            let tombstones: Vec<crate::write::Record> = names
-                .iter()
-                .map(|key| crate::write::Record::Tombstone { key: key.clone() })
-                .collect();
-            // Appended only to the file as it was read, or that file with more appended by another
-            // writer: one cleared meanwhile, with no keyed line left, would take a key alone for
-            // a row.
-            let appended = Writer::open(store)?
-                .warnings(options.warnings.clone())
-                .delimiter(options.delimiter)
-                .append_if_grown(&tombstones, &seen);
-            match appended {
-                Ok(false) | Err(Error::Missing(_)) => {
-                    meanwhile = "read"; // another writer cleared or rewrote it since the read
-                    continue;
-                }
-                Ok(true) => {
-                    say();
-                    return Ok(LooseDelete::Appended(tombstones.len()));
-                }
-                Err(e) => {
-                    say();
-                    return Err(e);
-                }
-            }
-        }
-        // One column: asked again, planned in a whole read and written in a second, all under the
-        // file's lock.
-        let file = open_to_rewrite(&part.path)?;
-        let held = lock_to_read(&file, &part.path)?;
-        let before = stamp(&part.path)?;
-        let gone = keys()?.into_iter().collect();
-        let plan = Arc::new(Mutex::new(loose::WithoutPlan::new(d, gone)));
+        let held = lock_to_read(&file, store)?;
+        let before = stamp(store)?;
+        let names = keys()?.into_iter().collect();
+        let plan = Arc::new(Mutex::new(loose::WithoutPlan::new(d, names)));
         let s = Store::open(store, planned(options, &plan))?;
         if s.incomplete() {
             return Err(Error::Refused(format!(
@@ -1787,8 +1770,8 @@ pub(crate) fn delete_loose(
         }
         let decided = plan.lock().expect("a planner never panics").finish();
         let kept = match decided {
-            None => continue, // the file changed since its first line was read
-            Some(None) => return Ok(LooseDelete::Nothing), // no line is one of the keys
+            None => return Ok(None),
+            Some(None) => return Ok(Some(LooseDelete::Nothing)), // no line is one of the keys
             Some(Some(kept)) => kept,
         };
         let Some(content) = write_kept(store, options, kept)? else {
@@ -1797,23 +1780,20 @@ pub(crate) fn delete_loose(
         between();
         // A damaged file is backed up by the rewrite itself, under its lock, once: an attempt that
         // loses its race to another writer makes no copy.
-        let raw = stored(&part.path, &content, part.codec, DEFAULT_MEMBER_SIZE)?;
+        let raw = stored(store, &content, codec, DEFAULT_MEMBER_SIZE)?;
         let mut kept = None;
         let damaged = s.damaged().then_some(&mut kept);
-        let written = rewrite(&part.path, &raw, before, held, None, damaged);
+        let written = rewrite(store, &raw, before, held, None, damaged);
         if let Some(copy) = &kept {
-            tell_kept(&part.path, copy, options);
+            tell_kept(store, copy, options);
         }
         match written? {
             None => continue, // another writer committed after the read
-            Some(true) => return Ok(LooseDelete::Rewrote),
-            Some(false) => return Ok(LooseDelete::Nothing),
+            Some(true) => return Ok(Some(LooseDelete::Rewrote)),
+            Some(false) => return Ok(Some(LooseDelete::Nothing)),
         }
     }
-    Err(Error::Refused(format!(
-        "{}: delete skipped: the file kept changing while it was being {meanwhile}; nothing was written",
-        store.display()
-    )))
+    Err(kept_changing(store))
 }
 
 #[cfg(test)]
@@ -2271,9 +2251,9 @@ mod tests {
     #[test]
     #[cfg(feature = "cli")]
     fn a_loose_delete_waiting_for_the_lock_while_the_file_is_cleared_writes_no_key_alone() {
-        // A clear lands between the delete's read (two columns) and its append: a key alone,
-        // written to the file as it is now, with no keyed line, would be a row of one column. The
-        // append is made only to the file as it was read; the delete reads it again, finds none.
+        // The file had two columns when the delete came; a clear lands before it gets the lock. A key
+        // alone, written to the file as it is now, with no keyed line, would be a row of one column.
+        // The delete counts the columns under the lock, and finds none.
         use std::time::{Duration, Instant};
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsv");
@@ -2301,7 +2281,7 @@ mod tests {
     /// `delete KEY` in the loose file `p`.
     #[cfg(feature = "cli")]
     fn delete(p: &Path, options: &Options, key: &str) -> Result<LooseDelete, Error> {
-        delete_loose(p, options, &mut || Ok(vec![key.to_string()]))
+        delete_loose(p, options, &[key.to_string()])
     }
 
     /// Queue what another process does at each step of the next scrub, clear or loose delete in this
@@ -2314,47 +2294,17 @@ mod tests {
     #[cfg(feature = "cli")]
     fn a_pop_in_a_file_that_has_two_columns_by_now_writes_nothing() {
         // `pop` found one column, where it asks for the row's lines to go; another program then wrote
-        // the file anew with two. Its keys are asked after the head is read: a deletion appended for
-        // the one named before would take a row that nobody was given.
+        // the file anew with two, or removed it: a deletion appended for the row named before would
+        // take one that nobody was given.
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsv");
+        let mut keys = || Ok(vec!["k".to_string()]);
         fs::write(&p, "k\t1\n").unwrap();
-        let two = std::rc::Rc::new(std::cell::Cell::new(false));
-        let seen = two.clone();
-        meanwhile(vec![Box::new(|| {}), Box::new(move || seen.set(true))]);
-        let mut keys = || {
-            Ok(if two.get() {
-                Vec::new()
-            } else {
-                vec!["k".to_string()]
-            })
-        };
-        assert_eq!(
-            delete_loose(&p, &opts(), &mut keys).unwrap(),
-            LooseDelete::Nothing
-        );
+        assert_eq!(take_out(&p, &opts(), &mut keys).unwrap(), None);
         assert_eq!(fs::read(&p).unwrap(), b"k\t1\n");
-    }
-
-    #[test]
-    #[cfg(feature = "cli")]
-    fn a_loose_delete_decides_from_no_line_appended_after_it_took_the_file_s_size() {
-        // An empty file; the delete takes its size (nothing); another process appends `a<TAB>1`;
-        // the head read would see two columns; a clear empties the file again, the same inode;
-        // under the lock the file is as first seen, so a key alone appended now would be a row of
-        // one column. The head read goes no further than the size seen, finds no keyed line, and
-        // the delete writes nothing (0.2.1 appended `k`).
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("s.tsv");
-        fs::write(&p, "").unwrap();
-        let (a, b) = (p.clone(), p.clone());
-        meanwhile(vec![
-            Box::new(move || fs::write(a, "a\t1\n").unwrap()),
-            Box::new(move || fs::write(b, "").unwrap()),
-        ]);
-        let done = delete(&p, &opts(), "k").unwrap();
-        assert_eq!(done, LooseDelete::Nothing);
-        assert_eq!(fs::read_to_string(&p).unwrap(), "");
+        fs::remove_file(&p).unwrap();
+        assert_eq!(take_out(&p, &opts(), &mut keys).unwrap(), None);
+        assert!(!p.exists());
     }
 
     #[test]
@@ -2375,7 +2325,7 @@ mod tests {
             let mut f = OpenOptions::new().append(true).open(q).unwrap();
             f.write_all(&gz("d\n")).unwrap();
         };
-        meanwhile(vec![Box::new(|| {}), Box::new(|| {}), Box::new(append)]);
+        meanwhile(vec![Box::new(append)]);
         let said = Arc::new(Mutex::new(Vec::new()));
         let hear = said.clone();
         let options = Options {
@@ -2408,9 +2358,7 @@ mod tests {
     #[test]
     #[cfg(feature = "cli")]
     fn a_loose_delete_waiting_for_the_lock_while_another_writer_appends_still_deletes() {
-        // The delete's append is made to the file as it was read with more appended, not refused
-        // for the append. The wait for the lock is one append, and the delete's retry masks a
-        // refusal of it (a stamp check passes this test), so the test below pins the property.
+        // Its deletion goes behind the row that came while it waited.
         use std::time::{Duration, Instant};
         let dir = tempfile::tempdir().unwrap();
         for name in ["s.tsv", "s.tsv.gz"] {
@@ -2469,11 +2417,8 @@ mod tests {
     #[test]
     #[cfg(feature = "cli")]
     fn a_loose_delete_beside_a_writer_that_keeps_appending_is_never_refused_for_it() {
-        // A check of the file's stamp (size, mtime) against the one before the head read refused
-        // (`kept changing`) a delete that each of its three tries found overtaken by an append (2
-        // of 150 beside six writers). Only a clear or a rewrite matters: the file's head sets its
-        // column count. A stamp check fails this test every time (500 deletes, 3 tries each; 30 of
-        // 30 runs measured).
+        // Decided from a read before the lock, a delete that each of its three tries found overtaken by
+        // an append was once refused (`kept changing`; 2 of 150 beside six writers).
         use std::sync::atomic::{AtomicBool, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsv");

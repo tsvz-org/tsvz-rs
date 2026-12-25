@@ -58,10 +58,9 @@ fn one_gzip_member(path: &Path, rows: u64) -> u64 {
 
 /// A delete in a compressed loose file of more than one column holds no more of the member that
 /// holds its first keyed line than a member of the default size (1 MiB), however large it is: it
-/// decodes the member to its check, then again as far as that line. 0.2.0 held the whole file and
-/// the member's whole output: on 400,000 rows (23 MiB of text, one gzip member), its test build
-/// peaked 65 MiB above a `len` of a one-row file, and 0.2.1's 2.4 MiB above it (2026-11-23); the
-/// test allows 4.
+/// decodes the member as far as that line. 0.2.0 held the whole file and the member's whole output: on
+/// 400,000 rows (23 MiB of text, one gzip member), its test build peaked 65 MiB above a `len` of a
+/// one-row file, and 0.2.1's 2.4 MiB above it (2026-11-23); the test allows 4.
 #[test]
 fn a_compressed_loose_delete_holds_no_more_of_a_large_member_than_its_default_size() {
     let d = tempfile::tempdir().unwrap();

@@ -1359,7 +1359,7 @@ mod tests {
 
     #[test]
     fn a_batch_is_written_at_the_member_size_in_force_where_it_starts() {
-        use crate::codec::{Item, encode_members, for_each_item};
+        use crate::codec::{Item, encode_members, items};
         use crate::name::Codec;
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz.gz");
@@ -1400,13 +1400,14 @@ mod tests {
         submit(&[row("y".repeat(40)), row("z".repeat(40))]);
         assert_eq!(ask(&e, "len").lines, ["204"]);
         let data = fs::read(&p).unwrap();
-        let mut members = Vec::new();
-        for_each_item(Codec::Gzip, &data[head.len()..], &mut |item| {
-            if let Item::Data(out) = item {
-                members.push(String::from_utf8_lossy(&out).lines().count());
-            }
-            true
-        });
+        let members: Vec<usize> = items(Codec::Gzip, &data[head.len()..])
+            .unwrap()
+            .iter()
+            .map(|item| match item {
+                Item::Data(out) => String::from_utf8_lossy(out).lines().count(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
         assert_eq!(members, [1, 202, 1, 1]);
     }
 

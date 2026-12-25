@@ -57,12 +57,6 @@ pub struct Options {
     /// (§19.10.3): a rewrite reads all it compacts. [`Options::verify`] reads every part too
     /// (§19.10.4).
     pub(crate) every_part: bool,
-    /// Read a loose file only as far as its first keyed line, which sets its column count
-    /// ([`Store::one_column`]), and no further than its first `head` bytes as stored: a decision
-    /// made from that line then never rests on a line appended since ([`crate::write::Seen`]). A
-    /// compressed file's member is still decoded to its check before its lines are used (§16.6), a
-    /// few MiB at a time when it passes the check.
-    pub(crate) head: Option<u64>,
     /// The store is read once: what a [`Store::refresh`] compares ([`Follow::known`]) is not taken
     /// (of 100 MB in 5 to 13 ms, where a `get` takes 60).
     pub(crate) once: bool,
@@ -454,24 +448,29 @@ impl SnapshotLines {
 /// false, the part ends or a data error stops it; a compressed one's decoded member after member (a
 /// line can span members; gzip's zero padding between them is skipped). What a page decodes before an
 /// error is dropped with it. The output is used before its member's check, so what it says is only a
-/// first look. The framer, for a last line that no newline ends. An error where a read fails, or a
-/// decoder gets no memory.
+/// first look. The framer, for a last line that no newline ends, and whether a whole read of the part
+/// gives these lines too. It need not where a member does not decode, or does not end before the next
+/// one begins: the bytes of such a one, cut short, stop there (§16.6), and what a decoder makes of those
+/// after them is no line of the part. An error where a read fails, or a decoder gets no memory.
 fn first_lines(
     codec: Option<Codec>,
     reader: &mut impl Read,
     first: usize,
     on_line: &mut dyn FnMut(&Line<'_>) -> bool,
-) -> std::io::Result<Framer> {
+) -> std::io::Result<(Framer, bool)> {
     // (one is made where a member begins)
     let mut decoder = codec::Decoder::Unsupported;
     let mut between = true;
+    // The bytes read of the member, where in them another begins, and how many the decoder took.
+    let (mut member, mut next_one, mut taken) = (Vec::new(), None, 0);
+    let mut sure = true;
     let mut framer = Framer::new();
     let (mut page, mut out) = (Vec::new(), Vec::new());
     let mut next = first;
     loop {
         page.resize(next, 0);
         let n = match reader.read(&mut page) {
-            Ok(0) => return Ok(framer),
+            Ok(0) => return Ok((framer, sure && between)),
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -480,10 +479,13 @@ fn first_lines(
         let mut input = &page[..n];
         let Some(codec) = codec else {
             if !framer.push(input, on_line) {
-                return Ok(framer);
+                return Ok((framer, true));
             }
             continue;
         };
+        if !between {
+            next_one = next_one.or(codec::next_start(&mut member, input, codec)?);
+        }
         // The last step filled its room: the decoder may have output still to give.
         let mut pending = false;
         while !input.is_empty() || pending {
@@ -497,16 +499,21 @@ fn first_lines(
                 }
                 decoder = codec::Decoder::new(codec)?;
                 between = false;
+                member.clear();
+                taken = 0;
+                next_one = codec::next_start(&mut member, input, codec)?;
             }
             out.clear();
             // No more output at a time than a member of the default size, however well a page
             // compresses.
             let room = DEFAULT_MEMBER_SIZE as usize;
             let Some((used, ended)) = decoder.feed_upto(input, &mut out, room)? else {
-                return Ok(framer);
+                return Ok((framer, false));
             };
+            taken += used;
+            sure &= next_one.is_none_or(|at| ended && taken <= at);
             if !framer.push(&out, on_line) {
-                return Ok(framer);
+                return Ok((framer, sure));
             }
             pending = !ended && out.len() >= room;
             if ended {
@@ -515,6 +522,8 @@ fn first_lines(
                 input = &input[used.max(1).min(input.len())..];
             } else if pending {
                 input = &input[used..]; // on with the rest of the page, or what it still gives
+            } else if used < input.len() {
+                return Ok((framer, false)); // the decoder takes no more
             } else {
                 break;
             }
@@ -531,8 +540,9 @@ const COUNT_HINT: usize = 1 << 8;
 /// How many cells the first keyed line has, its key's included, of the loose file `file`, open to be
 /// read: what a reader counts its columns by. None where its first `size` bytes hold no keyed line.
 /// It reads them no further than that line, a compressed file's as they decode ([`first_lines`]): an
-/// append asks this under its lock, and does not wait until a member of 100 MB has passed its
-/// check. It opens nothing, so a classic lock stays (docs/limitations.md).
+/// append and a delete ask this under their lock, and do not wait until a member of 100 MB has passed
+/// its check. Only a file whose first members are damaged is read as a whole read reads it, up to
+/// that line. It opens nothing, so a classic lock stays (docs/limitations.md).
 pub(crate) fn first_count(
     mut file: &File,
     size: u64,
@@ -549,10 +559,27 @@ pub(crate) fn first_count(
     }
     let mut cells = None;
     file.seek(SeekFrom::Start(0))?;
-    let framer = first_lines(codec, &mut file.take(size), COUNT_HINT, &mut |l| {
+    let (mut framer, sure) = first_lines(codec, &mut file.take(size), COUNT_HINT, &mut |l| {
         cells = count(l.raw, l.bom);
         cells.is_none()
     })?;
+    if let (Some(codec), false) = (codec, sure) {
+        (framer, cells) = (Framer::new(), None);
+        let mut on_line = |l: &Line<'_>| {
+            cells = count(l.raw, l.bom);
+            cells.is_none()
+        };
+        codec::read_items(codec, file, &mut |item| match item {
+            // (no marker counts in a loose file, so what a corrupt member gave is used, §4.10)
+            Item::Data(out) | Item::CutShort { out, .. } | Item::Corrupt { out, .. } => {
+                framer.push(&out, &mut on_line)
+            }
+            Item::Break => {
+                framer.brk();
+                true
+            }
+        })?;
+    }
     Ok(cells.or_else(|| count(framer.tail(), framer.tail_after_bom())))
 }
 
@@ -793,7 +820,6 @@ impl Store {
             if !format.strict {
                 replay.lines = options.lines.clone();
             }
-            replay.head = options.head.is_some() && !format.strict;
             // A loose rewrite works on the lines it keeps and reads no row: no key is wanted.
             let no_rows = Scope::Keys(Vec::new());
             let scope = if options.lines.is_some() && !format.strict {
@@ -917,9 +943,6 @@ impl Store {
         judge: Option<&mut SnapshotLines>,
     ) -> Result<(), Error> {
         let file = File::open(&part.path).map_err(|e| Error::io(&part.path, e))?;
-        // A head read takes the file's first bytes only; any other read, all of it.
-        let within = self.options.head.filter(|_| self.replay.head);
-        let mut reader = Read::take(&file, within.unwrap_or(u64::MAX));
         let meta = file.metadata().map_err(|e| Error::io(&part.path, e))?;
         if meta.is_dir() {
             return Err(Error::io(
@@ -933,14 +956,6 @@ impl Store {
         if part.codec.is_some_and(|c| !c.supported()) {
             return Err(unsupported(part));
         }
-        // A read that stops at a file's first keyed line holds about as much of a compressed member
-        // as a member of the default size ([`codec::read_items`] says what more): a larger one is
-        // decoded again once it passed its check. A whole read holds each member's output once.
-        let keep = if self.replay.head {
-            DEFAULT_MEMBER_SIZE as usize
-        } else {
-            usize::MAX
-        };
         let mut feed = Feed {
             replay: &mut self.replay,
             table: &mut self.table,
@@ -951,11 +966,7 @@ impl Store {
         let mut known = (last && !self.options.once).then(Known::default);
         match part.codec {
             Some(codec) => {
-                let src = codec::Prefix {
-                    src: &file,
-                    len: within.unwrap_or(u64::MAX),
-                };
-                got = codec::read_items(codec, &src, keep, &mut |item| match item {
+                got = codec::read_items(codec, &file, &mut |item| match item {
                     Item::Data(out) => framer.push(&out, &mut |l| feed.line(l)),
                     Item::CutShort { offset, out } => {
                         feed.damage();
@@ -981,7 +992,7 @@ impl Store {
             None => {
                 let mut buf = vec![0u8; 1 << 20];
                 loop {
-                    let n = match reader.read(&mut buf) {
+                    let n = match (&file).read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => n,
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -1000,16 +1011,14 @@ impl Store {
         if self.replay.stopped.is_some() {
             return Ok(());
         }
-        if last && within.is_none() {
+        if last {
             // As far as it was read, as in [`Store::follow_append`].
             let size = stamp.size.min(got);
             *self.follow.stamps.last_mut().expect("pushed above") = Some(Stamp { size, ..stamp });
         }
         if self.format.strict {
             self.replay.tail(framer.tail().len());
-        } else if (!framer.tail().is_empty() || framer.tail_after_bom())
-            && !(self.replay.head && self.replay.one_column.is_some())
-        {
+        } else if !framer.tail().is_empty() || framer.tail_after_bom() {
             // TSVZ.py reads a loose file's unterminated last line as a line (a file of only a
             // byte-order mark holds one: the mark).
             let at = (framer.number() + 1, framer.committed());
@@ -2228,6 +2237,43 @@ mod tests {
                     read * 2 < whole,
                     "{codec:?} {head:?}: {read} of {whole} bytes"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_loose_files_width_behind_a_damaged_member_is_what_a_whole_read_finds() {
+        // An append that was killed leaves its member cut short, and others follow. The look at the first
+        // lines gave the cut member's decoder the next one's bytes, and took what came out, or the cut
+        // row, for the file's first keyed line: a short row was then padded to another count than the
+        // file's, and a strict reader left it out.
+        let line = |start: &str, l: &str| format!("{start}{l}\tb\tc\n");
+        let lines = |start: &str, n| -> String {
+            noise("", n).lines().map(|l| line(start, l)).collect()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for codec in [Codec::Gzip, Codec::Bzip2, Codec::Xz, Codec::Zstd] {
+            if !codec.supported() {
+                continue;
+            }
+            let gz = |t: &str| codec::encode_member(codec, t.as_bytes()).unwrap();
+            let p = dir.path().join(format!("s.tsv.{}", codec.name()));
+            let rows = gz(&lines("", 200));
+            for first in [lines("#", 600), line("", &noise("", 200).replace('\n', " "))] {
+                let first = gz(&first);
+                for i in 1..64 {
+                    let at = first.len() * i / 64;
+                    let mut bad = first.clone();
+                    bad[at] ^= 0xff;
+                    for (what, start) in [("cut", &first[..at]), ("corrupt", &bad[..])] {
+                        fs::write(&p, [start, &rows].concat()).unwrap();
+                        let whole = Store::open(&p, Options::default()).unwrap();
+                        let file = File::open(&p).unwrap();
+                        let size = file.metadata().unwrap().len();
+                        let got = first_count(&file, size, Some(codec), b'\t').unwrap();
+                        assert_eq!(got, Some(whole.width() + 1), "{codec:?}, {what} at {at}");
+                    }
+                }
             }
         }
     }
