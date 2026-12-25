@@ -146,9 +146,9 @@ after upgrading.
 - **Where there is no memory to read or write a compressed store (a tight `ulimit -v`), a command fails with `out of
   memory`, exit 1, and leaves the store as it is;** `tsvz serve` answers so and goes on, and the library's `Store::open`
   returns that error. A `get` or `read` first prints the rows it could read. 0.2.11 ended the program (`Aborted`,
-  exit 134) or took a healthy `.bz2` or `.zst` store for damaged: `len` said 0, and a `scrub` could leave a `.zst` one
-  without its rows, with exit 0. Where there is no memory for the rows themselves, the program still ends, and the
-  store is as it was.
+  exit 134) or took a healthy `.bz2` or `.zst` store for damaged: `len` counted too few rows, and a `scrub` could leave
+  a `.zst` one without them, with exit 0. Where there is no memory for the rows themselves, the program still ends,
+  and the store is as it was.
 - One `scrub` of a store of several parts says once, not two or three times, that a line of it is damaged.
 
 ## Upgrading to 0.2.11 from 0.2.10
