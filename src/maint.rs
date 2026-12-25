@@ -1024,7 +1024,10 @@ fn snapshot_part(
     let others = &prefix[..prefix.len() - 1];
     let size = std::fs::metadata(&last.path).map(|m| m.len());
     let alone = match size {
-        Ok(len) if len <= bytes.len() as u64 => Store::open(&last.path, all_rows()).ok(),
+        // (one part: by its own name, part 0 is the whole store)
+        Ok(len) if len <= bytes.len() as u64 => {
+            Store::open_prefix(&last.path, all_rows(), 1).ok()
+        }
         _ => None,
     };
     if alone.is_some_and(|a| (others.is_empty() || a.marked()) && same_reading(&a, s)) {
@@ -3305,11 +3308,12 @@ mod tests {
     fn scrubbing_again_adds_no_copy() {
         // A snapshot part already holding the whole prefix, no larger than a new one would be:
         // a scrub adds nothing (cron could otherwise add a full copy each time). A part with
-        // superseded rows is still compacted.
+        // superseded rows, so that it is larger than a new one, is still compacted.
         for action in ["keep", "rename", "delete"] {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join("s.tsvz");
-            fs::write(&p, format!("#_rotate_#\t{action}\na\t1\na\t2\nb\t3\nb\n")).unwrap();
+            let old = "a\t1\n".repeat(80);
+            fs::write(&p, format!("#_rotate_#\t{action}\n{old}a\t2\nb\t3\nb\n")).unwrap();
             fs::write(dir.path().join("s.tsvz.ff"), "z\t9\n").unwrap();
             let before = rows(&p);
             assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written, "{action}");
@@ -3392,13 +3396,25 @@ mod tests {
             trimmed_rows(&Store::open_prefix(&p, opts(), 2).unwrap())
         );
         assert_eq!(alone.header(), Some("#h"));
-        // After part 0 alone, an ordinal from 1 up: .1 between it and .2.
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("s.tsvz");
-        fs::write(&p, "a\t1\n").unwrap();
-        fs::write(dir.path().join("s.tsvz.2"), "z\t9\n").unwrap();
-        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
-        assert_eq!(files(dir.path()), ["s.tsvz", "s.tsvz.1", "s.tsvz.2"]);
+        // After part 0 alone, an ordinal from 1 up: .1 between it and .2. Where nothing in part 0 is to be
+        // compacted, nothing is written, whatever is in the part after it (which 0.2.12 read as part 0's,
+        // so that it wrote a copy of it).
+        for (part0, left) in [
+            (
+                "a\t0\na\t1\n#a comment that is longer than all that a new part has\n",
+                &["s.tsvz", "s.tsvz.1", "s.tsvz.2"][..],
+            ),
+            ("a\t1\n", &["s.tsvz", "s.tsvz.2"]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz");
+            fs::write(&p, part0).unwrap();
+            fs::write(dir.path().join("s.tsvz.2"), "z\t9\n").unwrap();
+            let done = scrub(&p, &opts()).unwrap();
+            assert_eq!(done == Outcome::Written, left.len() == 3, "{part0:?}");
+            assert_eq!(files(dir.path()), left);
+            assert_eq!(rows(&p), [["a", "1"], ["z", "9"]]);
+        }
     }
 
     #[test]

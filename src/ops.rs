@@ -13,7 +13,8 @@ use crate::name::Format;
 use crate::replay::Cells;
 use crate::store::Row;
 use crate::write::{
-    Appended, Batch, Record, Writer, encode, encode_record, name_key, strippable, tombstones,
+    Appended, Batch, Record, Writer, encode, encode_record, name_key, resolve, strippable,
+    tombstones,
 };
 use crate::{Error, Store, WarnFn, Warning, parts};
 
@@ -289,19 +290,17 @@ pub fn setdefault(store: &Store, requested: &str, values: &[String]) -> Plan {
     }
     let markers = store.markers();
     let strip = store.format().strict && markers.strip;
-    let trim = |s: &str| {
-        if strip {
-            s.trim_end_matches([' ', '\t']).to_string()
-        } else {
-            s.to_string()
-        }
+    // As a reader strips the cell it reads (§7.7): as written, where the delimiter is `<sep>` and stays.
+    let read = |s| match strip {
+        true => resolve(s, store.format().delimiter),
+        false => Cow::Borrowed(s),
     };
     let key = store.lookup_key(requested).into_owned();
     if let Some(row) = store.get(&key) {
         let cells = row.to_vec();
         return Plan::Show { key, cells };
     }
-    let written = Cells::from_values(values.iter().map(|v| trim(v)));
+    let written = Cells::from_values(values.iter().map(|v| read(v)));
     let width = store.width();
     let cells = Row::new(&written, &markers.defaults, markers.fill_empty, width).to_vec();
     Plan::Put {
@@ -969,9 +968,12 @@ mod tests {
             _ => panic!("missing"),
         }
         let (_d, empty) = open("");
-        match setdefault(&empty, "k", &strings(&["v"])) {
-            Plan::Put { cells, .. } => assert_eq!(cells, strings(&["v"])),
-            _ => panic!("an empty store"),
+        // (a tab is written `<sep>`, and a reader strips what is written: it stays, and what is before it)
+        for (value, read) in [("v", "v"), ("v\t", "v\t"), ("v \t ", "v \t"), ("#x ", "#x")] {
+            match setdefault(&empty, "k", &strings(&[value])) {
+                Plan::Put { cells, .. } => assert_eq!(cells, strings(&[read]), "{value:?}"),
+                _ => panic!("an empty store"),
+            }
         }
         let (_d, stopped) = open("#_on_corruption_#\tstop\na\t1\n\0\0c\t3\n");
         assert!(matches!(

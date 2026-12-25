@@ -778,14 +778,26 @@ impl Store {
             return false;
         }
         let earlier = self.parts.len().saturating_sub(1);
-        self.parts[..earlier].iter().enumerate().all(|(i, p)| {
-            let then = self.follow.stamps.get(i).copied().flatten();
-            match std::fs::metadata(&p.path) {
-                Ok(meta) => then == Some(Stamp::of(&meta)),
-                // One that could not be looked at then either was skipped, not changed.
-                Err(e) => then.is_none() && e.kind() != std::io::ErrorKind::NotFound,
+        (0..earlier).all(|i| self.look(i).1)
+    }
+
+    /// Part `i` as it is now, None where it cannot be looked at (a link that leads nowhere, a directory
+    /// that may not be entered), and whether it is as it was at the last look: one that could not be
+    /// looked at then either is, but not one whose name is gone.
+    fn look(&self, i: usize) -> (Option<Stamp>, bool) {
+        let path = &self.parts[i].path;
+        let then = self.follow.stamps.get(i).copied().flatten();
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                let now = Some(Stamp::of(&meta));
+                (now, now == then)
             }
-        })
+            Err(e) => {
+                let gone = e.kind() == std::io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(path).is_err();
+                (None, then.is_none() && !gone)
+            }
+        }
     }
 
     /// Read the store once: from the last part whose first lines look like a snapshot part's
@@ -1047,9 +1059,12 @@ impl Store {
         let reason = match e {
             Error::Io { source, .. } => {
                 use std::io::ErrorKind::{IsADirectory, NotFound, PermissionDenied};
-                if !matches!(source.kind(), IsADirectory | NotFound | PermissionDenied) {
+                if self.follow.stamps[i].is_some()
+                    && !matches!(source.kind(), IsADirectory | NotFound | PermissionDenied)
+                {
                     // It may pass (no free descriptor, a failed read), which the file does not
-                    // show: the next look reads the store again.
+                    // show: the next look reads the store again. (Of a part that cannot be looked at
+                    // the next look shows it.)
                     self.torn = true;
                 }
                 source.to_string()
@@ -1263,13 +1278,9 @@ impl Store {
             return Ok(None);
         }
         for i in 0..self.parts.len() {
-            let stamp = match std::fs::metadata(&self.parts[i].path) {
-                Ok(meta) => Stamp::of(&meta),
-                Err(_) => return Ok(None),
-            };
+            let (now, same) = self.look(i);
             let last = i + 1 == self.parts.len();
-            let same = self.follow.stamps.get(i).copied().flatten() == Some(stamp);
-            if last && (!same || self.follow.racy) {
+            if let (true, Some(stamp)) = (last && (!same || self.follow.racy), now) {
                 // (an append of its own moved the stamp: one that stands still is another program's)
                 let mut own = !same && own == Some(stamp);
                 let mut done = Refreshed::Unchanged;
@@ -1850,14 +1861,49 @@ mod tests {
 
     #[test]
     fn the_parts_before_a_snapshot_part_are_not_read() {
-        // Part 1 cannot be read (a link to itself): the read never opens it.
-        let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), "s.tsvz", b"x\t0\n");
-        std::os::unix::fs::symlink("s.tsvz.1", dir.path().join("s.tsvz.1")).unwrap();
-        write(dir.path(), "s.tsvz.2", b"#_snapshot_#\nb\t2\n");
-        let s = Store::open(dir.path().join("s.tsvz"), Options::default()).unwrap();
-        assert_eq!(keys(&s), ["b"]);
-        assert!(!s.incomplete());
+        // Part 1 cannot be read (a link to itself, or one that leads nowhere, which was taken for a part
+        // that changed under the read): the read never opens it, nor do the looks after it read the
+        // store again for it.
+        for to in ["s.tsvz.1", "gone"] {
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "s.tsvz", b"x\t0\n");
+            std::os::unix::fs::symlink(to, dir.path().join("s.tsvz.1")).unwrap();
+            write(dir.path(), "s.tsvz.2", b"#_snapshot_#\nb\t2\n");
+            let mut s = Store::open(dir.path().join("s.tsvz"), Options::default()).unwrap();
+            assert_eq!(keys(&s), ["b"]);
+            assert!(!s.incomplete(), "{to}");
+            for _ in 0..2 {
+                assert_eq!(s.refresh().unwrap(), Refreshed::Unchanged, "{to}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_that_cannot_be_looked_at_is_read_again_only_once_that_changes() {
+        // It is no change that it cannot, where it could not at the last look: a server read the whole
+        // store again at every request that reads.
+        for (to, at) in [("s.tsvz.2", 2), ("gone", 2), ("gone", 1), ("s.tsvz.1", 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = write(dir.path(), "s.tsvz", b"a\t1\n");
+            write(dir.path(), "s.tsvz.1", b"b\t2\n");
+            write(dir.path(), "s.tsvz.2", b"c\t3\n");
+            let hole = dir.path().join(format!("s.tsvz.{at}"));
+            fs::remove_file(&hole).unwrap();
+            std::os::unix::fs::symlink(to, &hole).unwrap();
+            let warned = warned_none();
+            let mut s = Store::open(&p, skipping(&warned)).unwrap();
+            assert!(s.incomplete(), "{to}");
+            assert_eq!(keys(&s).len(), 2, "{to}");
+            for _ in 0..2 {
+                assert_eq!(s.refresh().unwrap(), Refreshed::Unchanged, "{to} at {at}");
+            }
+            assert_eq!(warned.lock().unwrap().len(), 1, "{to} at {at}: one read");
+            if to == "gone" {
+                write(dir.path(), "gone", b"d\t4\n");
+                assert_eq!(s.refresh().unwrap(), Refreshed::Reloaded);
+                assert!(!s.incomplete() && keys(&s).contains(&"d".to_string()));
+            }
+        }
     }
 
     #[test]

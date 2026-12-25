@@ -317,6 +317,11 @@ fn pop_popitem_setdefault() {
     assert!(
         file(dir, "s.tsvz").starts_with("#_defaults_#\td1\td2\na\t1\nb\t2\nc\t3\nb\na\nc\nn\tv \n")
     );
+    // A tab at a value's end is written `<sep>`, which a reader does not strip: the row printed is the
+    // one that `get` then prints (0.2.12 left the tab out).
+    let row = "t\tv<sep>\td2\n";
+    assert_eq!(records(dir, &["setdefault", "s.tsvz", "t", "v\t"]).1, row);
+    assert_eq!(records(dir, &["get", "s.tsvz", "t"]).1, row);
 }
 
 #[test]
