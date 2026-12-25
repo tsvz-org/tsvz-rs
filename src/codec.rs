@@ -207,9 +207,10 @@ impl Decoder {
                 use zstd::zstd_safe::{DCtx, DParameter};
                 let mut d = DCtx::try_create().ok_or_else(no_memory)?;
                 // Any window that `zstd` makes, up to `--long=31`, as TSVZ.py takes it: the library's own
-                // limit is 128 MiB, and a whole member over it counted as damaged. (Where an address has
-                // 32 bits it refuses 31, and that limit stays.)
-                let _ = d.set_parameter(DParameter::WindowLogMax(31));
+                // limit is 128 MiB, and a whole member over it counted as damaged. (30 is the most that it
+                // takes where an address has 32 bits.)
+                let most = if cfg!(target_pointer_width = "64") { 31 } else { 30 };
+                let _ = d.set_parameter(DParameter::WindowLogMax(most));
                 Decoder::Zstd(d)
             }
             #[allow(unreachable_patterns)]
@@ -456,8 +457,9 @@ pub fn decode_alone(codec: Codec, data: &[u8]) -> io::Result<Alone> {
         return Ok(Alone::Short(out));
     };
     let (before, failing) = data.split_at(step * STEP);
-    let mut d = Decoder::new(codec)?;
-    let mut out = Vec::new();
+    // In place of the first ones, whose window (up to 2 GiB) and output go here.
+    d = Decoder::new(codec)?;
+    out = Vec::new();
     for piece in before
         .chunks(STEP)
         .chain(failing[..failing.len().min(STEP)].chunks(1))
