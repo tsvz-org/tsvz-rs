@@ -37,6 +37,13 @@ impl Stamp {
         }
     }
 
+    /// Whether the file was written to in the last second, so that a program that goes on writing to it may well
+    /// overtake a read of it: one that writes less often than that does to one read in seven at most, of 100 MB
+    /// (0.15 s).
+    pub(crate) fn lately(&self) -> bool {
+        (0..1_000_000_000).contains(&(now_ns() - self.mtime))
+    }
+
     /// Whether the file was written so lately that it can be written again within the same tick of
     /// the clock that file times are taken from, at the same size, and keep this stamp: Linux
     /// before 6.13 moves that clock on 100 to 1,000 times a second, 10 ms at most; a file system

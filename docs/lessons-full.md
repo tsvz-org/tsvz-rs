@@ -698,9 +698,11 @@ entries go last, in the same commit as the change:
   it), not only that the record is well formed and the thing is there.
 
 ## 2026-12-25 A read looks whether its last part was rewritten under it
-- Changed: a read of a store looks at the last part once more when it is done. Where another program wrote to it, the store is read
-  again, this time with what a compare takes, and a read whose bytes no longer stand (a `scrub` or a `clear` rewrote them in place) is made
-  again, ten times at most; then it is incomplete (exit 1). An append under the read costs a read more, and changes nothing.
+- Changed: a read of a store looks at the last part once more when it is done. Where another program wrote to it, what was read is
+  compared with what is there, and a read whose bytes no longer stand (a `scrub` or a `clear` rewrote them in place) is made
+  again, ten times at most; then it is incomplete (exit 1). What the compare takes
+  (a tenth of a read) is made ready only where the part was written to in the last second; under an older one the first write costs a
+  read more.
 - Why we had to change: such a read went on in the new bytes. A `get` beside a `scrub` of a store of over 1 MB gave an old value, or a key
   that was deleted, or missed one, with exit 0. Every part but the last was looked at so, and TSVZ.py looks at the last too.
 - Original design was wrong because: the last part is the one that changes all the time, by appends, which a read may overlook. That a

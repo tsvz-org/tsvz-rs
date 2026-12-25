@@ -1030,14 +1030,16 @@ impl Store {
         };
         let mut framer = Framer::new();
         let mut got = 0; // where the part ended as it was read
-        let mut known = (last && (!self.options.once || self.again)).then(Known::default);
         // Whether another program rewrites the last part under this read, which then goes on in new bytes, its
-        // stamp says, but not whether it was an append. That takes a compare of all that was read, which is
-        // made ready only by a read that follows one overtaken: it costs a tenth of a read more. (A
+        // stamp says, but not whether it was an append. That takes a compare of all that was read, which has
+        // to be made ready as it is read, for a tenth of a read more: so only where the part was written to
+        // lately, as a program that goes on writing leaves it, and by a read that follows one overtaken. (A
         // compressed part is not read from one end to the other: its bytes are taken before it.)
         let looks = last && !self.options.stamped;
+        let closer = looks && (self.again || stamp.lately());
+        let mut known = (last && (!self.options.once || closer)).then(Known::default);
         let before = match part.codec {
-            Some(_) if looks && self.again => {
+            Some(_) if closer => {
                 Known::of(&file, stamp.size).map_err(|e| Error::io(&part.path, e))?
             }
             _ => None,
@@ -1120,6 +1122,7 @@ impl Store {
             self.follow.offset = framer.committed();
             self.follow.line = framer.number();
             self.follow.tail = framer.tail().to_vec();
+            let known = known.filter(|_| !self.options.once);
             self.follow.racy = racy && known.is_some();
             self.follow.known = known;
             self.last = Some(file);
@@ -1997,7 +2000,9 @@ mod tests {
                     .concat(),
             };
             for (what, new) in [("short", &short), ("same", &same), ("long", &long)] {
-                for once in [true, false] {
+                // (written to lately, or, by this clock, long ago)
+                for (once, ahead) in [(true, 0), (true, 10), (false, 0), (false, 10)] {
+                    let _clock = parts::RunAhead::by(ahead);
                     let dir = tempfile::tempdir().unwrap();
                     let name = codec.map_or("s.tsvz", |_| "s.tsvz.gz");
                     let p = write(dir.path(), name, &bytes(&old));
@@ -2031,7 +2036,9 @@ mod tests {
             };
             let dir = tempfile::tempdir().unwrap();
             let p = write(dir.path(), name, &more(&noise("", 20_000)));
-            for once in [true, false] {
+            // (written to lately, or, by this clock, long ago)
+            for (once, ahead) in [(true, 0), (true, 10), (false, 0), (false, 10)] {
+                let _clock = parts::RunAhead::by(ahead);
                 let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let appending = {
                     let (p, stop, row) = (p.clone(), stop.clone(), more("z\t1\n"));
