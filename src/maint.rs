@@ -2692,6 +2692,72 @@ mod tests {
     }
 
     #[test]
+    fn a_loose_scrub_makes_one_line_of_a_key_whose_lines_have_the_same_bytes() {
+        // Bytes that are not UTF-8, or a U+FFFD written as it is, in one spelling: one key in every
+        // encoding, and a file that updates it must not grow at each update. A blank at the key's end is
+        // no part of it, and a deleted one goes.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f.csv");
+        let text = b"\nM\xfcller ,1\na,1\nM\xfcller,2\ngone\xf6,1\nM\xfcller,3\ngone\xf6\ncaf\xef\xbf\xbd,1\ncaf\xef\xbf\xbd,2\n";
+        fs::write(&p, text).unwrap();
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        let left = b"\nM\xfcller,3\na,1\ncaf\xef\xbf\xbd,2\n";
+        assert_eq!(fs::read(&p).unwrap(), left);
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Unchanged);
+    }
+
+    #[test]
+    fn a_loose_scrub_keeps_all_lines_of_keys_that_read_alike_also_deleted_and_compressed() {
+        // The second spelling comes after two lines of the first, which stay too, as do the deletion of
+        // one of them and a deletion written with U+FFFD itself. Another key beside them is compacted.
+        let text =
+            b"\ncaf\xe9,0\ncaf\xe9,1\nb,1\ncaf\xe8,2\ncaf\xe9\nM\xfc,1\nM\xef\xbf\xbd\nb,2\n";
+        let left = b"\ncaf\xe9,0\ncaf\xe9,1\nb,2\ncaf\xe8,2\ncaf\xe9\nM\xfc,1\nM\xef\xbf\xbd\n";
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("f.csv");
+        fs::write(&plain, text).unwrap();
+        assert_eq!(scrub(&plain, &opts()).unwrap(), Outcome::Written);
+        assert_eq!(fs::read(&plain).unwrap(), left);
+        assert_eq!(scrub(&plain, &opts()).unwrap(), Outcome::Unchanged);
+        // Compressed, in two members.
+        let gz = dir.path().join("f.csv.gz");
+        let member = |data| crate::codec::encode_member(crate::name::Codec::Gzip, data).unwrap();
+        fs::write(&gz, [member(&text[..24]), member(&text[24..])].concat()).unwrap();
+        assert_eq!(scrub(&gz, &opts()).unwrap(), Outcome::Written);
+        let mut got = Vec::new();
+        let written = fs::read(&gz).unwrap();
+        std::io::Read::read_to_end(
+            &mut flate2::read::MultiGzDecoder::new(&written[..]),
+            &mut got,
+        )
+        .unwrap();
+        assert_eq!(got, left);
+    }
+
+    #[test]
+    fn a_scrub_of_several_parts_keeps_the_part_in_which_two_keys_read_alike() {
+        // A loose file has no parts (§20.2.4). In a store the two keys read as one and the last row
+        // counts, so what tells them apart is in the part that the scrub keeps instead of deleting.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        let history = b"a\t1\n".repeat(200); // (more than a snapshot takes, or none is made)
+        let first = [
+            &b"#_rotate_#\tdelete\n"[..],
+            &history,
+            b"caf\xe9\t1\ncaf\xe8\t2\ncaf\xe9\t3\nM\xfc\t1\nM\xfc\n",
+        ]
+        .concat();
+        fs::write(&p, &first).unwrap();
+        fs::write(dir.path().join("s.tsvz.8"), "b\t2\n").unwrap();
+        let before = rows(&p);
+        assert_eq!(before, [["a", "1"], ["caf\u{fffd}", "3"], ["b", "2"]]);
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        assert_eq!(rows(&p), before);
+        let kept = fs::read(dir.path().join("s.tsvz.0.rotated")).unwrap();
+        assert_eq!(kept, first);
+    }
+
+    #[test]
     fn a_scrub_or_a_clear_that_a_write_overtook_warns_once() {
         // Each of its reads met the damage, and said so.
         for op in [scrub, clear] {

@@ -175,8 +175,8 @@ after upgrading.
   needs a `.damaged-` one); a `rename` rotation needs no hard links, and stops, with a warning, at a taken name; a
   file system that cannot sync takes writes; `tsvz serve` uses one descriptor a client; `setdefault` prints a
   final tab as `get` does; `Client::delete(&["-"])` returns; a rotation, or a dead link before a snapshot part,
-  no longer fails a read; a loose `scrub` keeps every line of a key that is not UTF-8; 32-bit builds read `.zst`
-  windows up to 1 GiB.
+  no longer fails a read; a loose `scrub` keeps every line of keys that differ only in bytes that are not UTF-8;
+  32-bit builds read `.zst` windows up to 1 GiB.
 
 ## Upgrading to 0.2.12 from 0.2.11
 
