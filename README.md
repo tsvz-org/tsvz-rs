@@ -149,8 +149,9 @@ after upgrading.
   in `.xz` (0.2.10 in the same runs: 7 and 19 s) and 1 s in `.gz` (2 s); on 4 cores 5 s in `.bz2` and 6 s in `.xz`;
   on one core, and under `ulimit -v`, as long as before. A large `set -` or `append -` is compressed so too; for
   100 MB into `.xz` it takes about a quarter more memory (520 MB; 0.2.10: 410 MB).
-- A `scrub` of a store of one part takes less memory: 370 MB for 100 MB of text (0.2.10: 490 MB). One of several
-  parts takes about as much as before (in `.xz` up to 6% more).
+- A `scrub` of a store of one part takes less memory: 370 MB for 100 MB of text (0.2.10: 490 MB); with rows of several
+  MB about as much as before, on macOS up to a fifth more. One of several parts takes about as much as before (in
+  `.xz` up to 6% more).
 - Where there is no memory to read an `.xz` store (a tight `ulimit -v`), a command, or `tsvz serve`, ends with `no memory
   for an .xz decoder` and writes nothing; 0.2.10 took the store for damaged and read it without its rows.
 - The first `scrub` of an `.xz` store that 0.2.10 has scrubbed writes it anew, though nothing has changed.
