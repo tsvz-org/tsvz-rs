@@ -8,13 +8,14 @@ Open work lives here and nowhere else (RULES, "Long work: the progress file"). E
 
 ## Open work
 
-### tsvz-rs 0.2.11 (after 0.2.10)
-- **Behind a `scrub` of a large `.bz2` or `.xz` store beside a busy writer, others wait for the compression:** its members could be compressed side by side. State: built (feat/0211 e3e8dc9, 2026-12-24); the second mend is in re-review, the workflow's steps and the Mac run on it. Entry: "Behind a `scrub` of a large `.bz2` or `.xz` store ...". From: the review of 0.2.10, 2026-12-24, a deferral, not asked.
-- **A `scrub` of a store of several parts can copy a healthy part and call it damaged,** where only an earlier part is. State: built with it. Entry: "A `scrub` of a store of several parts can copy a healthy part and call it damaged". From: the re-review of 0.2.10, 2026-12-24, a deferral, not asked.
-- **A message that comes through a server names the store twice** (`tsvz: s.tsvz: s.tsvz: scrub skipped: ...`), and README's "Upgrading to 0.2.10" lacks a line: several scrubs at once no longer leave copies of a store that is whole. State: built with it, two small ones. Where: src/cli/route.rs:240. From: the run on the Mac and the reading of the notes, 2026-12-24, not asked.
+### tsvz-rs 0.2.12 (after 0.2.11)
+- **Where there is no memory to read a compressed store (a tight `ulimit -v`), that is an ordinary error:** exit 1, the store untouched, `tsvz serve` goes on. 0.2.11 ends the program for `.xz`; a `.bz2` store, and a `.zst` one with a very large window, is still taken for damaged (0.2.10 did so for all three). State: a mend is written and tried by 0.2.11's second re-review (the main session's kept notes, rs-0211/rr0211b/mend-for-0212.diff); it needs a reader and the whole run. Entry: "A `.bz2` or `.zst` store that there is no memory to read is taken for damaged". From: the reviews of 0.2.11, 2026-12-24, a deferral, not asked.
+- **An encoder that gets no memory says the wrong thing:** `this tsvz cannot read xz parts`, or the program aborts (exit 134, seen for `.xz` and `.bz2`; the entry names exit 1 alone). State: not started. Entry: "An `.xz` encoder that gets no memory is reported as `this tsvz cannot read xz parts`". From: the same reviews, a deferral, not asked.
+- **At one of 71 limits between 3 and 12 MB of address space 0.2.11 ended with a segmentation fault,** where 0.2.10 did not; at 15 of them no program starts at all. State: a look for the cause, not started. From: the second re-review of 0.2.11, 2026-12-24, not asked.
+- **One `scrub` says two or three times that a line holds zero bytes.** In 0.2.10 too. State: not started. From: the run of 0.2.11 on the Mac, 2026-12-24, not asked.
 
 ### Standing rows
-- **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited: the two of 0.2.11 above, and readers take no lock (TSVZ 5.3's read lock and gate), revisited when someone shares a file between tsvz-rs and another writer that rewrites it. The others there are known limitations, each with its approval.
+- **Deferred work** is in `docs/limitations.md` (entries of kind "deferred"); each names when it is revisited: the two of 0.2.12 above, and readers take no lock (TSVZ 5.3's read lock and gate), revisited when someone shares a file between tsvz-rs and another writer that rewrites it. The others there are known limitations, each with its approval.
 
 ## Standing decisions
 The user's rulings on how the cas repos are worked, one line each; a line changes only on the user's word. The cas monorepo's CLAUDE.md holds the same list, with how to reach the test machines.
@@ -29,6 +30,13 @@ The user's rulings on how the cas repos are worked, one line each; a line change
 
 ## Questions waiting for the user
 - Decided and answered questions (Q4 to Q14 and the C numbers of 0.1.4 to 0.2.6), and the Calls to confirm of 0.2.2 to 0.2.8, are in docs/progress/questions-decided.md (moved there word for word on 2026-12-23). Q15 and Q16 of 0.2.9 and 0.2.10 were decided on 2026-12-24 too (C1251, C1252). None is open.
+- **Calls to confirm from 0.2.11 (released 2026-12-24; no answer needed unless you would reverse one):**
+  - (1) A compressed store is compressed on several cores: one for each 8 MB of text at most, fewer where a row or `#_member_size_#` is over 1 MB. The bound is there for memory: one encoder on every core took more than twice what 0.2.10 took, and would have ended a nightly `scrub` in a small container. Under `ulimit -v` it stays at one core.
+  - (2) Where there is no memory to read an `.xz` store (a tight `ulimit -v`), the program ends, `tsvz serve` too, and the store stays as it was. In 0.2.10 such a store counted as damaged; the first builds of 0.2.11 could have emptied it with exit 0, and the review found that before the release. 0.2.12 is to make it an ordinary error, in `.bz2` and `.zst` as well, where an old form of the fault is left (two entries, deferrals).
+  - (3) The first `scrub` of an `.xz` store that 0.2.10 has scrubbed writes it anew, and the other way round: two versions that take turns at scrubbing one store rewrite it each time.
+  - (4) For programs that use the library: the message in `Client`'s error no longer begins with the store's path.
+  - (5) Reviews with fewer readers than the rule asks: two outside second opinions were out (their plans' limits).
+  - (6) Agents' rule slips, nothing in the repo or on a machine affected: foreground waits, and a check on the Mac without its lock.
 - **Calls to confirm from 0.2.10 (released 2026-12-24; no answer needed unless you would reverse one):**
   - (1) A `scrub` or `clear` that used to give up beside a busy writer now holds the others back instead: once a write overtook its first read, the next read and the rewrite are made under the file's lock. At 200 MB of text others wait up to 2 s (`.gz` 4 s), at 100 MB up to 10 s in `.bz2` and 30 s in `.xz`; TSVZ.py's reads wait too. A `scrub` that nobody overtakes holds others back no longer than before.
   - (2) Accepted by chief, not by you: a `scrub` or `clear` beside a program that writes without the lock (`>>`) can still give up, and a row that `>>` writes while the file is being rewritten is lost without a word, in every version so far (C1252; to undo: "no entry for it"); the entry on SMB mounts has the figures of a real mount and one loss more, an answered `set` beside a `pop` in a file of one column from another machine (C1251; to undo: "look for the cause of the lost set").
