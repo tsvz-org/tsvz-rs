@@ -163,6 +163,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: somebody's nightly `scrub` fails this way, or loses a row.
 - Approved: chief's decision C1252, 2026-12-24, not the user's words. To undo, the user says: "no entry for it".
 
+### An append that makes a loose compressed file and finds no memory to compress leaves it empty
+- Kind: deferred
+- What the operator sees: `tsvz set new.csv.xz a 1` under a tight `ulimit -v` ends with `out of memory`, exit 1, and an empty `new.csv.xz` stays. The next `set`
+  then writes its row on the first line, where a new file gets an empty line first: a program that takes the first line for the header (TSVZ.py, given a
+  header) takes that row for it. 0.2.11 and before do the same.
+- The way out: remove the empty file, then try again with more memory.
+- Why: the file is made before the row is compressed.
+- Revisit when: 0.2.13.
+- Noted: 2026-12-24, found by the review of 0.2.12 (read, not run); a deferral, not asked.
+
 ### A loose scrub does not follow a TSVZ.py reader given a one-column header for a multi-column file
 - Kind: known limitation
 - What the operator sees: a TSVZ.py program that reads a multi-column loose file through a header of one cell (or

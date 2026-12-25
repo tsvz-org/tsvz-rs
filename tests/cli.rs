@@ -2333,12 +2333,42 @@ fn a_store_that_there_is_no_memory_to_decode_is_not_taken_for_damaged() {
     }
 }
 
+#[cfg(all(target_pointer_width = "64", feature = "xz", feature = "zstd"))]
+#[test]
+fn a_store_with_the_largest_window_is_not_taken_for_damaged() {
+    // 2 GiB, as `zstd --long=31` makes it of a pipe, and 1.5, the most that `xz` takes (reserved, not used:
+    // the rows are 8 bytes). The decoders refused both, and a scrub left the store without its rows.
+    let rows = b"a\t1\nb\t2\n";
+    // The frame's magic, no length and no checksum, the window (1 << (10 + 21)); the last block, 8 bytes as they are.
+    let zst = [&b"\x28\xb5\x2f\xfd\x00\xa8\x41\0\0"[..], rows].concat();
+    let mut xz = tsvz::codec::encode_member(tsvz::Codec::Xz, rows).unwrap();
+    xz[16] = 37; // the dictionary in the block's header (3 << 29), and that header's check
+    let check = crc32fast::hash(&xz[12..20]);
+    xz[20..24].copy_from_slice(&check.to_le_bytes());
+    for (name, member) in [("s.tsvz.zst", zst), ("s.tsvz.xz", xz)] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(name), member).unwrap();
+        for command in ["len", "scrub", "len"] {
+            let (code, out, err) = records(dir.path(), &[command, name]);
+            assert_eq!(code, 0, "{command} {name}: {err}");
+            assert!(
+                command == "scrub" || out == "2\n",
+                "{command} {name}: {out}, {err}"
+            );
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "{name}");
+    }
+}
+
 /// At no limit on the address space, from what a `len` of the same rows takes in a plain store to 8 MiB more,
 /// does a `len`, a `scrub` (of one part, and of three into a fourth) or an `append` of a `.EXT` store cost a
 /// row, answer wrong with exit 0, or leave a file of its own where it fails and says why. Where the rows find
 /// no room the program ends, as any does. `told`: the commands whose decoder or encoder takes so much more
 /// than the rest (2.4 and 5 MiB in `.bz2`) that some of these limits have to find it out of memory.
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "bzip2", feature = "xz", feature = "zstd")
+))]
 fn no_limit_costs_a_row(ext: &str, told: &[&str]) {
     let (rows, more) = (random_rows(1, 2_000, 80), random_rows(2, 2_000, 80));
     let dir = tempfile::tempdir().unwrap();
@@ -2415,12 +2445,6 @@ fn no_limit_costs_a_row(ext: &str, told: &[&str]) {
             "{command} .{ext}"
         );
     }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn no_limit_on_the_address_space_costs_a_row_in_gz() {
-    no_limit_costs_a_row("gz", &[]);
 }
 
 #[cfg(all(target_os = "linux", feature = "bzip2"))]

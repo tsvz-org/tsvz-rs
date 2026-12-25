@@ -658,6 +658,8 @@ entries go last, in the same commit as the change:
 - Changed: where the decoder of a compressed part gets no memory, the read of that part fails (`out of memory`): a command that reads
   gives the rows it has and exits 1, a `scrub`, a `clear` and an append to a loose file write nothing, and a server goes on. Where an
   encoder gets none, the write fails so, with nothing written. `Store::open` returns `Error::Io` of kind `OutOfMemory`.
+  And a decoder takes the largest window that the tools make (`.zst` 2 GiB, `.xz` 1.5), not 128 MiB and 1 GiB at most:
+  such a store counted as damaged too, however much memory there was.
 - Why we had to change: a healthy store read as damaged, with exit 0. Under `ulimit -v`, `len` of a `.bz2` store said 0, and a `scrub`
   left a `.zst` store with a window of 128 MiB without its rows, the old bytes in a `.damaged-` copy. The same in `.xz` was hidden up to
   0.2.10, whose encoder needed more memory than the decoder, so that the scrub ended before it wrote; 0.2.11, with a smaller encoder,
@@ -665,7 +667,8 @@ entries go last, in the same commit as the change:
   a codec that this build cannot read, and in `.bz2` ended the program.
 - Original design was wrong because: a decoder's every error was read as "the data is not valid", the only one that the damaged-member
   rules (§16.6) speak of, and an encoder's as "no such codec". The libraries tell them apart; the wrappers dropped it.
-- What it costs: a read under too little memory leaves out what follows that member and exits 1, where 0.2.10 read on past it with exit
-  0, and a `clear` fails there, where 0.2.10 made the store empty and dropped the markers it could not read.
+- What it costs: a read under too little memory leaves out the rest of that part and exits 1, where 0.2.10 read on past that member with
+  exit 0, and a `clear` fails there, where 0.2.10 made the store empty and dropped the markers it could not read. A damaged header that
+  asks for 2 GiB has them reserved, not used, while it is read; where the system refuses them, that is such a read.
 - Lesson: "I could not look" is an answer of its own. Where a call can fail for want of memory, give that another type of answer than
   "the data is bad" at the place where the library is called: a caller that acts on "bad" destroys what a later try would have read.

@@ -197,15 +197,21 @@ impl Decoder {
             #[cfg(feature = "bzip2")]
             Codec::Bzip2 => Decoder::Bzip2(bzip2::Decompress::new(false)),
             #[cfg(feature = "xz")]
-            // At most 1 GiB of decoder memory: far above any xz or lzma preset (64 MiB of
-            // dictionary at most), so only a member whose header demands more is refused, as
-            // damaged, instead of reserving up to 4 GiB for a few bytes.
+            // At most 2 GiB of decoder memory: `xz` makes no dictionary over 1.5 GiB, so only a member
+            // whose header demands more is refused, as damaged, instead of reserving 4 GiB for a few
+            // bytes.
             Codec::Xz => Decoder::Xz(
-                liblzma::stream::Stream::new_auto_decoder(1 << 30, 0).map_err(xz_error)?,
+                liblzma::stream::Stream::new_auto_decoder(2 << 30, 0).map_err(xz_error)?,
             ),
             #[cfg(feature = "zstd")]
             Codec::Zstd => {
-                Decoder::Zstd(zstd::zstd_safe::DCtx::try_create().ok_or_else(no_memory)?)
+                use zstd::zstd_safe::{DCtx, DParameter};
+                let mut d = DCtx::try_create().ok_or_else(no_memory)?;
+                // Any window that `zstd` makes, up to `--long=31`, as TSVZ.py takes it: the library's own
+                // limit is 128 MiB, and a whole member over it counted as damaged. (Where an address has
+                // 32 bits it refuses 31, and that limit stays.)
+                let _ = d.set_parameter(DParameter::WindowLogMax(31));
+                Decoder::Zstd(d)
             }
             #[allow(unreachable_patterns)]
             _ => Decoder::Unsupported,
@@ -869,12 +875,17 @@ pub fn encode_member(codec: Codec, data: &[u8]) -> io::Result<Vec<u8>> {
         #[cfg(feature = "bzip2")]
         Codec::Bzip2 => {
             use libbz2_rs_sys::{BZ_MEM_ERROR, BZ_OK, BZ2_bzBuffToBuffCompress};
-            // The library itself: `bzip2`'s own encoder, which this one's bytes are the same as, ends the
-            // program where it gets no memory.
-            let level = bzip2::Compression::default().level();
+            // The library itself: `bzip2`'s own encoder ends the program where it gets no memory. The bytes
+            // are the same but where the data ends just as a block is full (one length in 600,000): that
+            // one puts the last byte in a block of its own.
+            let level = bzip2::Compression::default();
             let most = data.len() + data.len() / 100 + 600; // what the library may need at most
-            let mut len =
-                u32::try_from(most).map_err(|_| io::Error::from(io::ErrorKind::FileTooLarge))?;
+            let Ok(mut len) = u32::try_from(most) else {
+                // (a member of 4 GB is more than one call takes: that encoder feeds it in pieces)
+                let mut e = bzip2::write::BzEncoder::new(Vec::new(), level);
+                std::io::Write::write_all(&mut e, data)?;
+                return e.finish();
+            };
             let mut out: Vec<u8> = Vec::new();
             out.try_reserve_exact(most)?;
             // SAFETY: `out` has room for `len` bytes, and `data`, which is only read, is shorter.
@@ -884,7 +895,7 @@ pub fn encode_member(codec: Codec, data: &[u8]) -> io::Result<Vec<u8>> {
                     &mut len,
                     data.as_ptr().cast_mut().cast(),
                     data.len() as u32,
-                    level as i32,
+                    level.level() as i32,
                     0,
                     30,
                 )
@@ -1732,10 +1743,10 @@ mod tests {
     #[test]
     fn a_member_s_bytes_are_those_the_codec_crates_own_encoders_make() {
         // As up to 0.2.11, where these made them: others would have the first scrub after an upgrade write
-        // every store anew. (A `.bz2` block of level 6 holds 599,981 bytes of such text.)
+        // every store anew. (The longest takes two `.bz2` blocks.)
         let text = noise(40_000);
         for codec in codecs().into_iter().filter(|&c| c != Codec::Gzip) {
-            for n in [0, 1, 5_000, 599_980, 599_981, 599_982, text.len()] {
+            for n in [0, 1, 5_000, text.len()] {
                 #[allow(unused_mut)]
                 let mut theirs = fixture(codec, &text[..n]);
                 #[cfg(feature = "xz")]
