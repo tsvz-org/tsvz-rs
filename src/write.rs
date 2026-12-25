@@ -262,9 +262,12 @@ fn stored<'t>(
         .map_err(|e| Error::io(&part.path, e))
 }
 
-/// `text` with an empty line before it.
-fn behind_newline(text: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
-    Cow::Owned([&b"\n"[..], &text].concat())
+/// `text`, with an empty line before it where `lead`.
+fn behind_newline(lead: bool, text: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
+    match lead {
+        true => Cow::Owned([&b"\n"[..], &text].concat()),
+        false => text,
+    }
 }
 
 /// What [`Writer::append_decided`] asks once the part is locked, by this lock; again at each turn, where
@@ -538,16 +541,20 @@ impl Writer {
             // Compressed before the part is locked, where what is written is known by then: a loose
             // file's first lines say, under the lock, how wide its rows are. A new one has none yet:
             // its text is made before the file is, so that a codec that gets no memory leaves none behind,
-            // empty, whose first row would then be on line 1.
+            // empty, whose first row would then be on line 1. (With it: whether it begins with a newline.)
             let encoded = match what {
                 What::Given(batch) if self.format.strict => {
-                    Some(stored(Cow::Borrowed(&batch.payload), batch, &part)?)
+                    let lead = !batch.payload.is_empty()
+                        && part.codec.is_some()
+                        && std::fs::metadata(path).is_ok_and(|m| m.len() > 0);
+                    let text = Cow::Borrowed(&batch.payload[..]);
+                    Some((lead, stored(behind_newline(lead, text), batch, &part)?))
                 }
                 What::Given(batch) if create => {
                     let rows = loose::as_wide(&batch.payload, self.format.delimiter, || {
                         Ok::<_, Error>(None)
                     })?;
-                    Some(stored(behind_newline(rows), batch, &part)?)
+                    Some((true, stored(behind_newline(true, rows), batch, &part)?))
                 }
                 _ => None,
             };
@@ -651,32 +658,38 @@ impl Writer {
                             ),
                         });
                     }
-                    (if self.format.strict { line } else { size }, line < size)
+                    match self.format.strict {
+                        true => (line, false),
+                        false => (size, line < size),
+                    }
                 } else {
                     let size = file.metadata().map_err(io)?.len();
                     (size, size > 0)
                 };
+                // A newline first, read as nothing, where what is there may not end with one: a
+                // compressed part's last line is not decoded to be looked at. (Not for an append of
+                // nothing: 0.2.2's first build added a member of a newline to each.) An uncompressed
+                // store's end was cut to a whole line above.
+                let open = open && !(part.codec.is_some() && batch.payload.is_empty());
                 let bytes = match encoded {
-                    // (a new loose file that another program filled meanwhile is as any other)
-                    Some(bytes) if self.format.strict || start == 0 => bytes,
+                    // (one that another program filled or emptied meanwhile is as any other)
+                    Some((lead, bytes)) if self.format.strict && lead == open => bytes,
+                    Some((_, bytes)) if !self.format.strict && start == 0 => bytes,
                     _ if self.format.strict => {
-                        stored(Cow::Borrowed(&batch.payload), batch, &part)?
+                        let text = Cow::Borrowed(&batch.payload[..]);
+                        stored(behind_newline(open, text), batch, &part)?
                     }
                     _ => {
                         let d = self.format.delimiter;
                         let rows = loose::as_wide(&batch.payload, d, || {
                             first_count(&file, start, part.codec, d).map_err(io)
                         })?;
-                        // A newline first, read as nothing, in a file that this append creates: line 1,
-                        // empty, as TSVZ.py writes it (a program that reads the file with a header
-                        // takes line 1 for it), also when nothing else is appended (0.2.3 wrote the first
-                        // row there). And in one whose last line may have none: TSVZ.py reads such a
-                        // line as a row, and ends it before it appends. The last line of a compressed
-                        // one is not decoded to be looked at, so there it is always written, but not for
-                        // an append of nothing (0.2.2's first build added a member of a newline to each).
-                        // One that is there and empty gets none, as TSVZ.py's gets none.
-                        let lead = open && !(part.codec.is_some() && rows.is_empty());
-                        let text = if lead { behind_newline(rows) } else { rows };
+                        // (In a file that this append creates, above, that newline is line 1, empty,
+                        // as TSVZ.py writes it: a program that reads the file with a header takes
+                        // line 1 for it. One that is there and empty gets none, as TSVZ.py's gets none.
+                        // And TSVZ.py reads a last line without one as a row, and ends it before it
+                        // appends.)
+                        let text = behind_newline(open, rows);
                         stored(text, batch, &part)?
                     }
                 };
@@ -1468,6 +1481,48 @@ mod tests {
             read(&p).into_iter().map(|r| r.0).collect::<Vec<_>>(),
             vec!["a", "bbbbbbbbbbbbbbbbbbbb", "c"]
         );
+    }
+
+    #[test]
+    fn a_compressed_stores_last_line_is_never_joined_by_an_append() {
+        // The text of one that was compressed by hand after a torn write can end within a line: the row
+        // appended was read as more of it, so that `k` had the cells `va` and `1`, and `a` was set nowhere.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz.gz");
+        let gz = |t: &[u8]| codec::encode_member(name::Codec::Gzip, t).unwrap();
+        let row = |k: &str| Record::from_args(k, &["1".into()]);
+        for decided in [false, true] {
+            fs::write(&p, gz(b"x\t1\nk\tv")).unwrap();
+            let mut w = Writer::open(&p).unwrap();
+            if decided {
+                let mut decide = |_: &lock::Guard<'_>| {
+                    Ok(Some(Batch {
+                        payload: (&b"a\t1\n"[..]).into(),
+                        member_size: DEFAULT_MEMBER_SIZE,
+                        fsync: false,
+                    }))
+                };
+                w.append_decided(&mut decide).unwrap();
+            } else {
+                w.append(&[row("a")]).unwrap();
+            }
+            assert_eq!(text_at(&p), "x\t1\nk\tv\na\t1\n");
+            w.append(&[]).unwrap();
+            assert_eq!(text_at(&p), "x\t1\nk\tv\na\t1\n", "nothing was appended");
+        }
+        // Nothing comes before the first row of a file that holds nothing, one another program emptied too.
+        fs::write(&p, "").unwrap();
+        Writer::open(&p).unwrap().append(&[row("a")]).unwrap();
+        assert_eq!(text_at(&p), "a\t1\n");
+        let at = p.clone();
+        another_program(move |step| {
+            if step == "listed" {
+                fs::write(&at, "").unwrap();
+            }
+        });
+        Writer::open(&p).unwrap().append(&[row("b")]).unwrap();
+        another_program(|_| {});
+        assert_eq!(text_at(&p), "b\t1\n");
     }
 
     #[test]

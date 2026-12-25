@@ -103,9 +103,12 @@ impl Drop for NoSigpipe {
 /// Run the tool with `argv` (without the program name) and return its exit status (§20.6).
 pub fn main(argv: Vec<OsString>) -> i32 {
     // SAFETY: restores the default action for SIGPIPE before any other thread exists, so writing
-    // to a closed pipe ends the process quietly, as it does other Unix tools.
+    // to a closed pipe ends the process quietly, as it does other Unix tools. And ignores SIGXFSZ, so that a
+    // write past a file-size limit (`ulimit -f`) fails, and is cut back, where the signal would end the process
+    // with half of it made.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
     }
     let mut text = Vec::with_capacity(argv.len());
     for arg in argv {

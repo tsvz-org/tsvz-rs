@@ -1383,7 +1383,6 @@ fn a_rewrite_that_cannot_get_its_space_leaves_the_part_as_it_was() {
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         command.pre_exec(move || {
-            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
             let rlimit = libc::rlimit {
                 rlim_cur: limit,
                 rlim_max: limit,
@@ -2063,7 +2062,6 @@ fn a_write_fails_part_way(text: &str) {
     // SAFETY: between fork and exec only async-signal-safe calls: signal and setrlimit.
     unsafe {
         child.pre_exec(|| {
-            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
             let limit = libc::rlimit {
                 rlim_cur: 200,
                 rlim_max: 200,

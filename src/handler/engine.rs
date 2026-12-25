@@ -1410,7 +1410,7 @@ mod tests {
                 other => panic!("{other:?}"),
             })
             .collect();
-        assert_eq!(members, [1, 202, 1, 1]);
+        assert_eq!(members, [2, 203, 2, 1]); // (each batch begins with an empty line)
     }
 
     #[test]
