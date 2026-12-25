@@ -173,6 +173,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: 0.2.13.
 - Noted: 2026-12-24, found by the review of 0.2.12 (read, not run); a deferral, not asked.
 
+### On a 32-bit system a `.zst` store with a window over 128 MiB is still taken for damaged
+- Kind: deferred
+- What the operator sees: with a tsvz built for 32 bits, `len` of a healthy store made by `zstd --long=28` or more says 0, and a `scrub` leaves it
+  without its rows, both with exit 0; the scrub keeps the old bytes in a `.damaged-` copy. 0.2.11 and before do the same. TSVZ.py reads windows up to
+  1 GiB there.
+- The way out: compress it again without `--long`, or read it on a 64-bit system.
+- Why: the limit that tsvz asks zstd for, 2 GiB, is more than zstd takes on 32 bits, so zstd's own stays.
+- Revisit when: 0.2.13.
+- Noted: 2026-12-24, found by the review of 0.2.12 (read, not run); a deferral, not asked.
+
 ### A loose scrub does not follow a TSVZ.py reader given a one-column header for a multi-column file
 - Kind: known limitation
 - What the operator sees: a TSVZ.py program that reads a multi-column loose file through a header of one cell (or

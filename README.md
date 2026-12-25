@@ -151,8 +151,13 @@ after upgrading.
   for the rows themselves, or for the codec of a `.gz` store, the program still ends, and the store reads as before.
 - **A `.zst` store with a window over 128 MiB (`zstd --long=28` and up, of a large file or a pipe) is read, as by TSVZ.py
   from 5.21 on,** and an `.xz` one with a dictionary of 1 GiB or more. They counted as damaged, however much memory
-  there was: `len` said 0, and a `scrub` left them without their rows, with exit 0.
-- After a `scrub` that did so, the copy beside the store, `<part>.damaged-<time>`, holds the rows.
+  there was: `len` said 0, and a `scrub` left them without their rows, with exit 0. (On a 32-bit system such a `.zst`
+  store still counts as damaged.)
+- **After a `scrub` that took a healthy store for damaged, the copy beside it, `<part>.damaged-<time>`, holds the rows.**
+  It is not read under that name: copy it to one with the store's own ending and read that with 0.2.12
+  (`cp s.tsvz.zst.damaged-<time> old.tsvz.zst`, then `tsvz read old.tsvz.zst`). Do not move it over a store that was
+  written to since: the newer rows are only in the store. In a store of several parts, an old part with no such copy
+  still holds its rows itself (`rename` puts `.rotated` in its name): copy and read it the same way.
 - One `scrub` of a store of several parts says once, not two or three times, that a line of it is damaged.
 
 ## Upgrading to 0.2.11 from 0.2.10
