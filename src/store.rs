@@ -350,7 +350,7 @@ impl Hold {
 }
 
 /// How many times a store is read when an earlier part changes under the read.
-const READS: usize = 3;
+pub(crate) const READS: usize = 3;
 
 /// How much of what was appended is held, and replayed, at a time: a handler that was only written to
 /// has gigabytes to take in at its first read. Little beside those, and so much that nearly every
@@ -363,7 +363,7 @@ thread_local! {
     static PIECES: std::cell::Cell<u64> = const { std::cell::Cell::new(PIECE) };
     static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many more reads this thread takes as torn: for tests.
-    static TORN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TORN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many times this thread compared what was read of a part ([`begins_with`]): for tests.
     pub(crate) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1180,6 +1180,11 @@ impl Store {
     /// no damage met before it.
     pub(crate) fn marked(&self) -> bool {
         self.marked
+    }
+
+    /// Whether this read began at a snapshot part and left out the parts before it (§19.10.3).
+    pub(crate) fn skipped_parts(&self) -> bool {
+        self.start > 0
     }
 
     /// The highest spec version a `#_version_#` line of the read declared (1 when none did).

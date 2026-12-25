@@ -535,10 +535,24 @@ fn whole(options: &Options) -> Options {
     }
 }
 
-/// `options` for one more read of what a first one read: that one said the warnings.
-fn quiet(options: &Options) -> Options {
+/// `options`, whose callback hears each warning once: a rewrite reads a store more than once, and begins
+/// again where another program wrote to it meanwhile. (Kept as hashes: a file in another encoding than
+/// UTF-8 can warn at each of its lines.)
+fn once(options: &Options) -> Options {
+    use std::hash::BuildHasher;
+    let Some(warn) = options.warnings.clone() else {
+        return options.clone();
+    };
+    let said = Mutex::new(std::collections::HashSet::new());
+    let state = std::hash::RandomState::new();
     Options {
-        warnings: None,
+        warnings: Some(Arc::new(move |w: &Warning| {
+            let hash = state.hash_one((&w.part, w.offset, &w.message));
+            let new = said.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
+            if new {
+                warn(w);
+            }
+        })),
         ..options.clone()
     }
 }
@@ -568,7 +582,11 @@ fn write_kept(
     kept: loose::Kept,
 ) -> Result<Option<Vec<u8>>, Error> {
     let writer = Arc::new(Mutex::new(loose::Writer::new(kept)));
-    Store::open(store, planned(&quiet(options), &writer))?;
+    let said = Options {
+        warnings: None, // the first read said them
+        ..options.clone()
+    };
+    Store::open(store, planned(&said, &writer))?;
     let mut w = writer.lock().expect("a planner never panics");
     if !w.same_lines() {
         return Ok(None);
@@ -589,13 +607,13 @@ fn write_kept(
 /// which compacting them would break for the active part.
 pub fn scrub(store: &Path, options: &Options) -> Result<Outcome, Error> {
     refuse_a_part("scrub", store)?;
+    let options = &once(options);
     let mut backed_up: Vec<(Stamp, PathBuf)> = Vec::new();
-    let mut told = false;
     let mut why = "the store kept changing while it was being compacted".to_string();
     // The error of a file found missing by every attempt so far, the same file each time.
     let mut missing: Option<Error> = None;
     for at in 0..ATTEMPTS {
-        match attempt(store, options, at > 0, &mut backed_up, &mut told) {
+        match attempt(store, options, at > 0, &mut backed_up) {
             Ok(Step::Done(outcome)) => {
                 // Copies of a damaged part an attempt made, other than the one the outcome names.
                 let named = match &outcome {
@@ -700,15 +718,37 @@ fn metas(parts: &[parts::Part]) -> Result<Vec<std::fs::Metadata>, Error> {
         .collect()
 }
 
+/// Why what `s` read is not compacted: the parts of a store of several that no writer appends to
+/// (`multi`), or its only one.
+fn refused(s: &Store, multi: bool) -> Option<String> {
+    if let Some(version) = newer_version(s) {
+        return Some(format!(
+            "{} declare{} {version} (#_version_#), newer than this tsvz implements, which reads {} as version {SPEC_VERSION} only (§6.3)",
+            if multi {
+                "the parts before the active one"
+            } else {
+                "it"
+            },
+            if multi { "" } else { "s" },
+            if multi { "them" } else { "it" },
+        ));
+    }
+    if multi && s.incomplete() {
+        return Some("the parts before the active one could not be read whole (§4.10)".into());
+    }
+    (multi && s.has_checksums()).then(|| {
+        "the parts before the active one hold checksum segments (§15), which compacting them would break for the active part".into()
+    })
+}
+
 /// One attempt of [`scrub`]; `again`: not the first, so other writers of a one-part store wait from
 /// before the read on; `backed_up` holds the copies of a damaged part the attempts made, each kept
-/// (TSVZ.py keeps every one), and `told` whether the in-place warning was given.
+/// (TSVZ.py keeps every one).
 fn attempt(
     store: &Path,
     options: &Options,
     again: bool,
     backed_up: &mut Vec<(Stamp, PathBuf)>,
-    told: &mut bool,
 ) -> Result<Step, Error> {
     let list = parts::list(store)?;
     if list.is_empty() {
@@ -743,7 +783,15 @@ fn attempt(
     let s = read!(
         match (&plan, multi) {
             (Some(plan), _) => Store::open(store, planned(options, plan)),
-            (None, true) => Store::open_prefix(store, whole(options), prefix.len()),
+            // As every reader reads them: from the last snapshot part on (§19.10.3). What the parts before
+            // it hold besides is no row, and none is to be made of it.
+            (None, true) => {
+                let as_readers = Options {
+                    every_part: false,
+                    ..whole(options)
+                };
+                Store::open_prefix(store, as_readers, prefix.len())
+            }
             (None, false) => Store::open(store, whole(options)),
         },
         Step::Again
@@ -751,27 +799,8 @@ fn attempt(
     if !read_parts(&s, prefix) {
         return Ok(Step::Again(None)); // the parts changed under the read
     }
-    if let Some(version) = newer_version(&s) {
-        return Ok(Step::Refused(format!(
-            "{} declare{} {version} (#_version_#), newer than this tsvz implements, which reads {} as version {SPEC_VERSION} only (§6.3)",
-            if multi {
-                "the parts before the active one"
-            } else {
-                "it"
-            },
-            if multi { "" } else { "s" },
-            if multi { "them" } else { "it" },
-        )));
-    }
-    if multi && s.incomplete() {
-        return Ok(Step::Refused(
-            "the parts before the active one could not be read whole (§4.10)".into(),
-        ));
-    }
-    if multi && s.has_checksums() {
-        return Ok(Step::Refused(
-            "the parts before the active one hold checksum segments (§15), which compacting them would break for the active part".into(),
-        ));
+    if let Some(why) = refused(&s, multi) {
+        return Ok(Step::Refused(why));
     }
     // An ordinal free between the parts before the active one and it: the snapshot goes
     // there as a new part, atomically (§19.2); else they are compacted into the last of
@@ -808,8 +837,23 @@ fn attempt(
             return Ok(Step::Refused(kept_from(owner, &part, uid)));
         }
     }
-    if let (true, false, Some(w)) = (multi, *told, &options.warnings) {
-        *told = true;
+    // The parts left before the one compacted into, read whole: what it must undo.
+    let earlier = if others.is_empty() {
+        None
+    } else {
+        let earlier = read!(
+            Store::open_prefix(store, whole(options), others.len()),
+            Step::Again
+        );
+        if !read_parts(&earlier, others) {
+            return Ok(Step::Again(None)); // the parts changed under the read
+        }
+        if let Some(why) = refused(&earlier, true) {
+            return Ok(Step::Refused(why));
+        }
+        Some(earlier)
+    };
+    if let (true, Some(w)) = (multi, &options.warnings) {
         w(&Warning {
             part: target.path.clone(),
             offset: None,
@@ -836,19 +880,6 @@ fn attempt(
             }
         };
     }
-    // The parts left before the one compacted into, read whole: what it must undo.
-    let earlier = if others.is_empty() {
-        None
-    } else {
-        let earlier = read!(
-            Store::open_prefix(store, whole(&quiet(options)), others.len()),
-            Step::Again
-        );
-        if !read_parts(&earlier, others) {
-            return Ok(Step::Again(None)); // the parts changed under the read
-        }
-        Some(earlier)
-    };
     // With no part before it (a one-part store, or part 0), there is nothing to skip: the
     // content is TSVZ.py's, unmarked. A loose file keeps its lines as they are (`loose`), its
     // unterminated last line too.
@@ -862,7 +893,7 @@ fn attempt(
         }
         (None, None) => snapshot(&s).into_bytes(),
         (Some(earlier), None) => match read!(
-            live_after_any_prefix(store, &quiet(options), others, earlier),
+            live_after_any_prefix(store, options, others, earlier),
             Step::Again
         ) {
             Some(deleted) => marked(&s, restating_snapshot(&s, &deleted)).into_bytes(),
@@ -893,6 +924,7 @@ fn attempt(
             let _ = std::fs::remove_file(copy);
         }
     };
+    let damaged_before = earlier.as_ref().is_some_and(Store::damaged);
     if let (true, Some(copy)) = (multi, &recovery) {
         let same = reads_as(copy, &s).and_then(|alone| match earlier {
             Some(earlier) if alone => reads_as_after(earlier, copy, &s),
@@ -935,7 +967,8 @@ fn attempt(
     between();
     // The rows go now that the content holds them: what follows takes room for an encoder on each core
     // and for the old bytes.
-    let (markers, recovered, stopped) = (s.markers().clone(), s.damaged(), s.stopped().is_some());
+    let (markers, stopped) = (s.markers().clone(), s.stopped().is_some());
+    let recovered = damaged_before || s.damaged();
     drop(s);
     let written = stored(&target.path, &content, target.codec, markers.member_size)
         .and_then(|raw| rewrite(&target.path, &raw, expect, held, recovery.as_deref(), None));
@@ -973,12 +1006,14 @@ fn stamp_meta(path: &Path) -> Result<std::fs::Metadata, Error> {
     std::fs::metadata(path).map_err(|e| Error::io(path, e))
 }
 
-/// Write the snapshot of `prefix` (read whole as `s`) as the new part `ordinal`, between it and
-/// the active part (§19.2.3), then apply `#_rotate_#` to `prefix` (§19.5), newest first. No
+/// Write the snapshot of `prefix` (as `s`, a read as readers make it, gave it) as the new part `ordinal`,
+/// between it and the active part (§19.2.3), then apply `#_rotate_#` to `prefix` (§19.5), newest first. No
 /// part is rewritten, and the new one appears whole under its name or not at all, so readers,
 /// who take no lock, see the parts before or after the snapshot. Its content is the plain
 /// snapshot when every part of `prefix` stays (`keep`); the restating one when a rotation cut
-/// short may leave only the first of them.
+/// short may leave only the first of them, and where the parts before a snapshot part read otherwise than
+/// that one says (one was removed, or is damaged, since it was written): a reader that replays every
+/// part would have the keys back that were deleted in it.
 fn snapshot_part(
     store: &Path,
     options: &Options,
@@ -987,56 +1022,65 @@ fn snapshot_part(
     s: &Store,
     before: &[Stamp],
 ) -> Result<Snapshotted, Error> {
-    let last = &prefix[prefix.len() - 1];
-    let reads = quiet(options); // (what they warn of, the read of `s` said)
-    let content = marked(
-        s,
-        if s.markers().rotate == "keep" {
-            snapshot(s)
-        } else {
-            match read!(
-                live_after_any_prefix(store, &reads, prefix, s),
-                Snapshotted::Again
-            ) {
-                Some(deleted) => restating_snapshot(s, &deleted),
-                None => return Ok(Snapshotted::Again(None)),
-            }
-        },
-    );
-    let bytes = match last.codec {
+    let (last, others) = prefix.split_last().expect("a part to snapshot");
+    let encoded = |content: String| match last.codec {
         Some(c) if !content.is_empty() => {
-            let bytes =
-                codec::encode_members(c, content.as_bytes(), s.markers().member_size as usize)
-                    .map_err(|e| Error::io(&last.path, e))?;
-            drop(content); // the checks below read the rows twice more
-            bytes
+            codec::encode_members(c, content.as_bytes(), s.markers().member_size as usize)
+                .map_err(|e| Error::io(&last.path, e))
         }
-        _ => content.into_bytes(),
+        _ => Ok(content.into_bytes()),
     };
     // A part is added only when it gains something: when the last part already reads alone
     // as the whole prefix and is no larger, there is nothing to compact (a scrub run again,
     // by cron say, would add a full copy each time), only a rotation cut short to finish.
-    let action = match s.markers().rotate {
-        "delete" if s.damaged() => "rename", // a part whose damage was recovered is kept
-        action => action,
-    };
     // One that other parts precede must also carry #_snapshot_# (a part a 0.1.3 scrub wrote does
     // not), or readers would go on replaying them: such a part gets a marked copy, once.
-    let others = &prefix[..prefix.len() - 1];
-    let size = std::fs::metadata(&last.path).map(|m| m.len());
-    let alone = match size {
-        // (one part: by its own name, part 0 is the whole store)
-        Ok(len) if len <= bytes.len() as u64 => {
-            Store::open_prefix(&last.path, all_rows(), 1).ok()
-        }
-        _ => None,
+    let there_already = |bytes: &[u8]| {
+        std::fs::metadata(&last.path).is_ok_and(|m| m.len() <= bytes.len() as u64)
+            // (one part: by its own name, part 0 is the whole store)
+            && Store::open_prefix(&last.path, all_rows(), 1)
+                .is_ok_and(|a| (others.is_empty() || a.marked()) && same_reading(&a, s))
     };
-    if alone.is_some_and(|a| (others.is_empty() || a.marked()) && same_reading(&a, s)) {
-        if others.is_empty() || action == "keep" {
+    let keep = s.markers().rotate == "keep";
+    let mut bytes = Vec::new();
+    if keep {
+        bytes = encoded(marked(s, snapshot(s)))?;
+        if there_already(&bytes) {
             return Ok(Snapshotted::Done(Outcome::Unchanged));
         }
-        rotate(others, action, options)?;
-        return Ok(Snapshotted::Done(Outcome::Written));
+    }
+    let every = if s.skipped_parts() {
+        let every = read!(
+            Store::open_prefix(store, whole(options), prefix.len()),
+            Snapshotted::Again
+        );
+        if let Some(why) = refused(&every, true) {
+            return Ok(Snapshotted::Refused(why));
+        }
+        Some(every)
+    } else {
+        None
+    };
+    let all = every.as_ref().unwrap_or(s);
+    let action = match s.markers().rotate {
+        "delete" if all.damaged() => "rename", // a part whose damage was recovered is kept
+        action => action,
+    };
+    if !keep || every.as_ref().is_some_and(|all| !same_reading(all, s)) {
+        let Some(deleted) = read!(
+            live_after_any_prefix(store, options, prefix, all),
+            Snapshotted::Again
+        ) else {
+            return Ok(Snapshotted::Again(None));
+        };
+        bytes = encoded(marked(s, restating_snapshot(s, &deleted)))?;
+        if !keep && there_already(&bytes) {
+            if others.is_empty() {
+                return Ok(Snapshotted::Done(Outcome::Unchanged));
+            }
+            rotate(others, action, options)?;
+            return Ok(Snapshotted::Done(Outcome::Written));
+        }
     }
     let suffix = parts::codec_suffix(&last.path);
     let target = parts::numbered_path(store, ordinal, suffix.as_deref())?;
@@ -1058,7 +1102,10 @@ fn snapshot_part(
     // A guard before it is in the store: alone, and after every part before it, it reads as
     // those parts did.
     let same = (|| {
-        let all = Store::open_prefix(store, whole(&reads), prefix.len())?;
+        let all = match every {
+            Some(every) => every,
+            None => Store::open_prefix(store, whole(options), prefix.len())?,
+        };
         if !read_parts(&all, prefix) || !unchanged(prefix, before) {
             return Ok(None); // the parts changed under the read
         }
@@ -1591,6 +1638,7 @@ thread_local! {
 /// (§20.2.2).
 pub fn clear(store: &Path, options: &Options) -> Result<Outcome, Error> {
     refuse_a_part("clear", store)?;
+    let options = &once(options);
     for at in 0..ATTEMPTS {
         let list = parts::list(store)?;
         if list.is_empty() {
@@ -1797,6 +1845,7 @@ pub(crate) fn take_out(
 ) -> Result<Option<LooseDelete>, Error> {
     let d = loose_delimiter(store, options)?.expect("a loose file");
     let codec = parts::unnumbered(store)?.codec;
+    let options = &once(options);
     for _ in 0..ATTEMPTS {
         let file = match open_to_rewrite(store) {
             Err(e) if gone(&e) => return Ok(None),
@@ -3278,15 +3327,8 @@ mod tests {
         let p = dir.path().join("s.tsvz");
         fs::write(&p, "a\t1\n#_version_#\tx\nb\t2\n").unwrap();
         fs::write(dir.path().join("s.tsvz.1"), "z\t9\n").unwrap();
-        let mut options = opts();
-        let part = p.clone();
-        options.warnings = Some(std::sync::Arc::new(move |w: &Warning| {
-            if w.message.contains("#_version_#") {
-                let mut f = fs::OpenOptions::new().append(true).open(&part).unwrap();
-                std::io::Write::write_all(&mut f, b"#x\n").unwrap(); // changes on every read
-            }
-        }));
-        let e = clear(&p, &options).unwrap_err();
+        crate::store::TORN.with(|t| t.set(crate::store::READS)); // changes on every read
+        let e = clear(&p, &opts()).unwrap_err();
         assert!(matches!(e, Error::Refused(_)), "{e}");
         assert_eq!(
             fs::read_to_string(dir.path().join("s.tsvz.1")).unwrap(),
@@ -3537,30 +3579,62 @@ mod tests {
     }
 
     #[test]
-    fn a_scrub_keeps_the_rows_of_every_part_also_those_before_a_snapshot_part() {
-        // The snapshot part restates nothing of part 0, against §19.10.2: a reader that begins
-        // at it (§19.10.3, a read of tsvz-rs or TSVZ.py) never sees `a`, but one that replays
-        // every part does (a scrub's read, `verify`), and what a scrub writes must read the same
-        // to both.
+    fn a_scrub_gives_back_no_row_that_a_snapshot_part_no_longer_holds() {
+        // A scrub wrote part 5: `a` was deleted in part 2. Then part 2 goes, removed to free space, or
+        // rots. Every reader begins at part 5 and has no `a`; the scrub replayed the parts before it, and
+        // wrote `a` for good. What it writes must read as before to a reader that replays every part too
+        // (`verify`, a reader that knows no snapshot parts). With a free ordinal and without one.
+        for rotten in [false, true] {
+            for (last, rotate) in [("a", "keep"), ("9", "keep"), ("a", "rename"), ("9", "rename")] {
+                let what = format!("rotten {rotten}, active .{last}, {rotate}");
+                let dir = tempfile::tempdir().unwrap();
+                let p = dir.path().join("s.tsvz");
+                let at = |name: &str| dir.path().join(name);
+                fs::write(&p, "a\t1\nx\t0\n").unwrap();
+                fs::write(at("s.tsvz.2"), "a\nb\t2\n").unwrap();
+                fs::write(at("s.tsvz.8"), "x\nc\t3\nc\t4\n").unwrap();
+                assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written, "{what}");
+                let marker = format!("#_rotate_#\t{rotate}\n");
+                let text = fs::read_to_string(at("s.tsvz.5")).unwrap();
+                fs::write(at("s.tsvz.5"), text + &marker).unwrap();
+                if rotten {
+                    fs::write(at("s.tsvz.2"), "\0\0\nb\t2\n").unwrap();
+                } else {
+                    fs::remove_file(at("s.tsvz.2")).unwrap();
+                }
+                let before = rows(&p);
+                assert_eq!(before, [["b", "2"], ["c", "4"]], "{what}");
+                scrub(&p, &opts()).unwrap();
+                assert_eq!(rows(&p), before, "{what}: once more, nothing to write");
+                fs::write(at(&format!("s.tsvz.{last}")), "d\t5\n").unwrap();
+                let before = [["b", "2"], ["c", "4"], ["d", "5"]];
+                for _ in 0..3 {
+                    scrub(&p, &opts()).unwrap();
+                    assert_eq!(rows(&p), before, "{what}: {:?}", files(dir.path()));
+                    let mut every = opts();
+                    every.verify = true;
+                    let every = Store::open(&p, every).unwrap();
+                    assert_eq!(trimmed_rows(&every).len(), 3, "{what}: every part");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_scrub_keeps_what_readers_read_where_a_snapshot_part_restates_nothing() {
+        // Part 1, which no scrub of this tool wrote, says nothing of part 0's `a` (against §19.10.2), so
+        // no reader has it; the new part deletes it for one that replays every part.
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
         fs::write(&p, "a\t1\n").unwrap();
-        fs::write(dir.path().join("s.tsvz.1"), "#_snapshot_#\nb\t2\n").unwrap();
+        fs::write(dir.path().join("s.tsvz.1"), "#_snapshot_#\nb\t0\nb\t2\n#c\n".repeat(9)).unwrap();
         fs::write(dir.path().join("s.tsvz.5"), "c\t3\n").unwrap();
+        let before = rows(&p);
+        assert_eq!(before, [["b", "2"], ["c", "3"]]);
         assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
         let snapshot = fs::read_to_string(dir.path().join("s.tsvz.3")).unwrap();
-        assert!(
-            snapshot.contains("a\t1\n") && snapshot.contains("b\t2\n"),
-            "{snapshot:?}"
-        );
-        let keys = |p: &Path| -> Vec<String> {
-            Store::open(p, opts())
-                .unwrap()
-                .iter()
-                .map(|(k, _)| k.to_string())
-                .collect()
-        };
-        assert_eq!(keys(&p), ["a", "b", "c"]);
+        assert!(snapshot.contains("\na\n"), "{snapshot:?}");
+        assert_eq!(rows(&p), before);
     }
 
     #[test]
