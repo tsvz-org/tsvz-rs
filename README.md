@@ -144,18 +144,22 @@ Stores, the handler protocol and the library's documented API need nothing. Rest
 after upgrading.
 
 - **Behind a `scrub` of a large compressed store beside a busy writer, other programs wait less:** the store is
-  compressed on several cores, one for each 8 MB of text at most, not on one. For 100 MB of text on 32 cores and
-  a fast disk they wait about 4 s in `.bz2` and in `.xz` (0.2.10 in the same runs: 7 and 19 s) and 1 s in `.gz`
-  (2 s); on 4 cores 5 s in `.bz2` and 6 s in `.xz`; on one core, and under `ulimit -v`, as long as before. A large
-  `set -` or `append -` is compressed so too; for 100 MB into `.xz` it takes up to a quarter more memory (520 MB).
-- A `scrub` of a store of one part takes less memory: 370 MB for 100 MB of text (0.2.10: 490 MB).
+  compressed on several cores, not on one: one for each 8 MB of text at most, fewer where a row or
+  `#_member_size_#` is over 1 MB. For 100 MB of text on 32 cores and a fast disk they wait about 4 s in `.bz2` and
+  in `.xz` (0.2.10 in the same runs: 7 and 19 s) and 1 s in `.gz` (2 s); on 4 cores 5 s in `.bz2` and 6 s in `.xz`;
+  on one core, and under `ulimit -v`, as long as before. A large `set -` or `append -` is compressed so too; for
+  100 MB into `.xz` it takes about a quarter more memory (520 MB; 0.2.10: 410 MB).
+- A `scrub` of a store of one part takes less memory: 370 MB for 100 MB of text (0.2.10: 490 MB). One of several
+  parts takes about as much as before (in `.xz` up to 6% more).
+- Where there is no memory to read an `.xz` store (a tight `ulimit -v`), a command ends with `no memory for an .xz
+  decoder` and writes nothing; 0.2.10 took the store for damaged and read it without its rows.
 - The first `scrub` of an `.xz` store that 0.2.10 has scrubbed writes it anew, though nothing has changed.
 - **A `scrub` of a store of several parts keeps a copy (`<part>.damaged-<time>`) only of a part that is damaged.**
   Where only an earlier part was, it copied the healthy one that it compacts into and called that damaged, at every
   scrub where the parts stay (`#_rotate_#` is `keep`, the default).
 - What `tsvz serve` answers to a request that failed no longer begins with the store's path: a command names the
-  store once (`tsvz: s.tsvz: scrub skipped: ...`), and a program that uses the library's `Client` says itself which
-  store it asked.
+  store once (`tsvz: s.tsvz: scrub skipped: ...`), and a program that uses the library's `Client` names it in its
+  own message.
 
 ## Upgrading to 0.2.10 from 0.2.9
 

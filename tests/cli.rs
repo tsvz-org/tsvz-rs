@@ -2220,7 +2220,7 @@ fn a_store_on_a_file_system_without_hard_links_is_still_scrubbed() {
 #[test]
 fn a_scrub_compresses_a_store_on_several_cores() {
     // Beside a busy writer it compresses with the store locked: on one core, others waited up to 30 s
-    // for 100 MB in `.xz` (0.2.10). Its 17 members, for two cores, take long enough here for its threads
+    // for 100 MB in `.xz` (0.2.10). Its 18 members, for two cores, take long enough here for its threads
     // to be seen. With a limit on the address space, however large, it uses one: each thread takes 64 MiB of
     // it in glibc, and an encoder without room aborts.
     use std::os::unix::process::CommandExt;
@@ -2275,4 +2275,45 @@ fn a_scrub_compresses_a_store_on_several_cores() {
     }
     let (_, len, _) = records(dir.path(), &["len", "s.tsvz.gz"]);
     assert_eq!(len, "2000\n");
+}
+
+#[cfg(all(target_os = "linux", feature = "xz"))]
+#[test]
+fn a_scrub_without_memory_to_decode_a_member_leaves_the_store_alone() {
+    // A whole member whose dictionary (64 MiB, as `xz -9` makes it) finds no room is not a damaged one: taken
+    // for one, its rows left the store. In 0.2.10 the encoder found no room either then, which ended the scrub.
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = liblzma::stream::LzmaOptions::new_preset(1).unwrap();
+    options.dict_size(64 << 20);
+    let mut filters = liblzma::stream::Filters::new();
+    filters.lzma2(&options);
+    let check = liblzma::stream::Check::Crc64;
+    let stream = liblzma::stream::Stream::new_stream_encoder(&filters, check).unwrap();
+    let mut encoder = liblzma::write::XzEncoder::new_stream(Vec::new(), stream);
+    encoder.write_all(b"a\t1\nb\t2\n").unwrap();
+    let member = encoder.finish().unwrap();
+    fs::write(dir.path().join("s.tsvz.xz"), &member).unwrap();
+    let mut scrub = tsvz();
+    scrub.current_dir(dir.path()).args(["scrub", "s.tsvz.xz"]);
+    // SAFETY: the closure runs in the forked child, before exec, and calls only setrlimit.
+    unsafe {
+        scrub.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 64 << 20,
+                rlim_max: libc::RLIM_INFINITY,
+            };
+            match libc::setrlimit(libc::RLIMIT_AS, &limit) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        })
+    };
+    let out = scrub.output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("no memory for an .xz decoder"), "{said}");
+    assert!(fs::read(dir.path().join("s.tsvz.xz")).unwrap() == member);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }

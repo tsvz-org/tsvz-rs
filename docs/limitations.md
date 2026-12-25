@@ -156,6 +156,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: deferred
 - What the operator sees: where the machine has no memory left to give, a `scrub` or a large write of an `.xz` store ends with
   `this tsvz cannot read xz parts`, exit 1, though it can. The store is as it was. 0.2.10 and before do the same.
+  Where a decoder gets none, the program ends with `no memory for an .xz decoder` and writes nothing, `tsvz serve` too: to be an ordinary error as well.
 - The way out: give it more memory, or run it when more is free.
 - Why: a member that could not be compressed and a codec that this build does not have come out as the same answer.
 - Revisit when: 0.2.12.
