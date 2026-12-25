@@ -271,9 +271,8 @@ fn open_to_rewrite(path: &Path) -> Result<File, Error> {
 /// copied to a `.damaged-` backup ([`copy_damaged`]), under the same lock, just before the rewrite,
 /// once the part is the one read and holds other bytes, and the backup's path is put there for the caller to tell
 /// ([`tell_kept`]) once the lock is let go. `rows_of`: the parts whose rows `raw` holds, where there are
-/// several. The part is made no more open than any of them ([`narrow`]), under the lock too: two scrubs at
-/// once would each undo the other's narrowing, over its rows. It is as open as before again only where it
-/// surely holds its old bytes.
+/// several. The part is made no more open than any of them ([`narrow`]), under the lock too. It is as open as
+/// before again only where it surely holds its old bytes.
 fn rewrite(
     path: &Path,
     raw: &[u8],
@@ -320,9 +319,7 @@ fn rewrite(
             // Reserve the space first (§19.8), so a full disk or a file-size limit refuses the rewrite
             // before any byte changes.
             if let Err(e) = reserve(file, raw.len() as u64) {
-                if raw.len() > old.len() {
-                    let _ = file.set_len(expect.size); // (ext4 can leave it longer, by zeros, and find no room)
-                }
+                cut_zeros(file, expect.size);
                 return Err(io(e));
             }
             overwrite(path, file, raw, &old, recovery)
@@ -507,6 +504,18 @@ fn reserve(_file: &File, _len: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Cut `file` to its first `len` bytes where nothing but zeros is behind them: ext4 can leave some there where it
+/// finds room for a part of what [`reserve`] asks for. Anything else a program without the lock has appended.
+fn cut_zeros(mut file: &File, len: u64) {
+    let mut behind = Vec::new();
+    let read = file
+        .seek(SeekFrom::Start(len))
+        .and_then(|_| file.read_to_end(&mut behind));
+    if read.is_ok() && !behind.is_empty() && behind.iter().all(|&b| b == 0) {
+        let _ = file.set_len(len);
+    }
+}
+
 fn local_timestamp() -> String {
     // SAFETY: `time` and `localtime_r` only write to the values passed in.
     let tm = unsafe {
@@ -586,8 +595,9 @@ fn copy_damaged(
     // The copy is readable by whoever could read the part, and writable by its owner only when
     // the part is: its read bits and owner write bit (`mode & 0o644`), never its setuid, setgid,
     // sticky or execute bits, nor write access for others (the umask still applies on top).
-    // Its group reads it where the part's group could ([`listed_group`]).
-    let mode = part.permissions().mode() & 0o644 & (0o604 | listed_group(path).unwrap_or(0o040));
+    // Where the part has an access control list, the copy is its owner's alone.
+    let bits = listed_group(path).map_or(0o644, |_| 0o600);
+    let mode = part.permissions().mode() & bits;
     let first = PathBuf::from(format!("{}.damaged-{}", path.display(), local_timestamp()));
     let mut target = first.clone();
     let mut n = 0;
@@ -1345,7 +1355,7 @@ fn closed_mode(mode: u32, metas: &[std::fs::Metadata], gid: u32) -> u32 {
 }
 
 /// What the access control list of the file at `path` lets the file's own group do, as the group bits of a mode;
-/// None where it has none. With a list those bits of its mode are the most that anyone it names may do.
+/// None where it has none.
 fn listed_group(path: &Path) -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
@@ -1370,8 +1380,7 @@ fn listed_group(path: &Path) -> Option<u32> {
 }
 
 /// `mode`, as [`closed_mode`] gives it, for the file at `path` that holds the rows of `parts`: its group may do no
-/// more than the list of each part lets that part's group do. (A file with a list of its own keeps `mode`, whose
-/// group bits are not its group's then.)
+/// more than the list of each part lets that part's group do. (A file with a list of its own keeps `mode`.)
 fn as_listed(mode: u32, path: &Path, parts: &[parts::Part]) -> u32 {
     if listed_group(path).is_some() {
         return mode;
@@ -2693,9 +2702,9 @@ mod tests {
 
     #[test]
     fn a_loose_scrub_makes_one_line_of_a_key_whose_lines_have_the_same_bytes() {
-        // Bytes that are not UTF-8, or a U+FFFD written as it is, in one spelling: one key in every
-        // encoding, and a file that updates it must not grow at each update. A blank at the key's end is
-        // no part of it, and a deleted one goes.
+        // Bytes that are not UTF-8, or a U+FFFD written as it is, in one spelling: one key, and a file that
+        // updates it must not grow at each update. A blank at the key's end is no part of it, and a deleted
+        // one goes.
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("f.csv");
         let text = b"\nM\xfcller ,1\na,1\nM\xfcller,2\ngone\xf6,1\nM\xfcller,3\ngone\xf6\ncaf\xef\xbf\xbd,1\ncaf\xef\xbf\xbd,2\n";
@@ -2836,6 +2845,23 @@ mod tests {
             WITHIN.with(|w| *w.borrow_mut() = Some(unlocked(&p, "b\t3\n")));
             assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
             assert_eq!(fs::read_to_string(&p).unwrap(), left);
+        }
+    }
+
+    #[test]
+    fn zeros_behind_a_part_go_and_a_row_there_stays() {
+        // Behind the old bytes, once the space for longer new ones was refused.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        for (behind, left) in [
+            ("\0\0\0", ""),
+            ("b\t2\n", "b\t2\n"),
+            ("b\t2\n\0\0", "b\t2\n\0\0"),
+            ("\0\0b\t2\n", "\0\0b\t2\n"),
+        ] {
+            fs::write(&p, format!("a\t1\n{behind}")).unwrap();
+            cut_zeros(&open_to_rewrite(&p).unwrap(), 4);
+            assert_eq!(fs::read_to_string(&p).unwrap(), format!("a\t1\n{left}"));
         }
     }
 
@@ -3562,12 +3588,10 @@ mod tests {
     }
 
     #[test]
-    fn a_part_that_another_scrub_rewrote_stays_as_narrow_as_its_rows_ask() {
+    fn a_compacted_part_stays_as_narrow_as_its_rows_ask() {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        // Part 0 is private; its row goes into part 1, which others may read. Another scrub of the store does
-        // the same while this one works, whose rewrite then comes too late: the part stays as narrow as the
-        // rows in it ask for.
+        // A part that holds a private part's row stays private.
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
         let one = dir.path().join("s.tsvz.1");
@@ -3752,9 +3776,8 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn a_part_and_its_copy_are_read_by_no_more_than_the_rows_were() {
-        // With an access control list the group bits of a file's mode are the most that anyone it names may do:
-        // here a user may read the parts, whose own group may not, or may.
+    fn a_scrub_goes_by_the_access_control_list_of_a_part() {
+        // A copy of it is its owner's alone, and a new part gives the group no more than the list does.
         use std::os::unix::ffi::OsStrExt;
         let mode = |p: PathBuf| fs::metadata(p).unwrap().mode() & 0o777;
         for (group, left) in [(0u8, 0o600), (4, 0o640)] {
@@ -3787,7 +3810,7 @@ mod tests {
             scrub(&p, &opts()).unwrap();
             let names = files(dir.path());
             let copy = names.iter().find(|n| n.contains(".damaged-")).unwrap();
-            assert_eq!(mode(dir.path().join(copy)), left, "the copy, {group}");
+            assert_eq!(mode(dir.path().join(copy)), 0o600, "the copy, {group}");
             assert_eq!(mode(p), 0o640, "the part keeps its own");
             // A new part, and one that has no list and takes the rows of one that has.
             for (active, takes) in [("8", "s.tsvz.5"), ("3", "s.tsvz.2")] {

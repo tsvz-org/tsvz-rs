@@ -146,22 +146,24 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 
 ## Upgrading to 0.2.13 from 0.2.12
 
-Upgrade if you `scrub` stores of several parts, or have stores that are closed to some users of the machine.
+Upgrade if you `scrub` stores, copy or snapshot the folder of a served one, or have stores that are closed to some
+users of the machine.
 
 Stores, the handler protocol and the library's documented API need nothing. Restart a running `tsvz serve`
 after upgrading.
 
 - **A `scrub` of a store of several parts no longer brings deleted keys back.** If you scrubbed one after an old
   part was removed or damaged, look for such keys: that `scrub` could bring them back, with exit 0.
-- **A copy of a served store's directory (`cp -r`, a snapshot) is now a store of its own.** A `clear` of the copy
-  emptied the original. TSVZ.py up to 5.28 still does that: remove the copied `STORE.serve`.
+- **A copy of a served store's directory (`cp -r`, a snapshot) is now a store of its own.** Commands on the copy went
+  to the original's server: a `clear` of the copy emptied the original. TSVZ.py's up to 5.28 still do: remove the
+  copied `STORE.serve`.
 - **A read that a `scrub` or `clear` overtakes is made again** (ten reads, then exit 1); it could give old or
   missing rows with exit 0, and one that begins and ends while the file is being written over still can
   ([docs/limitations.md](docs/limitations.md)). Beside a program that appends directly, a read takes up to 40%
   longer.
-- **Before a `scrub` rewrites a store part with a wrong checksum (now warned of) or bytes that are not UTF-8, it
-  copies it to `PART.damaged-<time>`** (the whole part, at every scrub that meets such bytes; nothing removes the
-  copies), and fails where it cannot.
+- **Before a `scrub` rewrites a store part with a wrong `crc32`, `crc32c`, `sha256` or `blake3` checksum (now warned
+  of; other kinds are not checked) or bytes that are not UTF-8, it copies it to `PART.damaged-<time>`** (the whole
+  part, at every scrub that meets such bytes; nothing removes the copies), and fails where it cannot.
 - **A `scrub` no longer deletes old parts once `#_rotate_#` says `keep` or `rename`.**
 - **Ctrl-C, SIGTERM and SIGHUP wait until the part being rewritten is whole;** cut there, a store of several parts
   could read without some rows.
@@ -175,7 +177,7 @@ after upgrading.
   needs a `.damaged-` one); a `rename` rotation needs no hard links, and stops, with a warning, at a taken name; a
   file system that cannot sync takes writes; `tsvz serve` uses one descriptor a client; `setdefault` prints a
   final tab as `get` does; `Client::delete(&["-"])` returns; a rotation, or a dead link before a snapshot part,
-  no longer fails a read; a loose `scrub` keeps every line of keys that differ only in bytes that are not UTF-8;
+  no longer fails a read; a loose `scrub` keeps every line of two keys that read alike because they are not UTF-8;
   32-bit builds read `.zst` windows up to 1 GiB.
 
 ## Upgrading to 0.2.12 from 0.2.11

@@ -274,3 +274,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: someone has such a path.
 - Approved: chief's decision C1361, 2026-12-25, not the user's words. To undo, the user says: "tsvz-rs must open a store whatever
   bytes its path has".
+
+### A `scrub` does not bring the access control lists of a store's parts together
+- Kind: deferred
+- What the operator sees: a `scrub` of a store of several parts goes by their modes, owners and groups. Access control lists
+  (`setfacl`) hold through it where every part has the same one and the folder has it as its default. Where they differ, or
+  only some parts have one, look at who may read the parts afterwards (`getfacl`), and set the lists again.
+- The way out: before the `scrub`, give all parts the same list, and the folder that list as its default (`setfacl -d`).
+- Why: lists are not copied or compared yet.
+- Revisit when: 0.2.14.
+- Noted: 2026-12-25, found by the reviews of 0.2.13; a deferral, not asked.

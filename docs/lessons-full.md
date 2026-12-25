@@ -743,7 +743,7 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-25 A loose scrub keeps every line of keys that read alike
 - Changed: a loose `scrub` keeps every line of a name that holds U+FFFD, in its place, where the lines of that name differ in the key's
-  bytes, as TSVZ.py 5.29 does. Lines with the same bytes are one key's in every encoding, and are compacted as any other's.
+  bytes, as TSVZ.py 5.29 does. Lines with the same bytes are one key's, and are compacted as any other's.
 - Why we had to change: bytes that are not UTF-8 read as U+FFFD, so two keys that differ in those alone (a CSV file in cp1252) read as
   one, whose last line took the place of the first: for a reader with the file's own encoding a row was gone, for good.
 - Original design was wrong because: the scrub dropped what no reader given the file as UTF-8 needs, and a reading that had to replace
