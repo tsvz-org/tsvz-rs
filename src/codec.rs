@@ -719,6 +719,89 @@ fn judge<S: Source + ?Sized>(
     }
 }
 
+/// Whether the text of the compressed part `src`, `size` bytes long, ends within a line, which what is
+/// appended would go on. Read from the end: the last member, but for empty ones, has the text's last byte;
+/// one that is damaged ends its unfinished line itself ([`Item::Break`]). It holds a page and [`ROOM`]
+/// of a member's output, however large the member.
+pub(crate) fn ends_within_line<S: Source + ?Sized>(
+    codec: Codec,
+    src: &S,
+    size: u64,
+) -> io::Result<bool> {
+    let magic = codec.magic();
+    let mut page = vec![0u8; PAGE];
+    let mut out = Vec::new();
+    // Where the member looked for has to end, and before where it is looked for yet.
+    let (mut end, mut before) = (size, size);
+    while before > 0 {
+        let at = before.saturating_sub(PAGE as u64);
+        // (with the bytes behind that a magic which begins in it can end in)
+        let mut bytes = vec![0u8; (before - at) as usize + magic.len() - 1];
+        let mut n = 0;
+        while n < bytes.len() {
+            match src.read_at(&mut bytes[n..], at + n as u64)? {
+                0 => break,
+                more => n += more,
+            }
+        }
+        for i in memchr::memmem::rfind_iter(&bytes[..n], magic) {
+            let start = at + i as u64;
+            let Some((past, last)) = last_byte(codec, src, start, &mut page, &mut out)? else {
+                continue; // no member begins here, or a damaged one
+            };
+            let past = match codec {
+                Codec::Gzip => past_zeros(src, past, &mut page)?,
+                _ => past,
+            };
+            match last {
+                _ if past < end => return Ok(false), // what is behind it is damaged
+                Some(b) => return Ok(b != b'\n'),
+                None => end = start,
+            }
+        }
+        before = at;
+    }
+    Ok(false)
+}
+
+/// Where the member at `pos` ends, and the last byte of its text, if it has any; None where it does not
+/// pass its check.
+fn last_byte<S: Source + ?Sized>(
+    codec: Codec,
+    src: &S,
+    pos: u64,
+    page: &mut [u8],
+    out: &mut Vec<u8>,
+) -> io::Result<Option<(u64, Option<u8>)>> {
+    let mut decoder = Decoder::new(codec)?;
+    let (mut at, mut last) = (pos, None);
+    loop {
+        let n = src.read_at(page, at)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let mut taken = 0;
+        loop {
+            out.clear();
+            let Some((used, ended)) = decoder.feed_upto(&page[taken..n], out, ROOM)? else {
+                return Ok(None);
+            };
+            taken += used;
+            last = out.last().copied().or(last);
+            if ended {
+                return Ok(Some((at + taken as u64, last)));
+            }
+            if out.len() < ROOM {
+                break; // no more output for what it was given
+            }
+        }
+        if taken < n {
+            return Ok(None); // the decoder takes no more
+        }
+        at += n as u64;
+    }
+}
+
 /// All the items of a compressed part, owned. An error where a decoder gets no memory.
 pub fn items(codec: Codec, data: &[u8]) -> io::Result<Vec<Item<'static>>> {
     let mut all = Vec::new();
@@ -1499,6 +1582,43 @@ mod tests {
             encode_members(Codec::Gzip, b"", 100).unwrap(),
             Vec::<u8>::new()
         );
+    }
+
+    #[test]
+    fn whether_a_text_ends_within_a_line_shows_from_its_end_as_a_read_shows_it() {
+        for codec in codecs() {
+            let m = |t: &[u8]| encode_member(codec, t).unwrap();
+            // Rows that take several pages compressed, and ones that a page of it holds many MB of.
+            let noise: Vec<u8> = (0..60_000u32)
+                .flat_map(|i| format!("{:08x}\n", crc32fast::hash(&i.to_le_bytes())).into_bytes())
+                .collect();
+            let dense = b"a\t1\n".repeat(1 << 20);
+            let mut parts = vec![Vec::new(), m(b"")];
+            for text in [&b"a\t1\n"[..], &noise, &dense] {
+                let (whole, open) = (m(text), m(&text[..text.len() - 1]));
+                for last in [&whole, &open] {
+                    parts.push(last.clone());
+                    parts.push([&whole[..], last].concat());
+                    parts.push([&open[..], last].concat());
+                    parts.push([&last[..], &m(b"")].concat()); // an empty member behind
+                    parts.push([&last[..], b"\0\0\0"].concat()); // padding (gzip's)
+                    parts.push([&last[..], b"no member"].concat());
+                    parts.push([&open[..], &last[..last.len() - 3]].concat()); // cut short
+                    parts.push(last[1..].to_vec());
+                }
+            }
+            for (i, part) in parts.iter().enumerate() {
+                let read = items(codec, part)
+                    .iter()
+                    .fold(false, |open, item| match item {
+                        Item::Data(text) => text.last().map_or(open, |&b| b != b'\n'),
+                        Item::Break => false,
+                        _ => open,
+                    });
+                let told = ends_within_line(codec, &part[..], part.len() as u64).unwrap();
+                assert_eq!(told, read, "{codec:?}, {i}");
+            }
+        }
     }
 
     #[test]

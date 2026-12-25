@@ -539,30 +539,32 @@ impl Writer {
             // Compressed before the part is locked, where what is written is known by then: a loose
             // file's first lines say, under the lock, how wide its rows are. A new one has none yet:
             // its text is made before the file is, so that a codec that gets no memory leaves none behind,
-            // empty, whose first row would then be on line 1. (With it: whether it begins with a newline.)
+            // empty, whose first row would then be on line 1.
             let encoded = match what {
                 What::Given(batch) if self.format.strict => {
-                    let lead = !batch.payload.is_empty()
-                        && part.codec.is_some()
-                        && std::fs::metadata(path).is_ok_and(|m| m.len() > 0);
-                    let text = Cow::Borrowed(&batch.payload[..]);
-                    Some((lead, stored(behind_newline(lead, text), batch, &part)?))
+                    Some(stored(Cow::Borrowed(&batch.payload[..]), batch, &part)?)
                 }
                 What::Given(batch) if create => {
                     let rows = loose::as_wide(&batch.payload, self.format.delimiter, || {
                         Ok::<_, Error>(None)
                     })?;
-                    Some((true, stored(behind_newline(true, rows), batch, &part)?))
+                    Some(stored(behind_newline(true, rows), batch, &part)?)
                 }
                 _ => None,
             };
             let mut options = OpenOptions::new();
-            options
-                .append(true)
-                .create(create)
-                .read(part.codec.is_none() || !self.format.strict || encoded.is_none());
+            options.append(true).create(create);
             meanwhile("listed");
-            let file = match options.open(path) {
+            let mut opened = options.read(true).open(path);
+            if self.format.strict
+                && part.codec.is_some()
+                && opened
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+            {
+                opened = options.read(false).open(path); // one that this user may only add to
+            }
+            let file = match opened {
                 Ok(file) => file,
                 // Gone since the listing: listed again, not at once, as a network file system can go on
                 // listing it for a while. A link that leads nowhere is still there.
@@ -662,17 +664,30 @@ impl Writer {
                     }
                 } else {
                     let size = file.metadata().map_err(io)?.len();
-                    (size, size > 0)
+                    let open = match part.codec {
+                        // Looked at, not taken for open: the newline would count in a checksum segment
+                        // that goes on over the appends (§15.4). Taken so where it cannot be read.
+                        Some(codec) if self.format.strict && !batch.payload.is_empty() => {
+                            codec::ends_within_line(codec, &file, size).unwrap_or(true)
+                        }
+                        _ => size > 0,
+                    };
+                    (size, open)
                 };
-                // A newline first, read as nothing, where what is there may not end with one: a
-                // compressed part's last line is not decoded to be looked at. (Not for an append of
-                // nothing: 0.2.2's first build added a member of a newline to each.) An uncompressed
-                // store's end was cut to a whole line above.
-                let open = open && !(part.codec.is_some() && batch.payload.is_empty());
+                // A newline first, read as nothing, where what is there does not end with one, or may
+                // not: a compressed loose file's last line is not decoded to be looked at. (Not for an
+                // append of nothing: 0.2.2's first build added a member of a newline to each.) An
+                // uncompressed store's end was cut to a whole line above.
+                // And before a key that begins with a byte-order mark, as a store's first line: a reader takes
+                // the mark that begins a file for the file's (§4.7).
+                let open = match self.format.strict && start == 0 {
+                    true => batch.payload.starts_with(b"\xef\xbb\xbf"),
+                    false => open && !(part.codec.is_some() && batch.payload.is_empty()),
+                };
                 let bytes = match encoded {
-                    // (one that another program filled or emptied meanwhile is as any other)
-                    Some((lead, bytes)) if self.format.strict && lead == open => bytes,
-                    Some((_, bytes)) if !self.format.strict && start == 0 => bytes,
+                    // (one that another program filled meanwhile is as any other)
+                    Some(bytes) if self.format.strict && !open => bytes,
+                    Some(bytes) if !self.format.strict && start == 0 => bytes,
                     _ if self.format.strict => {
                         let text = Cow::Borrowed(&batch.payload[..]);
                         stored(behind_newline(open, text), batch, &part)?
@@ -1531,6 +1546,69 @@ mod tests {
         Writer::open(&p).unwrap().append(&[row("b")]).unwrap();
         another_program(|_| {});
         assert_eq!(text_at(&p), "b\t1\n");
+    }
+
+    #[test]
+    fn a_first_key_that_begins_with_a_byte_order_mark_reads_back() {
+        // A mark that begins a file is the file's, so the key lost it, and one whose next character is
+        // `#` was a comment: the row was gone.
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["s.tsvz", "s.tsvz.gz"] {
+            for there in [false, true] {
+                let p = dir.path().join(name);
+                if there {
+                    fs::write(&p, "").unwrap();
+                }
+                for key in ["\u{feff}#id", "\u{feff}b"] {
+                    Writer::open(&p)
+                        .unwrap()
+                        .append(&[Record::from_args(key, &["1".into()])])
+                        .unwrap();
+                }
+                let keys: Vec<String> = read(&p).into_iter().map(|r| r.0).collect();
+                assert_eq!(keys, ["\u{feff}#id", "\u{feff}b"], "{name}, {there}");
+                assert_eq!(text_at(&p), "\n\u{feff}#id\t1\n\u{feff}b\t1\n");
+                fs::remove_file(&p).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_compressed_store_that_may_be_added_to_and_not_read_takes_an_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz.gz");
+        let mut w = Writer::open(&p).unwrap();
+        let row = |k: &str| [Record::from_args(k, &["1".into()])];
+        w.append(&row("a")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let may = |mode| fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+        may(0o200);
+        w.append(&row("b")).unwrap();
+        may(0o600);
+        assert_eq!(read(&p).len(), 2);
+    }
+
+    #[test]
+    fn a_checksum_segment_goes_on_over_the_appends_to_a_compressed_store() {
+        // Its digest is of the lines between the two markers, so none may come in between that nobody wrote.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz.gz");
+        let mut w = Writer::open(&p).unwrap();
+        let digest = format!("{:08x}", crc32fast::hash(b"a\t1\nb\t1\n"));
+        for line in [
+            "#_checksum_crc32_#\n".to_string(),
+            "a\t1\n".into(),
+            "b\t1\n".into(),
+            format!("#_checksum_crc32_#\t{digest}\n"),
+        ] {
+            w.append_payload(line.as_bytes()).unwrap();
+        }
+        let verify = crate::Options {
+            verify: true,
+            ..Default::default()
+        };
+        let read = crate::Store::open(&p, verify).unwrap();
+        assert!(read.has_checksums() && read.mismatches().is_empty());
     }
 
     #[test]
