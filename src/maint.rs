@@ -779,7 +779,11 @@ fn attempt(
     let (others, target) = prefix.split_at(prefix.len() - 1);
     let target = &target[0];
     let file;
-    let held = if again && !multi {
+    // Read under the lock from the start where a write came a moment ago: another one within the same tick
+    // of the clock that file times are taken from, at the same size, would leave no mark, and the older
+    // content would go back over it.
+    let recent = !multi && read!(stamp(&target.path), Step::Again).recent();
+    let held = if !multi && (again || recent) {
         file = read!(open_to_rewrite(&target.path), Step::Again);
         lock_to_read(&file, &target.path)?
     } else {
@@ -916,18 +920,27 @@ fn attempt(
             None => return Ok(Step::Again(None)), // the parts changed under the read
         },
     };
-    // A one-part scrub with no room for the copy (it is how a full disk gets room back)
-    // rewrites in place without one (TSVZ.py never writes one), where the file system overwrites
+    // A one-part scrub that can make no copy rewrites in place without one (TSVZ.py never writes one):
+    // where this user may write the part and make no file beside it (a directory of root's, a file
+    // mounted alone into a container); and with no room for it (it is how a full disk gets room back)
+    // where the file system overwrites
     // in place: the rewrite reserves its length first, so it still changes nothing when even
     // that does not fit. A copy-on-write one gives no such promise: refused there.
     let recovery = match write_recovery(store, &target.path, &content) {
         Ok(path) => Some(path),
-        Err(e) if !multi && no_room(&e) && overwrites_in_place(&target.path) => {
+        Err(e)
+            if !multi
+                && (may_not(&e) || no_room(&e) && overwrites_in_place(&target.path)) =>
+        {
+            let why = match no_room(&e) {
+                true => "no room for a recovery copy of the new content".to_string(),
+                false => format!("cannot make a recovery copy of the new content beside it ({e})"),
+            };
             if let Some(w) = &options.warnings {
                 w(&Warning {
                     part: target.path.clone(),
                     offset: None,
-                    message: "no room for a recovery copy of the new content; rewriting the part in place without one (§19.8)".into(),
+                    message: format!("{why}; rewriting the part in place without one (§19.8)"),
                 });
             }
             None
@@ -1393,6 +1406,12 @@ fn no_room(e: &Error) -> bool {
         if matches!(source.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)))
 }
 
+/// Whether `e` says that this user may not make a file there.
+fn may_not(e: &Error) -> bool {
+    matches!(e, Error::Io { source, .. }
+        if matches!(source.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS)))
+}
+
 /// Whether `s` read exactly `parts`: else the parts changed under the read.
 fn read_parts(s: &Store, parts: &[parts::Part]) -> bool {
     s.parts()
@@ -1669,7 +1688,8 @@ pub fn clear(store: &Path, options: &Options) -> Result<Outcome, Error> {
             continue; // a loose file is then cleared as an empty one: an empty line 1, as TSVZ.py's
         }
         let file;
-        let held = if at > 0 && list.len() == 1 {
+        // (from the start where a write came a moment ago, as in `attempt`)
+        let held = if list.len() == 1 && (at > 0 || stamp(&list[0].path)?.recent()) {
             file = open_to_rewrite(&list[0].path)?;
             lock_to_read(&file, &list[0].path)?
         } else {
@@ -2131,7 +2151,7 @@ mod tests {
                     false => text.into(),
                 };
                 fs::write(&p, bytes).unwrap();
-                meanwhile(vec![
+                let _late = meanwhile(vec![
                     set(&p, "w1"),
                     Box::new(|| {}),
                     set_that_waits(&p, "w2"),
@@ -2142,6 +2162,64 @@ mod tests {
                 assert_eq!(keys_once(&p, left.len()), left, "{name}");
                 assert_eq!(files(dir.path()), [name], "no copy is left");
             }
+        }
+    }
+
+    #[test]
+    fn a_store_written_a_moment_ago_is_read_under_the_lock_from_the_start() {
+        // Another write within the same tick of the clock that file times are taken from, at the same size,
+        // leaves the stamp as it was (Linux before 6.13; whole seconds on ext3): the older content went
+        // back over it. Kept out from before the read on, there is none.
+        for op in [scrub, clear] {
+            for (ago, held) in [(1_000_000, true), (60_000_000_000, false)] {
+                let dir = tempfile::tempdir().unwrap();
+                let p = dir.path().join("s.tsvz");
+                fs::write(&p, "a\t0\na\t1\n").unwrap();
+                let _clock = parts::Stopped::after(&p, ago);
+                let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+                let (at, tell) = (p.clone(), seen.clone());
+                let look: Box<dyn FnOnce()> =
+                    Box::new(move || tell.set(Some(lock::locked_elsewhere(&at))));
+                BETWEEN.with(|b| *b.borrow_mut() = vec![look].into());
+                assert_eq!(op(&p, &opts()).unwrap(), Outcome::Written);
+                assert_eq!(seen.get(), Some(held), "{ago} ns after the last write");
+            }
+        }
+    }
+
+    #[test]
+    fn a_scrub_of_a_store_in_a_directory_that_takes_no_file_makes_no_copy() {
+        // The store may be written, its directory not (root's, or the store alone mounted into a container):
+        // the scrub failed at its recovery copy, where `set`, `clear` and TSVZ.py's scrub work. The bytes of
+        // a damaged part are kept, or it is not rewritten.
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid only reads the process's user id.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root writes to every directory");
+            return;
+        }
+        let shut = |dir: &Path, mode| {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for (text, done) in [("a\t0\na\t1\n", true), ("a\t0\n\0\0a\t1\n", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz");
+            fs::write(&p, text).unwrap();
+            let said = Arc::new(Mutex::new(Vec::new()));
+            let log = said.clone();
+            let mut options = opts();
+            options.warnings = Some(Arc::new(move |w: &Warning| {
+                log.lock().unwrap().push(w.message.clone())
+            }));
+            shut(dir.path(), 0o555);
+            let outcome = scrub(&p, &options);
+            shut(dir.path(), 0o755);
+            assert_eq!(outcome.is_ok(), done, "{outcome:?}");
+            let now = fs::read_to_string(&p).unwrap();
+            assert_eq!(now == text, !done, "{now:?}");
+            let said = said.lock().unwrap();
+            let told = said.iter().any(|m| m.contains("recovery copy"));
+            assert_eq!(told, done, "{said:?}");
         }
     }
 
@@ -2159,7 +2237,7 @@ mod tests {
                     acts.push(Box::new(|| {}));
                     acts.push(unlocked(&p, &format!("w{n}\t1\n")));
                 }
-                meanwhile(acts);
+                let _late = meanwhile(acts);
                 let done = op(&p, &opts());
                 if writes == 1 {
                     assert_eq!(done.unwrap(), Outcome::Written);
@@ -2186,9 +2264,9 @@ mod tests {
             fs::write(&p, "a\t0\na\t1\n").unwrap();
             let set = |key| set(&p, key);
             let nothing = || -> Box<dyn FnOnce()> { Box::new(|| {}) };
-            meanwhile(vec![set("w1"), nothing(), set("w2"), nothing()]);
+            let _late = meanwhile(vec![set("w1"), nothing(), set("w2"), nothing()]);
             assert_eq!(op(&p, &opts()).unwrap(), Outcome::Written, "the third read");
-            meanwhile(vec![set("x"), nothing(), set("y"), nothing(), set("z")]);
+            let _late = meanwhile(vec![set("x"), nothing(), set("y"), nothing(), set("z")]);
             assert!(op(&p, &opts()).unwrap_err().to_string().contains("kept"));
             assert!(rows(&p).ends_with(&[vec!["z".to_string(), "1".into()]]));
         }
@@ -2209,7 +2287,7 @@ mod tests {
                 fs::hard_link(&q, &old).unwrap();
                 fs::rename(&new, &q).unwrap();
             });
-            meanwhile(vec![
+            let _late = meanwhile(vec![
                 unlocked(&p, "w\t1\n"),
                 Box::new(|| {}),
                 Box::new(|| {}),
@@ -2231,7 +2309,7 @@ mod tests {
         let damaged = "#_on_corruption_#\tstop\na\t1\n\0\0c\t3\n";
         fs::write(&p, damaged).unwrap();
         let nothing = || -> Box<dyn FnOnce()> { Box::new(|| {}) };
-        meanwhile(vec![
+        let _late = meanwhile(vec![
             nothing(),
             unlocked(&p, "w\t1\n"),
             nothing(),
@@ -2265,7 +2343,7 @@ mod tests {
         let last = dir.path().join("s.tsvz.5");
         fs::write(&last, "a\t1\n").unwrap();
         let before = dir.path().join("s.tsvz.3");
-        meanwhile(vec![
+        let _late = meanwhile(vec![
             unlocked(&last, "w\t1\n"),
             Box::new(|| {}),
             Box::new(move || fs::write(before, "b\t1\n").unwrap()),
@@ -2396,9 +2474,12 @@ mod tests {
     }
 
     /// Queue what another process does at each step of the next scrub, clear or loose delete in this
-    /// thread.
-    fn meanwhile(acts: Vec<Box<dyn FnOnce()>>) {
+    /// thread, whose clock runs ahead while the guard lives: a file written a moment ago is read under the
+    /// lock from the start, and holds another process back.
+    #[must_use]
+    fn meanwhile(acts: Vec<Box<dyn FnOnce()>>) -> parts::RunAhead {
         BETWEEN.with(|b| *b.borrow_mut() = acts.into());
+        parts::RunAhead::by(5)
     }
 
     #[test]
@@ -2436,7 +2517,7 @@ mod tests {
             let mut f = OpenOptions::new().append(true).open(q).unwrap();
             f.write_all(&gz("d\n")).unwrap();
         };
-        meanwhile(vec![Box::new(append)]);
+        let _late = meanwhile(vec![Box::new(append)]);
         let said = Arc::new(Mutex::new(Vec::new()));
         let hear = said.clone();
         let options = Options {
