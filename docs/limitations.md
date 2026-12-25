@@ -152,6 +152,27 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1131, 2026-12-23, not the user's words. To undo, the user says: "a read must fail when a
   scrub was cut".
 
+### A `.bz2` or `.zst` store that there is no memory to read is taken for damaged
+- Kind: deferred
+- What the operator sees: under a tight `ulimit -v` a healthy `.zst` store with a very large window (128 MB, as `zstd --ultra -22` makes it) counts as
+  damaged: `len` says 0, and a `scrub` leaves it without its rows, both with exit 0; the scrub keeps the old bytes in a `.damaged-` copy. A `.bz2` store
+  reads as empty at some limits between 3 and 12 MB; no `scrub` of one lost a row. 0.2.10 and before do the same. A store that tsvz wrote itself lost
+  nothing at 5 to 24 MB.
+- The way out: run it with more memory. After such a `scrub`, the `.damaged-` copy holds the store.
+- Why: a decoder without memory and a damaged member came out as one answer. In `.xz` the program ends instead, from 0.2.11 on
+  (`no memory for an .xz decoder`, `Aborted`, exit 134; `tsvz serve` too).
+- Revisit when: 0.2.12, which is to make it an ordinary read error (exit 1, the store untouched, a server goes on) in all three.
+- Noted: 2026-12-24, found by the review of 0.2.11; a deferral, not asked.
+
+### An `.xz` encoder that gets no memory is reported as `this tsvz cannot read xz parts`
+- Kind: deferred
+- What the operator sees: where the machine has no memory left to give, a `scrub` or a large write of an `.xz` store ends with
+  `this tsvz cannot read xz parts`, exit 1, though it can. The store is as it was. 0.2.10 and before do the same.
+- The way out: give it more memory, or run it when more is free.
+- Why: a member that could not be compressed and a codec that this build does not have come out as the same answer.
+- Revisit when: 0.2.12.
+- Noted: 2026-12-24, found by the review of 0.2.11 (read, not run); a deferral, not asked.
+
 ### A `scrub` or `clear` beside a program whose writes no lock holds back can give up, or lose a row
 - Kind: known limitation
 - What the operator sees: no lock holds back a program that takes none (`>>`), nor, on a cifs (SMB) mount of a Linux client before 7.0,
@@ -162,26 +183,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a rewrite in place cannot see an append that takes no lock.
 - Revisit when: somebody's nightly `scrub` fails this way, or loses a row.
 - Approved: chief's decision C1252, 2026-12-24, not the user's words. To undo, the user says: "no entry for it".
-
-### Behind a `scrub` of a large `.bz2` or `.xz` store beside a busy writer, other programs wait for the compression
-- Kind: deferred
-- What the operator sees: where a write overtook a `scrub`'s first read, other programs' writes, and TSVZ.py's reads, wait until the
-  store is read again, compressed and rewritten: for 100 MB of text up to 10 s in `.bz2` and 30 s in `.xz` (0.2.10; `.gz` 4 s at 200 MB).
-  0.2.9 read and compressed again with nobody held back, and gave up, with nothing written, where a write came each of three times.
-- The way out: keep such a store in `.gz` or `.zst`, or scrub it when nobody writes.
-- Why: the file is compressed under its lock, on one core. Compressing before the lock is what lost the race in 0.2.9; its members could be
-  compressed side by side, for which xz's memory for each worker needs a look first.
-- Revisit when: 0.2.11.
-- Noted: 2026-12-24, found by the review of 0.2.10; a deferral, not asked.
-
-### A `scrub` of a store of several parts can copy a healthy part and call it damaged
-- Kind: deferred
-- What the operator sees: where a `scrub` compacts the older parts of a store into the last of them in place, and only an earlier one is damaged,
-  the copy `<part>.damaged-<time>` is of that last part, which is whole, and the warning calls it damaged. No bytes are lost: the
-  damaged part is renamed, not removed. 0.2.9 and before do the same.
-- Why: the copy is made of the part that is rewritten, whichever part the damage was found in.
-- Revisit when: 0.2.11.
-- Noted: 2026-12-24, found by the re-review of 0.2.10; a deferral, not asked.
 
 ### A loose scrub does not follow a TSVZ.py reader given a one-column header for a multi-column file
 - Kind: known limitation

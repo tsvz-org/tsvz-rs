@@ -138,6 +138,29 @@ share a store: their file locks exclude each other. Where the specification leav
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
 
+## Upgrading to 0.2.11 from 0.2.10
+
+Stores, the handler protocol and the library's documented API need nothing. Restart a running `tsvz serve`
+after upgrading.
+
+- **Behind a `scrub` of a large compressed store beside a busy writer, other programs wait less:** the store is
+  compressed on several cores, not on one: one for each 8 MB of text at most, fewer where a row or
+  `#_member_size_#` is over 1 MB. For 100 MB of text on 32 cores and a fast disk they wait about 4 s in `.bz2` and
+  in `.xz` (0.2.10 in the same runs: 7 and 19 s) and 1 s in `.gz` (2 s); on 4 cores 5 s in `.bz2` and 6 s in `.xz`;
+  on one core, and under `ulimit -v`, as long as before. A large `set -` or `append -` is compressed so too; for
+  100 MB into `.xz` it takes about a quarter more memory (520 MB; 0.2.10: 410 MB).
+- A `scrub` of a store of one part takes less memory: 370 MB for 100 MB of text (0.2.10: 490 MB). One of several
+  parts takes about as much as before (in `.xz` up to 6% more).
+- Where there is no memory to read an `.xz` store (a tight `ulimit -v`), a command, or `tsvz serve`, ends with `no memory
+  for an .xz decoder` and writes nothing; 0.2.10 took the store for damaged and read it without its rows.
+- The first `scrub` of an `.xz` store that 0.2.10 has scrubbed writes it anew, though nothing has changed.
+- **A `scrub` of a store of several parts keeps a copy (`<part>.damaged-<time>`) only of a part that is damaged.**
+  Where only an earlier part was, it copied the healthy one that it compacts into and called that damaged, at every
+  scrub where the parts stay (`#_rotate_#` is `keep`, the default).
+- What `tsvz serve` answers to a request that failed no longer begins with the store's path: a command names the
+  store once (`tsvz: s.tsvz: scrub skipped: ...`), and a program that uses the library's `Client` names it in its
+  own message.
+
 ## Upgrading to 0.2.10 from 0.2.9
 
 Stores and the handler protocol need nothing. A library's `warnings` callback must not write to the store:
@@ -151,6 +174,7 @@ a `scrub` or `clear` can now call it with the file locked. Restart a running `ts
   `.bz2` and 30 s in `.xz`; behind a `clear` up to 3 s. Beside a program that takes no lock (`>>`), or on an
   SMB mount of a Linux client before 7.0, both can still give up; and a row that `>>` writes while the file
   is being rewritten is lost, as before.
+- Several scrubs of one store at once no longer leave `.damaged-<time>` copies of a store that is whole.
 - A write no longer keeps a CPU busy while a network mount goes on listing a part that is gone: it waits
   10 ms before it looks again.
 

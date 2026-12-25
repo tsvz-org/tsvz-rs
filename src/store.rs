@@ -1206,7 +1206,12 @@ impl Store {
     }
 
     pub fn damaged(&self) -> bool {
-        self.replay.damaged
+        self.last_damaged().is_some()
+    }
+
+    /// The last part in which the read met damage.
+    pub(crate) fn last_damaged(&self) -> Option<&Path> {
+        self.replay.damaged.as_deref()
     }
 
     pub fn mismatches(&self) -> &[Mismatch] {

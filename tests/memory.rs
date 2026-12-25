@@ -116,6 +116,57 @@ fn a_loose_scrub_holds_the_file_once_and_what_its_keys_keep() {
     );
 }
 
+/// A scrub of a store writes its new content from the rows as it holds them, and lets go of them before
+/// it reads the old bytes to compare. 0.2.10 made a copy of every cell of every row first: on 136,000
+/// rows of 60 bytes (8 MiB), its test build peaked at some 10 times the text, and this one at 6.5
+/// (2026-12-24); the test allows 8.
+#[test]
+fn a_scrub_makes_no_copy_of_the_rows() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let text = loose_rows(&dir.join("s.tsvz"), 136_000, u64::MAX) as i64 / 1024;
+    std::fs::write(dir.join("tiny.tsvz"), "a\t1\n").unwrap();
+    let (_, base) = peak_rss_kib(dir, &["scrub", "tiny.tsvz"]);
+    let (code, kib) = peak_rss_kib(dir, &["scrub", "s.tsvz"]);
+    assert_eq!(code, 0);
+    assert!(
+        kib - base < text * 8,
+        "a scrub of {text} KiB peaked at {kib} KiB, {base} KiB for one row"
+    );
+}
+
+/// A scrub of a `.xz` store compresses its members side by side, and takes little more memory for it than
+/// one of the same store uncompressed, however many cores there are: the encoder at work on a member of
+/// 1 MiB holds some 11 MiB, and not the 23 of `xz -6`, whose dictionary of 8 MiB finds nothing more in
+/// it, and there is one for each 8 MiB at most. Above the uncompressed scrub, the test build peaked 9 MiB
+/// at one member, 15 with that dictionary (2026-12-24); the test allows 12. At twelve it peaks no higher;
+/// with one encoder for each member, some 100 MiB above it.
+#[cfg(feature = "xz")]
+#[test]
+fn a_scrub_in_xz_takes_little_more_than_one_uncompressed() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    for members in [1, 12] {
+        let text = loose_rows(&dir.join("s.tsvz"), members * 17_000, u64::MAX) / 1024;
+        let rows = File::open(dir.join("s.tsvz")).unwrap();
+        let status = Command::new(env!("CARGO_BIN_EXE_tsvz"))
+            .current_dir(dir)
+            .args(["set", &format!("{members}.tsvz.xz"), "-"])
+            .stdin(rows)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (code, plain) = peak_rss_kib(dir, &["scrub", "s.tsvz"]);
+        assert_eq!(code, 0);
+        let (code, kib) = peak_rss_kib(dir, &["scrub", &format!("{members}.tsvz.xz")]);
+        assert_eq!(code, 0);
+        assert!(
+            kib - plain < 12 * 1024,
+            "a scrub of {text} KiB peaked at {kib} KiB in xz, at {plain} KiB uncompressed"
+        );
+    }
+}
+
 /// A delete in a one-column loose file reads it twice too: which lines go, then the rest written
 /// as they are read, and held once more by the in-place rewrite. 0.2.0 held every line: on
 /// 1,000,000 keys alone (9.5 MiB), its test build peaked 106 MiB above a `len` of a one-row file,

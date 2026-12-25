@@ -14,7 +14,7 @@ use crate::name::Codec;
 use crate::parts::{self, Stamp};
 use crate::replay::{DEFAULT_MEMBER_SIZE, Markers, Policy, SPEC_VERSION};
 use crate::write::Writer;
-use crate::{Error, Options, Scope, Store, Warning, codec, lock};
+use crate::{Error, Options, Row, Scope, Store, Warning, codec, lock};
 
 /// What a clear or scrub did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,18 +85,33 @@ fn preamble(out: &mut String, m: &Markers, d: u8, compensate: bool, version: boo
     }
 }
 
+/// The cells of `row`, resolved and padded with empty ones to the width of the final defaults.
+fn padded<'r>(row: Row<'r>, m: &Markers) -> impl Iterator<Item = &'r str> + use<'r> {
+    let short = m.defaults.len().saturating_sub(row.len());
+    row.cells().chain(std::iter::repeat_n("", short))
+}
+
+/// Write one row: its key, then its cells ([`padded`]).
+fn row_line(out: &mut String, key: &str, row: Row<'_>, m: &Markers, d: u8) {
+    escape::encode_into(out, key, d, true);
+    for c in padded(row, m) {
+        out.push(d as char);
+        escape::encode_into(out, c, d, false);
+    }
+    out.push('\n');
+}
+
 /// Whether a written row reads back the same under the final markers (§19.4).
-fn round_trips(key: &str, cells: &[String], m: &Markers) -> bool {
+fn round_trips(key: &str, row: Row<'_>, m: &Markers) -> bool {
     if m.strip
         && std::iter::once(key)
-            .chain(cells.iter().map(String::as_str))
+            .chain(padded(row, m))
             .any(|c| c.ends_with([' ', '\t']))
     {
         return false;
     }
     !(m.fill_empty
-        && cells
-            .iter()
+        && padded(row, m)
             .enumerate()
             .any(|(j, c)| c.is_empty() && m.defaults.get(j).is_some_and(|d| !d.is_empty())))
 }
@@ -108,30 +123,15 @@ fn round_trips(key: &str, cells: &[String], m: &Markers) -> bool {
 pub(crate) fn snapshot(s: &Store) -> String {
     let d = s.format().delimiter;
     let m = s.markers();
-    let rows: Vec<(&str, Vec<String>)> = s
-        .iter()
-        .map(|(k, r)| {
-            let mut cells = r.to_vec();
-            if cells.len() < m.defaults.len() {
-                cells.resize(m.defaults.len(), String::new());
-            }
-            (k, cells)
-        })
-        .collect();
     let mut out = String::new();
     if let Some(h) = s.header() {
         out.push_str(h);
         out.push('\n');
     }
-    let compensate = !rows.iter().all(|(k, cells)| round_trips(k, cells, m));
+    let compensate = !s.iter().all(|(k, row)| round_trips(k, row, m));
     preamble(&mut out, m, d, compensate, true);
-    for (k, cells) in &rows {
-        escape::encode_into(&mut out, k, d, true);
-        for c in cells {
-            out.push(d as char);
-            escape::encode_into(&mut out, c, d, false);
-        }
-        out.push('\n');
+    for (k, row) in s.iter() {
+        row_line(&mut out, k, row, m, d);
     }
     if compensate {
         if m.strip {
@@ -183,16 +183,7 @@ fn restating_snapshot(s: &Store, deleted: &[String]) -> String {
     }
     out.push('\n');
     for (key, row) in s.iter() {
-        let mut cells = row.to_vec();
-        if cells.len() < m.defaults.len() {
-            cells.resize(m.defaults.len(), String::new());
-        }
-        escape::encode_into(&mut out, key, d, true);
-        for c in &cells {
-            out.push(d as char);
-            escape::encode_into(&mut out, c, d, false);
-        }
-        out.push('\n');
+        row_line(&mut out, key, row, m, d);
     }
     marker_line(&mut out, d, "#_strip_trailing_whites_#", flag(m.strip));
     marker_line(
@@ -827,8 +818,10 @@ fn attempt(
             ),
         });
     }
+    // Of the part to be rewritten, where that one is damaged: an earlier one is never rewritten, and is
+    // renamed at most (below), its damage in it.
     let mut copy = None;
-    if s.damaged() || s.stopped().is_some() {
+    if s.last_damaged() == Some(&target.path) {
         let read = before[before.len() - 1];
         copy = match backed_up.last() {
             Some((at, path)) if *at == read => Some(path.clone()),
@@ -933,13 +926,12 @@ fn attempt(
         expect.ctime = stamp(&target.path).map_or(expect.ctime, |now| now.ctime);
     }
     between();
-    let written = stored(
-        &target.path,
-        &content,
-        target.codec,
-        s.markers().member_size,
-    )
-    .and_then(|raw| rewrite(&target.path, &raw, expect, held, recovery.as_deref(), None));
+    // The rows go now that the content holds them: what follows takes room for an encoder on each core
+    // and for the old bytes.
+    let (markers, recovered, stopped) = (s.markers().clone(), s.damaged(), s.stopped().is_some());
+    drop(s);
+    let written = stored(&target.path, &content, target.codec, markers.member_size)
+        .and_then(|raw| rewrite(&target.path, &raw, expect, held, recovery.as_deref(), None));
     if let (Some(old), true) = (narrowed, put_mode_back(&written)) {
         let _ = std::fs::set_permissions(&target.path, std::fs::Permissions::from_mode(old));
     }
@@ -954,13 +946,13 @@ fn attempt(
     };
     if multi {
         // A part whose damage was recovered is never deleted: rename instead (§19.5).
-        let action = match s.markers().rotate {
-            "delete" if s.damaged() => "rename",
+        let action = match markers.rotate {
+            "delete" if recovered => "rename",
             action => action,
         };
         rotate(others, action)?;
     }
-    Ok(Step::Done(if s.stopped().is_some() {
+    Ok(Step::Done(if stopped {
         Outcome::Partial { backup: copy }
     } else if written {
         Outcome::Written
@@ -1005,11 +997,14 @@ fn snapshot_part(
     );
     let bytes = match last.codec {
         Some(c) if !content.is_empty() => {
-            codec::encode_members(c, content.as_bytes(), s.markers().member_size as usize)
-                .ok_or_else(|| Error::UnsupportedCodec {
-                    path: last.path.clone(),
-                    codec: c.name(),
-                })?
+            let bytes =
+                codec::encode_members(c, content.as_bytes(), s.markers().member_size as usize)
+                    .ok_or_else(|| Error::UnsupportedCodec {
+                        path: last.path.clone(),
+                        codec: c.name(),
+                    })?;
+            drop(content); // the checks below read the rows twice more
+            bytes
         }
         _ => content.into_bytes(),
     };
@@ -3064,6 +3059,57 @@ mod tests {
                 assert_eq!(fs::read(dir.path().join(copy)).unwrap(), bad);
             }
             assert_eq!(rows(&p), before, "{active}");
+        }
+    }
+
+    #[test]
+    fn a_healthy_part_is_not_copied_for_the_damage_of_an_earlier_one() {
+        // Compacted in place into part 1, whose own bytes alone a rewrite drops: a damaged part before
+        // it stays under `keep`, and is renamed under the others. 0.2.10 copied part 1 whichever was
+        // damaged and called it damaged, under `keep` once more at every scrub.
+        let healthy = "b\t1\nb\t2\n";
+        for action in ["keep", "rename", "delete"] {
+            for (first, last) in [(true, false), (false, true), (true, true)] {
+                let what = format!("{action}, damaged: {first} {last}");
+                let dir = tempfile::tempdir().unwrap();
+                let p = dir.path().join("s.tsvz");
+                let zeros = |damaged| if damaged { "\0\0z\t9\n" } else { "" };
+                let old = format!("#_rotate_#\t{action}\na\t1\n{}", zeros(first));
+                let part = format!("{healthy}{}", zeros(last));
+                fs::write(&p, &old).unwrap();
+                fs::write(dir.path().join("s.tsvz.1"), &part).unwrap();
+                fs::write(dir.path().join("s.tsvz.2"), "c\t3\n").unwrap();
+                let before = rows(&p);
+                let said = Arc::new(Mutex::new(Vec::new()));
+                let log = said.clone();
+                let mut options = opts();
+                options.warnings = Some(Arc::new(move |w: &Warning| {
+                    log.lock().unwrap().push(w.message.clone())
+                }));
+                for _ in 0..2 {
+                    scrub(&p, &options).unwrap();
+                }
+                let names = files(dir.path());
+                let copies: Vec<&String> =
+                    names.iter().filter(|n| n.contains(".damaged-")).collect();
+                assert_eq!(copies.len(), usize::from(last), "{what}: {names:?}");
+                for copy in copies {
+                    let copy = fs::read_to_string(dir.path().join(copy)).unwrap();
+                    assert_eq!(copy, part, "{what}");
+                }
+                let said = said.lock().unwrap();
+                let kept = said.iter().filter(|m| m.contains("this damaged")).count();
+                assert_eq!(kept, usize::from(last), "{what}: {said:?}");
+                let stays = match action {
+                    "keep" => "s.tsvz",
+                    _ => "s.tsvz.0.rotated",
+                };
+                if first || action != "delete" {
+                    let stays = fs::read_to_string(dir.path().join(stays)).unwrap();
+                    assert_eq!(stays, old, "{what}: its damage in it");
+                }
+                assert_eq!(rows(&p), before, "{what}");
+            }
         }
     }
 

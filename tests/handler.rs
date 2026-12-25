@@ -2280,3 +2280,28 @@ fn a_client_never_reads_an_answer_meant_for_a_request_it_gave_up_on() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn a_refusal_through_the_handler_names_the_store_once() {
+    // The command names the store before every message it prints; the handler's message named it too:
+    // `tsvz: s.tsvz: s.tsvz: scrub skipped: ...`, with the path as `serve` was given it.
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "#_version_#\t9\na\t1\n");
+    let _served = Served::start(&s, &[]);
+    for op in ["scrub", "clear"] {
+        let last = |args: &[&str]| {
+            let (code, _, err) = cli(dir.path(), args, b"");
+            (code, err.lines().last().unwrap_or_default().to_string())
+        };
+        let (code, through) = last(&[op, "s.tsvz"]);
+        assert!(
+            through.starts_with(&format!("tsvz: s.tsvz: {op} skipped: ")),
+            "{through}"
+        );
+        assert_eq!(
+            (code, through),
+            last(&["--x-direct", op, "s.tsvz"]),
+            "as on the files"
+        );
+    }
+}

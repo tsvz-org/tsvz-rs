@@ -635,3 +635,21 @@ entries go last, in the same commit as the change:
   as it is rewritten only then; that also ends the copies of a part that was not damaged but in the middle of another scrub's rewrite.
 - Lesson: when an optimistic try is overtaken, make the next one under the lock, not the same try again: what overtook it once comes at
   a rate.
+
+## 2026-12-24 A copy is kept only of a part that is damaged
+- Changed: a `scrub` that compacts the older parts of a store into the last of them in place keeps a copy (`<part>.damaged-<time>`), and
+  says so, only where that last part is damaged. Where only an earlier one is, it makes none: that part is not rewritten, and is
+  renamed at most.
+- Why we had to change: it copied the part it rewrote whenever any part it had read was damaged: a healthy one, called damaged in a
+  warning, and once more at every scrub where the parts stay (`#_rotate_#` is `keep`, the default).
+- Original design was wrong because: the read said only that there was damage, which names a file as long as a store is one file.
+- Lesson: a fact about one of several files is kept with the file's name; a yes or no about all of them is read as one about whichever
+  file is at hand.
+
+## 2026-12-24 The handler's messages leave the store's name to the client
+- Changed: the message of a request that failed no longer begins with the store's path.
+- Why we had to change: the command line names the store before every message, so a refusal through a handler named it twice
+  (`tsvz: s.tsvz: s.tsvz: scrub skipped: ...`), the second time as `serve` was given it. TSVZ.py's handler answers a refusal without it.
+- Original design was wrong because: the handler sent the library's error as it is, which names the file for a program that has only
+  the error.
+- Lesson: in an answer, leave out what the one who asked said in the question.

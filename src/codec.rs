@@ -2,6 +2,8 @@
 
 use std::borrow::Cow;
 use std::io;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::name::Codec;
 
@@ -198,10 +200,10 @@ impl Decoder {
             // At most 1 GiB of decoder memory: far above any xz or lzma preset (64 MiB of
             // dictionary at most), so only a member whose header demands more is refused, as
             // damaged, instead of reserving up to 4 GiB for a few bytes.
-            Codec::Xz => match liblzma::stream::Stream::new_auto_decoder(1 << 30, 0) {
-                Ok(s) => Decoder::Xz(s),
-                Err(_) => Decoder::Unsupported,
-            },
+            Codec::Xz => Decoder::Xz(
+                liblzma::stream::Stream::new_auto_decoder(1 << 30, 0)
+                    .expect("memory for an .xz decoder"),
+            ),
             #[cfg(feature = "zstd")]
             Codec::Zstd => Decoder::Zstd(zstd::zstd_safe::DCtx::create()),
             #[allow(unreachable_patterns)]
@@ -259,9 +261,17 @@ impl Decoder {
                 loop {
                     reserve(out);
                     let used = (s.total_in() - before) as usize;
+                    // Without memory for its dictionary a whole member is not damaged (a scrub would drop
+                    // its rows): the program ends, as where any other allocation fails.
+                    let ended = |e| {
+                        assert!(
+                            e != liblzma::stream::Error::Mem,
+                            "no memory for an .xz decoder"
+                        )
+                    };
                     let status = s
                         .process_vec(&input[used..], out, liblzma::stream::Action::Run)
-                        .map_err(|_| ())?;
+                        .map_err(ended)?;
                     let used = (s.total_in() - before) as usize;
                     if status == liblzma::stream::Status::StreamEnd {
                         return Ok((used, true));
@@ -830,7 +840,14 @@ pub fn encode_member(codec: Codec, data: &[u8]) -> Option<Vec<u8>> {
         }
         #[cfg(feature = "xz")]
         Codec::Xz => {
-            let mut e = liblzma::write::XzEncoder::new(Vec::new(), 6);
+            use liblzma::stream::{Check, Filters, LzmaOptions, Stream};
+            // `xz -6`, but its dictionary of 8 MiB is no larger than the data, which can use no more:
+            // an encoder at work holds some 11 MiB for 1 MiB of data then, and not 23.
+            let mut options = LzmaOptions::new_preset(6).ok()?;
+            options.dict_size(data.len().clamp(4096, 8 << 20) as u32);
+            let mut filters = Filters::new();
+            let stream = Stream::new_stream_encoder(filters.lzma2(&options), Check::Crc64).ok()?;
+            let mut e = liblzma::write::XzEncoder::new_stream(Vec::new(), stream);
             e.write_all(data).ok()?;
             e.finish().ok()
         }
@@ -848,9 +865,10 @@ pub fn encode_member(codec: Codec, data: &[u8]) -> Option<Vec<u8>> {
 
 /// `payload` (whole records ending in `\n`) as members of at most `member_size` uncompressed
 /// bytes each, ending at record boundaries; a single longer record is a member of its own
-/// (§16.7). None when this build does not include the codec.
+/// (§16.7). None when this build does not include the codec. Several members are compressed side by
+/// side (see `workers`), each as it is alone: the bytes do not depend on how many cores there are.
 pub fn encode_members(codec: Codec, payload: &[u8], member_size: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut members = Vec::new();
     let mut start = 0;
     while start < payload.len() {
         let mut end = start;
@@ -865,10 +883,66 @@ pub fn encode_members(codec: Codec, payload: &[u8], member_size: usize) -> Optio
                 break;
             }
         }
-        out.extend(encode_member(codec, &payload[start..end])?);
+        members.push(&payload[start..end]);
         start = end;
     }
+    side_by_side(codec, &members, workers(&members))
+}
+
+/// Each of `members` compressed, `workers` of them at once, put together in order.
+fn side_by_side(codec: Codec, members: &[&[u8]], workers: usize) -> Option<Vec<u8>> {
+    let done: Vec<OnceLock<Vec<u8>>> = members.iter().map(|_| OnceLock::new()).collect();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(bytes) = members.get(i).and_then(|m| encode_member(codec, m)) else {
+                return; // no member is left, or none can be compressed
+            };
+            let _ = done[i].set(bytes);
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..workers {
+            // Where the system gives no more threads, those there are do the work.
+            if std::thread::Builder::new().spawn_scoped(s, work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    let mut out = Vec::with_capacity(done.iter().filter_map(OnceLock::get).map(Vec::len).sum());
+    for bytes in done {
+        out.extend(bytes.into_inner()?);
+    }
     Some(out)
+}
+
+/// How many of `members` are compressed at once: one on each core, but at most one for each eight times
+/// the longest (taken as 1 MiB where all are shorter), so that a scrub of one part takes no more memory than
+/// in 0.2.10. An `.xz` encoder at work holds some 11 MiB for each MiB of its member, up to 93, and a
+/// container made for 0.2.10 may give no more. Peaks in MiB on 32 cores (0.2.10; so): with one on each
+/// core 282 for 20 MiB of text (114; 66), and 736 for 100 beside a writer (536; 503); with one for each
+/// 8 MiB of text 1087 for 100 in members of 8 MiB (517; 333); with one for each eight members 802 for
+/// 50 in short rows and six rows of 8 MiB (448; 307). One alone where the address space is limited
+/// (`ulimit -v`, as some batch systems set it): each thread takes 64 MiB of it for itself in glibc, so
+/// an encoder would find no room (a `.bz2` of 100 MiB and 1.5 GB: aborted).
+fn workers(members: &[&[u8]]) -> usize {
+    let sizes = members.iter().map(|m| m.len());
+    let longest = sizes.clone().max().unwrap_or(0).max(1 << 20);
+    let most = sizes.sum::<usize>() / longest / 8;
+    if most < 2 {
+        return 1; // a `set`, most often
+    }
+    // SAFETY: an all-zero rlimit is valid, and getrlimit only writes to it.
+    let limited = unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        libc::getrlimit(libc::RLIMIT_AS, &mut limit) == 0 && limit.rlim_cur != libc::RLIM_INFINITY
+    };
+    if limited {
+        return 1;
+    }
+    std::thread::available_parallelism().map_or(1, |cores| most.min(cores.get()))
 }
 
 #[cfg(test)]
@@ -1524,6 +1598,41 @@ mod tests {
                 "{codec:?}"
             );
         }
+    }
+
+    #[test]
+    fn members_compressed_side_by_side_come_in_order_each_as_it_is_alone() {
+        // Members that take unlike times: the first is by far the largest, so later ones are done before it.
+        let rows = |n: usize, v: usize| format!("k{n:03}\t{}\n", "v\\w".repeat(v));
+        let pieces: Vec<String> = (0..80).map(|i| rows(i, 20_000 >> (i % 20))).collect();
+        let members: Vec<&[u8]> = pieces.iter().map(String::as_bytes).collect();
+        for codec in codecs() {
+            let alone: Vec<u8> = members
+                .iter()
+                .flat_map(|m| encode_member(codec, m).unwrap())
+                .collect();
+            assert!(
+                side_by_side(codec, &members, 8).unwrap() == alone,
+                "{codec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn little_is_compressed_on_few_cores() {
+        // An encoder in `.xz` holds 11 MiB for a member of 1 MiB: one on each core for a store of 20 MiB took
+        // more than twice the memory of the whole scrub in 0.2.10.
+        let block = vec![0; 8 << 20];
+        let of = |n: usize, mib: usize| vec![&block[..mib << 20]; n];
+        assert_eq!(workers(&[]), 1);
+        assert_eq!(workers(&of(15, 1)), 1);
+        assert!(workers(&of(20, 1)) <= 2);
+        // It holds 93 for one of 8 MiB (`#_member_size_#`, or a long row), and long rows can lie side by side.
+        assert_eq!(workers(&of(12, 8)), 1);
+        assert_eq!(workers(&[of(50, 1), of(6, 8)].concat()), 1);
+        let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+        let many = workers(&of(1024, 1));
+        assert!(many == cores.min(128) || many == 1, "{many} on {cores}"); // (1: under `ulimit -v`)
     }
 
     #[test]
