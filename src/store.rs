@@ -2047,9 +2047,13 @@ mod tests {
                 let appending = {
                     let (p, stop, row) = (p.clone(), stop.clone(), more("z\t1\n"));
                     std::thread::spawn(move || {
-                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        // (A bounded number: a test build reads a `.gz` of one member a row more slowly than the rows
+                        // come, and a read of a file that grows without end does not end.)
+                        for _ in 0..1000 {
+                            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
                             append(&p, &row);
-                            // (slower than a test build reads them, or no read would come to an end)
                             std::thread::sleep(std::time::Duration::from_micros(300));
                         }
                     })
