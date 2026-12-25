@@ -156,19 +156,32 @@ after upgrading.
   the original. A command now warns there and works on the copy's files. (TSVZ.py's, up to 5.28, still go to the
   original: remove the copied `.serve` file.)
 - **A read beside a `scrub` or `clear` no longer gives old, deleted or missing rows with exit 0.** Where the file
-  was rewritten under it, it is made again, up to ten times, then exits 1. Beside a program that appends to the
-  store directly all the time a read takes longer, as it is made twice (TODO).
-- **A row that `>>` appends while a `scrub` rewrites the file is kept.** The scrub reads the file again; beside a
-  program that appends often it can give up (exit 1), where it got through and lost rows.
+  was rewritten under it, it is made again, up to ten times, then exits 1. Beside a program that appends to the store
+  directly, a read takes up to 40% longer: a `get` in 100 MB 0.14 s, not 0.10.
+- **A `scrub` deletes or renames old parts only as far as the newest `#_rotate_#` says.** After
+  `tsvz set STORE '#_rotate_#' keep` it still deleted those that said `delete`.
+- **Ctrl-C, SIGTERM and SIGHUP no longer cut a `scrub` in the middle of a part that it rewrites,** after which a
+  store of several parts could read without some of its rows, with exit 0. The command ends once the part is whole;
+  the copy it made of the new content (`PART.scrub-<time>-…`) stays and can be removed.
+- **A row that `>>` appends while a `scrub` rewrites the file is kept.** The scrub reads the file again. As before, it
+  gives up (exit 1, nothing written) beside a program that appends all the time: at 20 rows a second in a store of 18 MB.
+- **A `scrub` keeps a copy, `PART.damaged-<time>`, of what it does not write back as it was:** checksum lines that do
+  not match, now with a warning (they went without a word, and `verify` then found nothing wrong), and bytes that
+  are not UTF-8.
+- **A row appended to a compressed store whose text ends without a newline is a row of its own** (one compressed by hand
+  can end so). It was read as more of the last line, which it changed. The first append to a file compressed by hand reads
+  it whole, once: 0.2 s for 100 MB.
 - **Under a file-size limit (`ulimit -f`) a write past it fails, exit 1, with nothing written;** the signal ended
   the command half way. A program that uses the library has to ignore SIGXFSZ itself.
-- An append to a compressed store is never joined to a last line without an end. It begins with an empty line,
-  which readers skip; a checksum segment of yours that spans several appends there has to count it.
+- New warnings where rows are left out or changed: a second part 0 beside the store's (`gzip s.tsvz` in a store of
+  several parts leaves `s.tsvz.gz`, which `s.tsvz` does not name), two parts of one number, and, in `set -` and
+  `delete -`, bytes that are not UTF-8 and lines with an empty key.
 - `tsvz serve` takes one file descriptor a client, not three, and raises its limit to the hard one (`ulimit -Hn`).
 - A `scrub` works where you may write the store but not its directory (it makes no recovery copy, and says so);
   with `#_rotate_# rename` also without hard links (FAT, some network mounts), or where another file has a part's new
   name (the part stays, with a warning). Where a file system cannot sync, a write no longer fails for it.
 - `setdefault` prints a value that ends in a tab as `get` does. `Client::delete(&["-"])` no longer waits for ever.
+  A key that begins with a byte-order mark reads back also where it is a new store's first.
   `Store::open` no longer fails where another program's `scrub` renames a part under it. A numbered part that is a link
   leading nowhere, before a snapshot part, no longer makes a read exit 1, nor `tsvz serve` read the store for each `get`.
 - Loose files: a `scrub` keeps every row of keys that are not valid UTF-8 (a CSV file in cp1252, say), of which it

@@ -1331,12 +1331,12 @@ impl Store {
     }
 
     pub fn damaged(&self) -> bool {
-        self.last_damaged().is_some()
+        self.replay.damaged.is_some()
     }
 
-    /// The last part in which the read met damage.
-    pub(crate) fn last_damaged(&self) -> Option<&Path> {
-        self.replay.damaged.as_deref()
+    /// The last part that a rewrite keeps a copy of ([`Replay::lossy`]).
+    pub(crate) fn lossy(&self) -> Option<&Path> {
+        self.replay.lossy.as_deref()
     }
 
     pub fn mismatches(&self) -> &[Mismatch] {

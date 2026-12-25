@@ -363,10 +363,33 @@ fn overwrite(
         }
         sync(file, File::sync_all)
     };
-    match replace(path, new, old, recovery, put, |bytes| holds(file, bytes)) {
+    let holds = |bytes: &[u8]| holds(file, bytes);
+    match uninterrupted(|| replace(path, new, old, recovery, put, holds)) {
         Err(e) if appended && !is_damaged(&e) => Ok(false),
         replaced => replaced.map(|()| true),
     }
+}
+
+/// `act`, for whose length Ctrl-C, SIGTERM and SIGHUP wait: one that came ends the program once the part holds
+/// its old bytes or its new ones, not a mix of them, which would read with rows missing. (A handler has
+/// them blocked all the time.)
+fn uninterrupted<T>(act: impl FnOnce() -> T) -> T {
+    // SAFETY: the sets are initialized by sigemptyset and pthread_sigmask before use, and the mask is this
+    // thread's own.
+    let before = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        let mut before: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::sigaddset(&mut set, signal);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut before);
+        before
+    };
+    let done = act();
+    // SAFETY: `before` is the mask that this thread had.
+    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut()) };
+    done
 }
 
 #[cfg(test)]
@@ -871,7 +894,14 @@ fn attempt(
                 };
                 Store::open_prefix(store, as_readers, prefix.len())
             }
-            (None, false) => Store::open(store, whole(options)),
+            (None, false) => {
+                // (The checksum lines go: whether they match is asked while they are there.)
+                let verifying = Options {
+                    verify: true,
+                    ..whole(options)
+                };
+                Store::open(store, verifying)
+            }
         },
         Step::Again
     );
@@ -881,6 +911,39 @@ fn attempt(
     if let Some(why) = refused(&s, multi) {
         return Ok(Step::Refused(why));
     }
+    if let Some(w) = &options.warnings {
+        for m in s.mismatches() {
+            w(&Warning {
+                part: m.part.clone(),
+                offset: None,
+                message: format!(
+                    "line {}: #_checksum_{}_# mismatch: expected {}, computed {}; the rows are kept, the checksum lines are not",
+                    m.line, m.algo, m.expected, m.computed
+                ),
+            });
+        }
+    }
+    // What becomes of the parts that the snapshot replaces: what they say themselves (§19.5), but no more
+    // than the active part does, whose marker is newer: one who sets `keep` keeps them from then on.
+    let asked = match (multi, s.markers().rotate) {
+        (false, _) | (_, "keep") => "keep",
+        (true, theirs) => {
+            let markers = Options {
+                scope: Scope::Keys(Vec::new()),
+                warnings: None,
+                every_part: false,
+                ..whole(options)
+            };
+            let now = read!(Store::open(store, markers), Step::Again)
+                .markers()
+                .rotate;
+            match (theirs, now) {
+                (_, "keep") => "keep",
+                ("delete", "delete") => "delete",
+                _ => "rename",
+            }
+        }
+    };
     // An ordinal free between the parts before the active one and it: the snapshot goes
     // there as a new part, atomically (§19.2); else they are compacted into the last of
     // them, in place (§19.8).
@@ -895,7 +958,7 @@ fn attempt(
     };
     let why = match (multi, slot) {
         (true, Some(ordinal)) => {
-            match snapshot_part(store, options, prefix, &ordinal, &s, &before)? {
+            match snapshot_part(store, options, prefix, &ordinal, &s, &before, asked)? {
                 Snapshotted::Done(outcome) => return Ok(Step::Done(outcome)),
                 Snapshotted::Again(gone) => return Ok(Step::Again(gone)),
                 Snapshotted::Refused(why) => return Ok(Step::Refused(why)),
@@ -945,7 +1008,7 @@ fn attempt(
     // Of the part to be rewritten, where that one is damaged: an earlier one is never rewritten, and is
     // renamed at most (below), its damage in it.
     let mut copy = None;
-    if s.last_damaged() == Some(&target.path) {
+    if s.lossy() == Some(&target.path) {
         let read = before[before.len() - 1];
         copy = match backed_up.last() {
             Some((at, path)) if *at == read => Some(path.clone()),
@@ -1009,7 +1072,7 @@ fn attempt(
             let _ = std::fs::remove_file(copy);
         }
     };
-    let damaged_before = earlier.as_ref().is_some_and(Store::damaged);
+    let damaged_before = earlier.as_ref().is_some_and(|e| e.lossy().is_some());
     if let (true, Some(copy)) = (multi, &recovery) {
         let same = reads_as(copy, &s).and_then(|alone| match earlier {
             Some(earlier) if alone => reads_as_after(earlier, copy, &s),
@@ -1033,7 +1096,7 @@ fn attempt(
     // The rows go now that the content holds them: what follows takes room for an encoder on each core
     // and for the old bytes.
     let (markers, stopped) = (s.markers().clone(), s.stopped().is_some());
-    let recovered = damaged_before || s.damaged();
+    let recovered = damaged_before || s.lossy().is_some();
     drop(s);
     let rows_of = if multi { prefix } else { &[] };
     let written =
@@ -1059,7 +1122,7 @@ fn attempt(
     };
     if multi {
         // A part whose damage was recovered is never deleted: rename instead (§19.5).
-        let action = match markers.rotate {
+        let action = match asked {
             "delete" if recovered => "rename",
             action => action,
         };
@@ -1094,6 +1157,7 @@ fn snapshot_part(
     ordinal: &str,
     s: &Store,
     before: &[Stamp],
+    asked: &str,
 ) -> Result<Snapshotted, Error> {
     let (last, others) = prefix.split_last().expect("a part to snapshot");
     let encoded = |content: String| match last.codec {
@@ -1114,7 +1178,7 @@ fn snapshot_part(
             && Store::open_prefix(&last.path, all_rows(), 1)
                 .is_ok_and(|a| (others.is_empty() || a.marked()) && same_reading(&a, s))
     };
-    let keep = s.markers().rotate == "keep";
+    let keep = asked == "keep";
     let mut bytes = Vec::new();
     if keep {
         bytes = encoded(marked(s, snapshot(s)))?;
@@ -1135,8 +1199,8 @@ fn snapshot_part(
         None
     };
     let all = every.as_ref().unwrap_or(s);
-    let action = match s.markers().rotate {
-        "delete" if all.damaged() => "rename", // a part whose damage was recovered is kept
+    let action = match asked {
+        "delete" if all.lossy().is_some() => "rename", // a part whose damage was recovered is kept
         action => action,
     };
     if !keep || every.as_ref().is_some_and(|all| !same_reading(all, s)) {
@@ -1440,10 +1504,10 @@ fn no_room(e: &Error) -> bool {
         if matches!(source.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)))
 }
 
-/// Whether `e` says that this user may not make a file there.
+/// Whether `e` says that this user may not make a file there, or none with so long a name.
 fn may_not(e: &Error) -> bool {
     matches!(e, Error::Io { source, .. }
-        if matches!(source.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS)))
+        if matches!(source.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS | libc::ENAMETOOLONG)))
 }
 
 /// Whether `s` read exactly `parts`: else the parts changed under the read.
@@ -2081,6 +2145,127 @@ mod tests {
             1,
             "the copy is not a part"
         );
+    }
+
+    /// `options` that collect their warnings.
+    fn telling() -> (Options, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = told.clone();
+        let warnings: crate::WarnFn =
+            std::sync::Arc::new(move |w: &Warning| sink.lock().unwrap().push(w.message.clone()));
+        let options = Options {
+            warnings: Some(warnings),
+            ..opts()
+        };
+        (options, told)
+    }
+
+    #[test]
+    fn a_scrub_keeps_a_copy_of_what_it_does_not_write_as_it_was() {
+        // Checksum lines whose digest does not match, the only sign that a store is damaged, went without
+        // a word; bytes that are not UTF-8, which can be all that two keys differ in, went for good.
+        let failed = b"#_checksum_crc32_#\na\t1\n#_checksum_crc32_#\tdeadbeef\n";
+        let latin = b"caf\xe9\t1\ncaf\xe8\t2\n";
+        let whole = b"#_checksum_crc32_#\na\t1\na\t2\n#_checksum_crc32_#\t04c5e7f2\n";
+        for (text, says) in [
+            (&failed[..], "mismatch: expected deadbeef, computed "),
+            (&latin[..], "line 1 is not valid UTF-8"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz");
+            fs::write(&p, text).unwrap();
+            let (options, told) = telling();
+            assert_eq!(scrub(&p, &options).unwrap(), Outcome::Written);
+            let told = told.lock().unwrap();
+            assert!(told.iter().any(|m| m.contains(says)), "{told:?}");
+            let copy = |n: &String| n.starts_with("s.tsvz.damaged-");
+            let copies: Vec<String> = files(dir.path()).into_iter().filter(copy).collect();
+            assert_eq!(copies.len(), 1, "{copies:?}");
+            assert_eq!(fs::read(dir.path().join(&copies[0])).unwrap(), text);
+            // What was written has nothing of it left, so the next scrub keeps no other one.
+            assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Unchanged);
+            assert_eq!(files(dir.path()).len(), 2);
+        }
+        // One that matches is no reason for a copy.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        let digest = format!("{:08x}", crc32fast::hash(b"a\t1\na\t2\n"));
+        let text = String::from_utf8_lossy(whole).replace("04c5e7f2", &digest);
+        fs::write(&p, text).unwrap();
+        let (options, told) = telling();
+        assert_eq!(scrub(&p, &options).unwrap(), Outcome::Written);
+        assert!(told.lock().unwrap().is_empty());
+        assert_eq!(files(dir.path()), ["s.tsvz"]);
+        // And of several parts one with such bytes is not deleted.
+        let history = b"a\t1\n".repeat(200); // (more than a snapshot takes, or none is made)
+        fs::write(&p, [&b"#_rotate_#\tdelete\n"[..], &history, latin].concat()).unwrap();
+        fs::write(dir.path().join("s.tsvz.8"), "b\t2\n").unwrap();
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        assert!(files(dir.path()).contains(&"s.tsvz.0.rotated".to_string()));
+    }
+
+    #[test]
+    fn a_signal_waits_until_the_part_that_is_overwritten_is_whole() {
+        // A Ctrl-C, or systemd's SIGTERM, in the middle of it ended the command there, and a store of
+        // several parts read without a third of its rows, exit 0.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static CAME: AtomicBool = AtomicBool::new(false);
+        extern "C" fn came(_: libc::c_int) {
+            CAME.store(true, Ordering::SeqCst);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, "a\t1\na\t2\n").unwrap();
+        let within = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = within.clone();
+        // SAFETY: the handler only sets a flag; the action before is put back.
+        let old = unsafe {
+            let mut act: libc::sigaction = std::mem::zeroed();
+            let mut old: libc::sigaction = std::mem::zeroed();
+            act.sa_sigaction = came as extern "C" fn(libc::c_int) as usize;
+            assert_eq!(libc::sigaction(libc::SIGHUP, &act, &mut old), 0);
+            old
+        };
+        WITHIN.with(|w| {
+            *w.borrow_mut() = Some(Box::new(move || {
+                // SAFETY: a signal to this thread, whose action is the handler above.
+                unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGHUP) };
+                seen.set(Some(CAME.load(Ordering::SeqCst)));
+            }))
+        });
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        assert_eq!(within.get(), Some(false), "it came in the middle");
+        assert!(CAME.load(Ordering::SeqCst), "it comes afterwards");
+        // SAFETY: `old` is the action that was read above.
+        unsafe { libc::sigaction(libc::SIGHUP, &old, std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn a_rotation_goes_no_further_than_the_active_part_says() {
+        // `set s.tsvz '#_rotate_#' keep`, which goes to the active part, came too late for the parts
+        // before it: the scrub deleted them all the same, and their history with them.
+        for (set, first) in [
+            ("#_rotate_#\tkeep\n", Some("s.tsvz")),
+            ("#_rotate_#\trename\n", Some("s.tsvz.0.rotated")),
+            ("", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz");
+            fs::write(&p, "#_rotate_#\tdelete\na\t1\n").unwrap();
+            fs::write(dir.path().join("s.tsvz.3"), "b\t2\na\t5\n").unwrap();
+            fs::write(dir.path().join("s.tsvz.8"), format!("c\t3\n{set}")).unwrap();
+            let before = rows(&p);
+            for _ in 0..2 {
+                scrub(&p, &opts()).unwrap();
+                assert_eq!(rows(&p), before, "{set:?}");
+            }
+            let names = files(dir.path());
+            assert!(names.contains(&"s.tsvz.8".to_string()), "{names:?}");
+            match first {
+                Some(first) => assert!(names.contains(&first.to_string()), "{set:?}: {names:?}"),
+                None => assert_eq!(names.len(), 2, "{names:?}"),
+            }
+        }
     }
 
     #[test]

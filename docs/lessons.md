@@ -52,4 +52,6 @@ Claude Code read returns, measured 2026-11-15), ask the user.
 - **2026-12-25 A scrub reads a store as readers do**: what rewrites a store reads it as its readers do: where they may leave a part out, what that part says is no longer a fact of the store, and a tool that reads it all the same makes it one again.
 - **2026-12-25 A pointer file counts only while its handler holds it**: a record that names a running thing is copied with the folder it lies in: check that the thing holds this very record (a lock on it), not only that the record is well formed and the thing is there.
 - **2026-12-25 A read looks whether its last part was rewritten under it**: "it changes all the time" is no reason not to look: say which of the changes matter, and tell those from the others.
-- **2026-12-25 A batch for a compressed store begins with a newline**: a mend made for one kind of file is asked of every other kind that the same step writes.
+- **2026-12-25 An append to a compressed store ends an open last line**: a mend made for one kind of file is asked of every other kind that the same step writes, and not copied where the other kind counts what it adds.
+- **2026-12-25 A scrub removes old parts only as far as the newest marker says**: before a step that can't be undone, ask for the setting as it is now, not as it was where the data was written.
+- **2026-12-25 A scrub keeps a copy of all that it does not write back as it was**: whether a rewrite needs a backup is asked of what it writes: does it hold all that was there.

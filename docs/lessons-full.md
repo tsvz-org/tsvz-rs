@@ -709,12 +709,33 @@ entries go last, in the same commit as the change:
   rewrite changes it too was seen for the handler, which compares, and not for a command, which reads once.
 - Lesson: "it changes all the time" is no reason not to look: say which of the changes matter, and tell those from the others.
 
-## 2026-12-25 A batch for a compressed store begins with a newline
-- Changed: what is appended to a compressed part of a store that holds something begins with an empty line, as in a loose file since 0.2.2.
+## 2026-12-25 An append to a compressed store ends an open last line
+- Changed: what is appended to a compressed part of a store begins with an empty line where the text of its last member ends without a
+  newline. That member is decoded for it, under the lock.
 - Why we had to change: the text of a part that was compressed by hand can end within a line. The first record appended was read as more of
   that line: `k` got the cells `va` and `1`, and the `a` that was set was nowhere, with exit 0.
 - Original design was wrong because: an uncompressed store's end is looked at, a loose file's newline was a mend for loose files, and
   nobody asked what stands for either in a compressed store.
-- What it costs: a byte of text a batch. And a checksum segment that a program closes with a digest it made of its own records holds that
-  line too, where the segment spans several appends to a compressed part (neither tool writes such segments).
-- Lesson: a mend made for one kind of file is asked of every other kind that the same step writes.
+- What was tried first: the empty line before every batch, as a loose file gets it since 0.2.2. A checksum segment written row by row
+  then held lines that its digest does not count, and `verify` called the store damaged. Loose files have no checksums.
+- What it costs: the decoding of the last member at each append, which is a small one, but for the first append after a file was
+  compressed by hand.
+- Lesson: a mend made for one kind of file is asked of every other kind that the same step writes, and not copied where the other kind
+  counts what it adds.
+
+## 2026-12-25 A scrub removes old parts only as far as the newest marker says
+- Changed: `#_rotate_#` is applied to the parts that a snapshot replaces as they say it, but no further than the active part says.
+- Why we had to change: the operator turned `delete` off (`set STORE '#_rotate_#' keep`, which goes to the active part), and the next
+  scrub deleted the old parts all the same, their history with them, without a word: it went by the marker of the parts it compacts.
+- Original design was wrong because: the marker is a row's state in the replay, right for what a row reads as, and it was taken for the
+  operator's present wish too. For a step that destroys something, the newest word counts, wherever it stands.
+- Lesson: before a step that can't be undone, ask for the setting as it is now, not as it was where the data was written.
+
+## 2026-12-25 A scrub keeps a copy of all that it does not write back as it was
+- Changed: a store's part with a checksum that does not match, or with bytes that are not UTF-8, is copied to `.damaged-` before it is
+  rewritten, as a damaged one is, and is renamed where `#_rotate_#` says `delete`. A checksum that does not match is a warning.
+- Why we had to change: the scrub dropped the checksum lines unread, the only sign that a store was damaged. And it wrote U+FFFD for the
+  bytes it could not read: two keys that differ in nothing else were one from then on.
+- Original design was wrong because: "damaged" was what the reader had a rule for (zero bytes, a member cut short), not what the rewrite
+  loses.
+- Lesson: whether a rewrite needs a backup is asked of what it writes: does it hold all that was there.
