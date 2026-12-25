@@ -65,7 +65,7 @@ impl Client {
             Ok(None) => return Err(Error::NoHandler("no handler is running".into())),
             Err(why) => return Err(Error::NoHandler(why)),
         };
-        let stream = pointer::connect(&info, None).map_err(|e| Error::NoHandler(e.message))?;
+        let stream = pointer::reach(store, &info).map_err(|e| Error::NoHandler(e.message))?;
         Client::over(stream, store)
     }
 

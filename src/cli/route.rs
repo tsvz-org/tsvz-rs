@@ -61,7 +61,7 @@ pub(crate) fn route(ctx: &mut Ctx) -> Option<Result<i32, Error>> {
             return None;
         }
     };
-    let stream = match pointer::connect(&info, None) {
+    let stream = match pointer::reach(&ctx.store, &info) {
         Ok(stream) => stream,
         Err(e) => {
             if !e.quiet {

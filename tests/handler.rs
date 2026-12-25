@@ -2233,33 +2233,23 @@ fn a_store_whose_directory_was_closed_meanwhile_is_not_called_missing() {
     assert_eq!(send(&mut conn, b"pop\ta\n").lines, ["a\t1"]);
 }
 
-/// A trusted pointer to a socket of this test, whose "handler" reads one line and hangs up;
-/// the number of connections it took.
+/// A trusted pointer to a socket of this test, whose "handler" reads one line and ends: it lets go of the
+/// pointer file, as the system does of a killed one's, and hangs up; the number of connections it took.
 fn rude_handler(store: &Path) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
     use std::io::BufRead;
-    use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let path = store.with_file_name("rude");
-    let listener = UnixListener::bind(&path).unwrap();
-    let p = pointer::path_of(store);
-    fs::write(
-        &p,
-        format!(
-            "tsvz-handler\t1\naddress\tunix:{}\nhost\t{}\npid\t1\n",
-            path.display(),
-            pointer::hostname()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    let _ = fs::remove_file(store.with_file_name("sock"));
+    let (listener, held) = stand_in_handler(store.parent().unwrap(), store);
     let count = std::sync::Arc::new(AtomicUsize::new(0));
     let seen = count.clone();
     std::thread::spawn(move || {
+        let mut held = Some(held);
         for conn in listener.incoming() {
             seen.fetch_add(1, Ordering::SeqCst);
             let mut reader = std::io::BufReader::new(conn.unwrap());
             let mut line = String::new();
             let _ = reader.read_line(&mut line);
+            held.take();
         }
     });
     count
@@ -2279,11 +2269,12 @@ fn a_handler_that_hangs_up_sends_a_read_and_a_set_to_the_files() {
         !err.contains("may or may not"),
         "a read applies nothing: {err}"
     );
+    assert_eq!(contacts.load(Ordering::SeqCst), 1);
+    let contacts = rude_handler(&s);
     let (code, _, err) = cli(d, &["set", "s.tsvz", "n", "w"], b"");
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("using the files directly"), "{err}");
-    // Once each (no process holds the pointer file, so the handler counts as gone).
-    assert_eq!(contacts.load(Ordering::SeqCst), 2);
+    assert_eq!(contacts.load(Ordering::SeqCst), 1);
     // --x-direct, verify and parts never contact a handler; neither does a loose file.
     assert_eq!(cli(d, &["--x-direct", "get", "s.tsvz", "k"], b"").0, 0);
     assert_eq!(cli(d, &["verify", "s.tsvz"], b"").0, 0);
@@ -2291,7 +2282,47 @@ fn a_handler_that_hangs_up_sends_a_read_and_a_set_to_the_files() {
     fs::write(d.join("l.tsv"), "k\tv\n").unwrap();
     fs::copy(pointer::path_of(&s), d.join("l.tsv.serve")).unwrap();
     assert_eq!(cli(d, &["get", "l.tsv", "k"], b"").0, 0);
-    assert_eq!(contacts.load(Ordering::SeqCst), 2);
+    assert_eq!(contacts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_copy_of_a_served_stores_directory_is_a_store_of_its_own() {
+    // `cp -r` copies the pointer file too, which names the original's handler: a `clear` of the copy
+    // emptied the original, a `get` gave the original's rows.
+    let dir = tempfile::tempdir().unwrap();
+    let copy = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "a\t1\n");
+    let _served = Served::start(&s, &[]);
+    for file in [s.clone(), pointer::path_of(&s)] {
+        fs::copy(&file, copy.path().join(file.file_name().unwrap())).unwrap();
+    }
+    assert_eq!(ask(&s, "set\ta\tnew").status, 0);
+    let (code, out, err) = cli(copy.path(), &["get", "s.tsvz", "a"], b"");
+    assert_eq!((code, out.as_str()), (0, "a\t1\n"), "{err}");
+    assert!(err.contains("using the files directly"), "{err}");
+    for op in [&["set", "s.tsvz", "b", "2"][..], &["clear", "s.tsvz"]] {
+        assert_eq!(cli(copy.path(), op, b"").0, 0, "{op:?}");
+        assert_eq!(ask(&s, "read").lines, ["a\tnew"], "{op:?}");
+    }
+    let at = copy.path().join("s.tsvz");
+    assert_eq!(fs::read(&at).unwrap(), b"", "the copy is cleared");
+    assert!(matches!(
+        tsvz::handler::Client::connect(&at),
+        Err(tsvz::Error::NoHandler(_))
+    ));
+    assert_eq!(cli(copy.path(), &["stop", "s.tsvz"], b"").0, 1);
+    assert_eq!(ask(&s, "len").lines, ["1"], "the original is still served");
+    // And the copy can be served beside it.
+    let _own = Served::start(&at, &[]); // (which waits for a pointer that answers: the copied one does)
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // (no pointer is there for a moment, as that handler puts its own in place)
+    while connect(&at).is_none_or(|mut to| send(&mut to, b"len\n").lines != ["0"]) {
+        assert!(
+            Instant::now() < deadline,
+            "the copy's own handler never took over"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
