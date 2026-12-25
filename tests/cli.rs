@@ -2415,6 +2415,31 @@ fn no_limit_costs_a_row(ext: &str, told: &[&str]) {
             "{command} .{ext}"
         );
     }
+    // A new loose file that cannot be compressed is not made: an empty one was left, whose next row was
+    // then on line 1, where a program that reads it with a header takes it for that.
+    let mut out_of_memory = 0;
+    for bytes in (base..base + (8 << 20)).step_by(1 << 19) {
+        let work = tempfile::tempdir().unwrap();
+        let name = format!("new.tsv.{ext}");
+        let out = limited(
+            tsvz().current_dir(work.path()).args(["set", &name, "a", "1"]),
+            bytes,
+        )
+        .output()
+        .unwrap();
+        let left = fs::read_dir(work.path()).unwrap().count();
+        match out.status.code() {
+            Some(0) => assert_eq!(records(work.path(), &["read", &name]).1, "a\t1\n"),
+            Some(1) => {
+                let said = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(left, 0, ".{ext}, {bytes} bytes: {said}");
+                out_of_memory += 1;
+            }
+            _ => {} // (the program ended before it began)
+        }
+    }
+    // (one row takes little of an `.xz` encoder)
+    assert!(out_of_memory > 0 || ext != "bz2", ".{ext}");
 }
 
 #[cfg(all(target_os = "linux", feature = "bzip2"))]
