@@ -367,8 +367,9 @@ pub fn delete_records(
 /// Records read from bulk input in `format` (§20.3.1, §21.7.2): a line is a record; a marker
 /// key is a marker line; a comment, an empty line or an empty key is skipped; a key alone is a
 /// tombstone. A loose line is read as a reader reads it ([`crate::loose::parse`]). With
-/// `keys_only` (`delete -`) only the first field counts. An unterminated last line is ignored
-/// with a warning naming `source`.
+/// `keys_only` (`delete -`) only the first field counts. `warn` hears, naming `source`, where an
+/// unterminated last line is ignored, a line with an empty key is skipped, and bytes that are not
+/// UTF-8 are replaced, as a read of a store replaces them.
 pub fn parse_records(
     input: &[u8],
     format: Format,
@@ -379,9 +380,24 @@ pub fn parse_records(
     let d = format.delimiter;
     let decode = |f: &str| escape::decode(f, d).into_owned();
     let mut records = Vec::new();
+    let say = |message: String| {
+        if let Some(w) = warn {
+            w(&Warning {
+                part: source.to_path_buf(),
+                offset: None,
+                message,
+            });
+        }
+    };
     let mut framer = Framer::new();
     framer.push(input, &mut |line| {
-        let text = String::from_utf8_lossy(line.text());
+        let (n, text) = (line.number, String::from_utf8_lossy(line.text()));
+        if matches!(text, Cow::Owned(_)) {
+            say(format!(
+                "line {n} is not valid UTF-8; replaced the bad bytes with U+FFFD"
+            ));
+        }
+        let no_key = || say(format!("skipped line {n}, which has an empty key"));
         if !format.strict {
             // A loose line is read as a reader reads it (`loose::parse`): a comment, an empty line
             // or an empty key is nothing, a `#_defaults_#` line is a record. A first field that
@@ -392,6 +408,9 @@ pub fn parse_records(
                 return true;
             }
             let Some(cells) = crate::loose::parse(&text, d, true) else {
+                if !text.trim_start_matches('\0').is_empty() {
+                    no_key();
+                }
                 return true;
             };
             let mut cells = cells.into_iter().map(Cow::into_owned);
@@ -431,6 +450,7 @@ pub fn parse_records(
         }
         let key = decode(first);
         if key.is_empty() {
+            no_key();
             return true; // a reader ignores an empty key (§8.4)
         }
         let values: Vec<String> = if keys_only {
@@ -446,13 +466,7 @@ pub fn parse_records(
         true
     });
     if !framer.tail().is_empty() {
-        if let Some(w) = warn {
-            w(&Warning {
-                part: source.to_path_buf(),
-                offset: None,
-                message: "ignored the unterminated last line".into(),
-            });
-        }
+        say("ignored the unterminated last line".into());
     }
     records
 }
@@ -1036,7 +1050,7 @@ mod tests {
             delimiter: b',',
             strict: true,
         };
-        let input = b"a,x<sep>y\n#comment\n#_defaults_#,d\n<#>h,v\n,skipped\nb\n\ntorn";
+        let input = b"a,x<sep>y\n#comment\n#_defaults_#,d\n<#>h,v\n,skipped\nb\n\ncaf\xe9,1\ntorn";
         let got = parse_records(input, csvz, false, Path::new("standard input"), Some(&warn));
         assert_eq!(
             got,
@@ -1054,9 +1068,22 @@ mod tests {
                     values: strings(&["v"])
                 },
                 Record::Tombstone { key: "b".into() },
+                Record::Data {
+                    key: "caf\u{fffd}".into(),
+                    values: strings(&["1"])
+                },
             ]
         );
-        assert_eq!(warned.lock().unwrap().len(), 1, "the torn last line");
+        let warned = warned.lock().unwrap();
+        let said: Vec<&str> = warned.iter().map(|w| w.message.as_str()).collect();
+        assert_eq!(
+            said,
+            [
+                "skipped line 5, which has an empty key",
+                "line 8 is not valid UTF-8; replaced the bad bytes with U+FFFD",
+                "ignored the unterminated last line"
+            ]
+        );
         let keys = parse_records(b"a,x\n#_defaults_#,d\n", csvz, true, Path::new("-"), None);
         assert_eq!(
             keys,
