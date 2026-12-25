@@ -870,7 +870,14 @@ impl Planner for ScrubPlan {
         if s.defaults {
             self.defaults.push(i);
         }
-        self.keep.push(pinned || s.defaults);
+        // Bytes that are not UTF-8 are read as U+FFFD, so that the keys of two rows can read as one: each line
+        // of such a key stays, in its place. (Told apart by their bytes, a deletion that was written with
+        // U+FFFD would no longer count.)
+        let unsure = line.key.contains(char::REPLACEMENT_CHARACTER);
+        self.keep.push(pinned || s.defaults || unsure);
+        if unsure {
+            return;
+        }
         match self.keys.get_mut(&*line.key) {
             Some(key) => *key = std::mem::replace(key, Key::Row(0)).apply(&applied, i, raw),
             None => {

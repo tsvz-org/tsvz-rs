@@ -1711,10 +1711,7 @@ pub fn clear(store: &Path, options: &Options) -> Result<Outcome, Error> {
                 .warnings(options.warnings.clone())
                 .delimiter(options.delimiter)
                 .append(&[])?;
-            if loose_delimiter(store, options)?.is_none() {
-                return Ok(Outcome::Written);
-            }
-            continue; // a loose file is then cleared as an empty one: an empty line 1, as TSVZ.py's
+            return Ok(Outcome::Written); // (a loose file with its empty line 1, as TSVZ.py's)
         }
         let file;
         // (from the start where a write came a moment ago, as in `attempt`)
@@ -2414,6 +2411,45 @@ mod tests {
         let none = dir.path().join("new.tsvz");
         assert_eq!(clear(&none, &opts()).unwrap(), Outcome::Written);
         assert_eq!(fs::read(&none).unwrap(), b"");
+        // (a loose one too: 0.2.12 made it and said that it was unchanged)
+        let loose = dir.path().join("new.tsv");
+        assert_eq!(clear(&loose, &opts()).unwrap(), Outcome::Written);
+        assert_eq!(fs::read(&loose).unwrap(), b"\n");
+        assert_eq!(clear(&loose, &opts()).unwrap(), Outcome::Unchanged);
+    }
+
+    #[test]
+    fn a_loose_scrub_keeps_every_row_of_keys_that_differ_in_bytes_that_are_not_utf_8() {
+        // A CSV file of Excel's, in cp1252: both keys read as `M<U+FFFD>ller`, and the second row took the
+        // first one's place.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f.csv");
+        fs::write(&p, b"\na,0\nM\xfcller,1\na,1\nM\xf6ller,2\nM\xfcller,3\n").unwrap();
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        let left = b"\na,1\nM\xfcller,1\nM\xf6ller,2\nM\xfcller,3\n";
+        assert_eq!(fs::read(&p).unwrap(), left);
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Unchanged);
+    }
+
+    #[test]
+    fn a_scrub_or_a_clear_that_a_write_overtook_warns_once() {
+        // Each of its reads met the damage, and said so.
+        for op in [scrub, clear] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz");
+            fs::write(&p, "a\t0\n\0\0b\t1\na\t1\n").unwrap();
+            let said = Arc::new(Mutex::new(Vec::new()));
+            let log = said.clone();
+            let mut options = opts();
+            options.warnings = Some(Arc::new(move |w: &Warning| {
+                log.lock().unwrap().push(w.message.clone())
+            }));
+            let _late = meanwhile(vec![Box::new(|| {}), set(&p, "w")]);
+            assert_eq!(op(&p, &options).unwrap(), Outcome::Written);
+            let said = said.lock().unwrap();
+            let zeros = said.iter().filter(|m| m.contains("holds zero bytes"));
+            assert_eq!(zeros.count(), 1, "{said:?}");
+        }
     }
 
     #[test]
