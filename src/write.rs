@@ -283,6 +283,34 @@ pub(crate) fn names(path: &Path, file: &File) -> bool {
     named.dev() == open.dev() && named.ino() == open.ino()
 }
 
+/// Sync `file` with `how` (`File::sync_data`, `File::sync_all`). Done, as TSVZ.py takes it, where it cannot
+/// be synced and what was written stands all the same: EINVAL and EROFS (a device, say), ENOTSUP and
+/// EOPNOTSUPP (some FUSE and network file systems). `how` asks macOS to have the disk write its own cache
+/// too, which a network mount can refuse: `fsync`, which does not, is then asked for before that is taken.
+pub(crate) fn sync(file: &File, how: fn(&File) -> io::Result<()>) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let cannot =
+        |e: &io::Error| e.raw_os_error().is_some_and(|e| CANNOT_SYNC.contains(&e));
+    match how(file) {
+        Err(e) if cannot(&e) => {}
+        result => return result,
+    }
+    // SAFETY: fsync only takes the descriptor, which `file` keeps open.
+    if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    if cannot(&e) { Ok(()) } else { Err(e) }
+}
+
+/// What a sync fails with where a file cannot be synced ([`sync`]).
+const CANNOT_SYNC: [i32; 4] = [
+    libc::EINVAL,
+    libc::EROFS,
+    libc::ENOTSUP,
+    libc::EOPNOTSUPP,
+];
+
 fn stamp(file: &File) -> io::Result<parts::Stamp> {
     file.metadata().map(|m| parts::Stamp::of(&m))
 }
@@ -689,11 +717,14 @@ impl Writer {
         start: u64,
         fsync: bool,
     ) -> Result<(), Error> {
-        let sync = |()| if fsync { file.sync_data() } else { Ok(()) };
-        let Err(e) = (&*file).write_all(bytes).and_then(sync) else {
+        let synced = |()| match fsync {
+            true => sync(file, File::sync_data),
+            false => Ok(()),
+        };
+        let Err(e) = (&*file).write_all(bytes).and_then(synced) else {
             return Ok(());
         };
-        let undone = file.set_len(start).and_then(sync);
+        let undone = file.set_len(start).and_then(synced);
         Err(Error::io(
             path,
             match undone {
@@ -1682,6 +1713,29 @@ mod tests {
             !dir.path().join("nowhere").exists(),
             "the link's target is not made"
         );
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_synced_takes_the_write_all_the_same() {
+        // As TSVZ.py takes it; any other error is one. A device has no sync: 0.2.12 answered `Invalid
+        // argument` for a write that was made.
+        let dir = tempfile::tempdir().unwrap();
+        let file = File::create(dir.path().join("f")).unwrap();
+        let fails = |errno| match errno {
+            libc::EINVAL => sync(&file, |_| Err(io::Error::from_raw_os_error(libc::EINVAL))),
+            libc::EROFS => sync(&file, |_| Err(io::Error::from_raw_os_error(libc::EROFS))),
+            libc::ENOTSUP => sync(&file, |_| Err(io::Error::from_raw_os_error(libc::ENOTSUP))),
+            _ => sync(&file, |_| Err(io::Error::from_raw_os_error(libc::EIO))),
+        };
+        for errno in [libc::EINVAL, libc::EROFS, libc::ENOTSUP] {
+            fails(errno).unwrap();
+        }
+        assert_eq!(fails(libc::EIO).unwrap_err().raw_os_error(), Some(libc::EIO));
+        sync(&file, File::sync_all).unwrap();
+        let p = dir.path().join("s.tsvz");
+        std::os::unix::fs::symlink("/dev/null", &p).unwrap();
+        let mut w = Writer::open(&p).unwrap().fsync(true);
+        w.append(&[Record::from_args("k", &["v".into()])]).unwrap();
     }
 
     #[test]

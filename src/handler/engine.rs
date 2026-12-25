@@ -299,7 +299,7 @@ impl Batcher {
 fn sync(files: &[(PathBuf, u64, File)]) -> Result<(), Error> {
     let mut first = Ok(());
     for (part, _, file) in files {
-        if let Err(e) = file.sync_data() {
+        if let Err(e) = crate::write::sync(file, File::sync_data) {
             if first.is_ok() {
                 first = Err(Error::io(part, e));
             }

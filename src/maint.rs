@@ -13,7 +13,7 @@ use crate::loose;
 use crate::name::Codec;
 use crate::parts::{self, Stamp};
 use crate::replay::{DEFAULT_MEMBER_SIZE, Markers, Policy, SPEC_VERSION};
-use crate::write::Writer;
+use crate::write::{Writer, sync};
 use crate::{Error, Options, Row, Scope, Store, Warning, codec, lock};
 
 /// What a clear or scrub did.
@@ -306,8 +306,14 @@ fn rewrite(
     }
     // Reserve the space first (§19.8), so a full disk or a file-size limit refuses the rewrite
     // before any byte changes.
-    reserve(file, raw.len() as u64).map_err(io)?;
-    replace(path, raw, &old, recovery, |bytes| put(file, bytes))?;
+    if let Err(e) = reserve(file, raw.len() as u64) {
+        if raw.len() > old.len() {
+            let _ = file.set_len(expect.size); // (ext4 can leave it longer, by zeros, and find no room)
+        }
+        return Err(io(e));
+    }
+    let held_by_file = |bytes: &[u8]| holds(file, bytes);
+    replace(path, raw, &old, recovery, |bytes| put(file, bytes), held_by_file)?;
     Ok(Some(true))
 }
 
@@ -317,7 +323,26 @@ fn put(file: &File, bytes: &[u8]) -> io::Result<()> {
     f.seek(SeekFrom::Start(0))?;
     f.write_all(bytes)?;
     file.set_len(bytes.len() as u64)?;
-    file.sync_all()
+    sync(file, File::sync_all)
+}
+
+/// Whether `file` holds `bytes` and nothing else.
+fn holds(mut file: &File, bytes: &[u8]) -> bool {
+    let (mut rest, mut page) = (bytes, vec![0; 1 << 16]);
+    if file.rewind().is_err() {
+        return false;
+    }
+    loop {
+        match file.read(&mut page) {
+            Ok(0) => return rest.is_empty(),
+            Ok(n) => match rest.strip_prefix(&page[..n]) {
+                Some(after) => rest = after,
+                None => return false,
+            },
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Why a part holds neither its old bytes nor its new ones: an in-place rewrite failed, and so
@@ -339,7 +364,8 @@ fn damaged(e: &Error) -> bool {
 }
 
 /// Put `new` in place of `old` with `put`. When that fails, put the old bytes back (they fit
-/// before) rather than leave a half-rewritten part; when that fails too, the part holds
+/// before) rather than leave a half-rewritten part; when that fails too, and the part does not hold
+/// them all the same (`holds`; a full disk that copies on write takes neither), it holds
 /// neither, and the error says so ("the part is damaged") and where the `recovery` copy of
 /// the new content is.
 fn replace(
@@ -348,12 +374,14 @@ fn replace(
     old: &[u8],
     recovery: Option<&Path>,
     mut put: impl FnMut(&[u8]) -> io::Result<()>,
+    holds: impl FnOnce(&[u8]) -> bool,
 ) -> Result<(), Error> {
     let Err(e) = put(new) else {
         return Ok(());
     };
-    let Err(again) = put(old) else {
-        return Err(Error::io(path, e));
+    let again = match put(old) {
+        Err(again) if !holds(old) => again,
+        _ => return Err(Error::io(path, e)),
     };
     let kept = recovery
         .map(|r| format!("; its new content is in {}", r.display()))
@@ -484,7 +512,7 @@ fn copy_damaged(
     };
     let copied = match_owner(&copy, part)
         .and_then(|()| io::copy(bytes, &mut copy))
-        .and_then(|_| copy.sync_all());
+        .and_then(|_| sync(&copy, File::sync_all));
     if let Err(e) = copied {
         let _ = std::fs::remove_file(&target);
         return Err(Error::io(&target, e));
@@ -1226,7 +1254,7 @@ fn fill_snapshot(
         0o666, metas, gid,
     )))
     .map_err(io)?;
-    file.sync_all().map_err(io)
+    sync(&file, File::sync_all).map_err(io)
 }
 
 /// A store path's name without its codec suffix, split at its variant extension: `s.tsvz.gz`
@@ -1269,7 +1297,8 @@ fn write_recovery(store: &Path, part: &Path, content: &[u8]) -> Result<PathBuf, 
         }
     };
     let io = |e: io::Error| Error::io(&path, e);
-    if let Err(e) = file.write_all(content).and_then(|()| file.sync_all()) {
+    let written = file.write_all(content);
+    if let Err(e) = written.and_then(|()| sync(&file, File::sync_all)) {
         let _ = std::fs::remove_file(&path);
         return Err(io(e));
     }
@@ -3037,8 +3066,8 @@ mod tests {
         let p = Path::new("s.tsvz");
         let kept = replace(p, b"new", b"old", None, |b| {
             if b == b"new" { Err(full()) } else { Ok(()) }
-        });
-        let lost = replace(p, b"new", b"old", None, |_| Err(full()));
+        }, |_| false);
+        let lost = replace(p, b"new", b"old", None, |_| Err(full()), |_| false);
         assert!(put_mode_back(&Ok(None)), "nothing written");
         assert!(
             put_mode_back(&kept.map(|()| Some(true))),
@@ -3182,6 +3211,23 @@ mod tests {
     }
 
     #[test]
+    fn a_file_holds_bytes_only_whole_and_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f");
+        let bytes = b"0123456789".repeat(20_000); // (longer than a page of the read)
+        for (held, same) in [
+            (bytes.clone(), true),
+            (bytes[..bytes.len() - 1].to_vec(), false),
+            ([&bytes[..], b"\0"].concat(), false),
+            ([b"1", &bytes[1..]].concat(), false),
+            (Vec::new(), false),
+        ] {
+            fs::write(&p, &held).unwrap();
+            assert_eq!(holds(&File::open(&p).unwrap(), &bytes), same, "{}", held.len());
+        }
+    }
+
+    #[test]
     fn a_rewrite_whose_old_bytes_cannot_be_put_back_says_the_part_is_damaged() {
         let p = Path::new("s.tsvz");
         let copy = Path::new("s.tsvz.scrub-copy.tsvz");
@@ -3190,14 +3236,14 @@ mod tests {
         replace(p, b"new", b"old", None, |b| {
             calls.push(b.to_vec());
             Ok(())
-        })
+        }, |_| false)
         .unwrap();
         assert_eq!(calls, [b"new".to_vec()], "a rewrite that works writes once");
         calls.clear();
         let e = replace(p, b"new", b"old", Some(copy), |b| {
             calls.push(b.to_vec());
             if b == b"new" { Err(full()) } else { Ok(()) }
-        })
+        }, |_| false)
         .unwrap_err();
         assert_eq!(
             calls,
@@ -3205,7 +3251,12 @@ mod tests {
             "the old bytes go back"
         );
         assert!(!e.to_string().contains("damaged") && !damaged(&e), "{e}");
-        let e = replace(p, b"new", b"old", Some(copy), |_| Err(full())).unwrap_err();
+        // Where the part holds the old bytes all the same (a full disk that copies on write took neither),
+        // it is not.
+        let fails = |_: &[u8]| Err(full());
+        let e = replace(p, b"new", b"old", Some(copy), fails, |b| b == b"old").unwrap_err();
+        assert!(!damaged(&e) && !e.to_string().contains("damaged"), "{e}");
+        let e = replace(p, b"new", b"old", Some(copy), fails, |_| false).unwrap_err();
         let text = e.to_string();
         assert!(
             text.contains("s.tsvz") && text.contains("the part is damaged"),

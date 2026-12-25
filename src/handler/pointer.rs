@@ -622,7 +622,7 @@ impl Held {
         self.file.set_len(0)?;
         self.file.rewind()?;
         self.file.write_all(text.as_bytes())?;
-        self.file.sync_all()
+        crate::write::sync(&self.file, File::sync_all)
     }
 
     /// Remove the pointer file if its path still names this handler's file, and unlock it.
