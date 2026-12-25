@@ -2420,7 +2420,9 @@ fn no_limit_costs_a_row(ext: &str, told: &[&str]) {
         let work = tempfile::tempdir().unwrap();
         let name = format!("new.tsv.{ext}");
         let out = limited(
-            tsvz().current_dir(work.path()).args(["set", &name, "a", "1"]),
+            tsvz()
+                .current_dir(work.path())
+                .args(["set", &name, "a", "1"]),
             bytes,
         )
         .output()

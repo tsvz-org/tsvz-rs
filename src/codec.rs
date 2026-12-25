@@ -209,7 +209,11 @@ impl Decoder {
                 // Any window that `zstd` makes, up to `--long=31`, as TSVZ.py takes it: the library's own
                 // limit is 128 MiB, and a whole member over it counted as damaged. (30 is the most that it
                 // takes where an address has 32 bits.)
-                let most = if cfg!(target_pointer_width = "64") { 31 } else { 30 };
+                let most = if cfg!(target_pointer_width = "64") {
+                    31
+                } else {
+                    30
+                };
                 let _ = d.set_parameter(DParameter::WindowLogMax(most));
                 Decoder::Zstd(d)
             }

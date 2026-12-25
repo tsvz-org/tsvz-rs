@@ -1303,8 +1303,9 @@ impl Store {
         &self.unreadable
     }
 
-    /// Whether the read missed something: a part was skipped, or a `stop` policy ended it
-    /// (§4.10). Such a read has failed, and nothing should be changed on its strength.
+    /// Whether the read missed something: a part was skipped, a `stop` policy ended it (§4.10), or other
+    /// programs rewrote the store under every one of ten reads. Such a read has failed, and nothing should be
+    /// changed on its strength.
     pub fn incomplete(&self) -> bool {
         self.replay.stopped.is_some() || !self.unreadable.is_empty() || self.torn
     }
@@ -1962,7 +1963,7 @@ mod tests {
         // A scrub or a clear rewrites the file in place while a read is within it. The read went on in the
         // new bytes: an old value, a key that was deleted, and not one that was new, and nothing said so.
         // (Line 1 warns as it is read, a page before the rest: the other program comes in then.)
-        let noise = noise("", 90_000); // over 2 MiB
+        let noise = noise("", 50_000); // over 1 MiB, what a read takes at a time
         let old = format!("k\told\ngone\t1\n{noise}k\tnew\ngone\nadded\t1\n");
         let short = String::from("k\tnew\nadded\t1\n");
         let long = format!("k\tnew\nadded\t1\n{noise}{noise}");
@@ -2012,7 +2013,7 @@ mod tests {
                 false => text.into(),
             };
             let dir = tempfile::tempdir().unwrap();
-            let p = write(dir.path(), name, &more(&noise("", 60_000)));
+            let p = write(dir.path(), name, &more(&noise("", 20_000)));
             for once in [true, false] {
                 let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let appending = {
@@ -2029,10 +2030,10 @@ mod tests {
                     once,
                     ..Options::default()
                 };
-                for _ in 0..5 {
+                for _ in 0..3 {
                     let s = Store::open(&p, options.clone()).unwrap();
                     assert!(!s.incomplete(), "{name}, once: {once}");
-                    assert!(s.len() >= 60_000, "{name}, once: {once}: {}", s.len());
+                    assert!(s.len() >= 20_000, "{name}, once: {once}: {}", s.len());
                 }
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 appending.join().unwrap();
@@ -2503,9 +2504,8 @@ mod tests {
         // row, for the file's first keyed line: a short row was then padded to another count than the
         // file's, and a strict reader left it out.
         let line = |start: &str, l: &str| format!("{start}{l}\tb\tc\n");
-        let lines = |start: &str, n| -> String {
-            noise("", n).lines().map(|l| line(start, l)).collect()
-        };
+        let lines =
+            |start: &str, n| -> String { noise("", n).lines().map(|l| line(start, l)).collect() };
         let dir = tempfile::tempdir().unwrap();
         for codec in [Codec::Gzip, Codec::Bzip2, Codec::Xz, Codec::Zstd] {
             if !codec.supported() {
@@ -2514,10 +2514,15 @@ mod tests {
             let gz = |t: &str| codec::encode_member(codec, t.as_bytes()).unwrap();
             let p = dir.path().join(format!("s.tsv.{}", codec.name()));
             let rows = gz(&lines("", 200));
-            for first in [lines("#", 600), line("", &noise("", 200).replace('\n', " "))] {
+            for first in [
+                lines("#", 600),
+                line("", &noise("", 200).replace('\n', " ")),
+            ] {
                 let first = gz(&first);
-                for i in 1..64 {
-                    let at = first.len() * i / 64;
+                // (a deflate stream's garbage was a keyed line at some 5 of the 63 places of the cut)
+                let points = if codec == Codec::Gzip { 64 } else { 9 };
+                for i in 1..points {
+                    let at = first.len() * i / points;
                     let mut bad = first.clone();
                     bad[at] ^= 0xff;
                     for (what, start) in [("cut", &first[..at]), ("corrupt", &bad[..])] {

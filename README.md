@@ -36,7 +36,9 @@ snapshot part (§19.10.3) and does not open the parts before it; `verify` reads 
 Loose files (`.tsv .csv .nsv .psv`, §20.2.4) are read as TSVZ.py's command line reads them
 (`_processLine`): keys and cells without the whitespace at their end and decoded (`<sep>`, `<LF>`),
 `#_defaults_#` lines that fill the empty cells after them, the last line read also without its
-newline, and no row for a missing key. A key you name is the cell a reader reads from it as written:
+newline, and no row for a missing key. (One that is compressed and damaged is read by the rules for a
+store, which give more of it than TSVZ.py's for a loose file:
+[docs/silent-choices.md](docs/silent-choices.md).) A key you name is the cell a reader reads from it as written:
 in a tab file `$'a\n'` and `$'a\t'` name only the row whose cell holds them, `a<LF>` and `a<sep>`, so
 with only `a` in the file they name no row (TSVZ.py's `get` reaches `a`:
 [docs/silent-choices.md](docs/silent-choices.md)); a blank at its end goes. Writes encode cells as
@@ -124,7 +126,9 @@ Appends take the same kind of file lock as TSVZ.py (an open-file-description loc
 3.15, or a file system without it), it is a classic POSIX lock, which a program that reads in one
 thread while it appends in another loses for a moment when it closes another descriptor of the file:
 a record it or a TSVZ.py writer appends then could be lost
-([docs/limitations.md](docs/limitations.md)).
+([docs/limitations.md](docs/limitations.md)). A program that may run under a file-size limit
+(`ulimit -f`) should ignore SIGXFSZ, as the command does: a write past the limit then fails and is cut
+back, where the signal ends the program half way.
 
 Build without the command line and C libraries with
 `default-features = false, features = ["bzip2"]` (gzip and all digests are always in).
@@ -138,6 +142,40 @@ share a store: their file locks exclude each other. Where the specification leav
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
 
+## Upgrading to 0.2.13 from 0.2.12
+
+Stores, the handler protocol and the library's documented API need nothing. Restart a running `tsvz serve`
+after upgrading.
+
+- **A `scrub` of a store of several parts no longer brings deleted keys back.** It also wrote the rows of the
+  parts before a snapshot part, which no reader opens. Where one of them had been removed, or was damaged, keys
+  whose deletion was in it were in the store again, for good, with exit 0. If you have removed old parts of a
+  store and scrubbed it since, look for such keys.
+- **A copy of a served store's directory (`cp -r`, a snapshot) is a store of its own.** It holds a copy of the
+  file `STORE.serve`, so that commands on the copy went to the original's server: a `clear` of the copy emptied
+  the original. A command now warns there and works on the copy's files. (TSVZ.py's, up to 5.28, still go to the
+  original: remove the copied `.serve` file.)
+- **A read beside a `scrub` or `clear` no longer gives old, deleted or missing rows with exit 0.** Where the file
+  was rewritten under it, it is made again, up to ten times, then exits 1. Beside a program that appends to the
+  store directly all the time a read takes longer, as it is made twice (TODO).
+- **A row that `>>` appends while a `scrub` rewrites the file is kept.** The scrub reads the file again; beside a
+  program that appends often it can give up (exit 1), where it got through and lost rows.
+- **Under a file-size limit (`ulimit -f`) a write past it fails, exit 1, with nothing written;** the signal ended
+  the command half way. A program that uses the library has to ignore SIGXFSZ itself.
+- An append to a compressed store is never joined to a last line without an end. It begins with an empty line,
+  which readers skip; a checksum segment of yours that spans several appends there has to count it.
+- `tsvz serve` takes one file descriptor a client, not three, and raises its limit to the hard one (`ulimit -Hn`).
+- A `scrub` works where you may write the store but not its directory (it makes no recovery copy, and says so);
+  with `#_rotate_# rename` also without hard links (FAT, some network mounts), or where another file has a part's new
+  name (the part stays, with a warning). Where a file system cannot sync, a write no longer fails for it.
+- `setdefault` prints a value that ends in a tab as `get` does. `Client::delete(&["-"])` no longer waits for ever.
+  `Store::open` no longer fails where another program's `scrub` renames a part under it. A numbered part that is a link
+  leading nowhere, before a snapshot part, no longer makes a read exit 1, nor `tsvz serve` read the store for each `get`.
+- Loose files: a `scrub` keeps every row of keys that are not valid UTF-8 (a CSV file in cp1252, say), of which it
+  could take two for one. A new compressed file that finds no memory is not left behind, empty. A `delete` in a file of
+  several columns no longer warns of what is damaged there, as a `set` does not.
+- On a 32-bit system a `.zst` store with a window up to 1 GiB is read.
+
 ## Upgrading to 0.2.12 from 0.2.11
 
 Stores, the handler protocol and the library's documented API need nothing. Restart a running `tsvz serve`
@@ -149,6 +187,8 @@ after upgrading.
   whole store. 0.2.11 ended the program (`Aborted`, exit 134) or took a healthy `.bz2` or `.zst` store for damaged:
   `len` counted too few rows, and a `scrub` could leave a `.zst` one without them, with exit 0. Where there is no memory
   for the rows themselves, or for the codec of a `.gz` store, the program still ends, and the store reads as before.
+  A `.zst` part whose header is damaged can ask for as much as 2 GiB, and ends a read so on a machine that has less
+  ([docs/limitations.md](docs/limitations.md)).
 - **A `.zst` store with a window over 128 MiB (`zstd --long=28` and up, of a large file or a pipe) is read, as by TSVZ.py
   from 5.21 on,** and an `.xz` one with a dictionary of 1 GiB or more. They counted as damaged, however much memory
   there was: `len` said 0, and a `scrub` left them without their rows, with exit 0. (On a 32-bit system such a `.zst`

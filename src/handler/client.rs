@@ -6,9 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::handler::pointer;
-use crate::handler::protocol::{
-    Response, decode, decode_fields, field, needs_bulk, read_response,
-};
+use crate::handler::protocol::{Response, decode, decode_fields, field, needs_bulk, read_response};
 use crate::ops::protocol_record;
 use crate::{Error, Record, WarnFn, Warning};
 

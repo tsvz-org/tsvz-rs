@@ -769,7 +769,8 @@ fn io_path(e: &Error) -> Option<&Path> {
 /// Whether `e` says a file being read is not there (any more): never a rewrite that left a
 /// part damaged, whatever its kind.
 fn gone(e: &Error) -> bool {
-    matches!(e, Error::Io { source, .. } if source.kind() == io::ErrorKind::NotFound) && !is_damaged(e)
+    matches!(e, Error::Io { source, .. } if source.kind() == io::ErrorKind::NotFound)
+        && !is_damaged(e)
 }
 
 /// The value of a read, or, when its file is gone (the parts changed), an early return of
@@ -986,10 +987,7 @@ fn attempt(
     // that does not fit. A copy-on-write one gives no such promise: refused there.
     let recovery = match write_recovery(store, &target.path, &content) {
         Ok(path) => Some(path),
-        Err(e)
-            if !multi
-                && (may_not(&e) || no_room(&e) && overwrites_in_place(&target.path)) =>
-        {
+        Err(e) if !multi && (may_not(&e) || no_room(&e) && overwrites_in_place(&target.path)) => {
             let why = match no_room(&e) {
                 true => "no room for a recovery copy of the new content".to_string(),
                 false => format!("cannot make a recovery copy of the new content beside it ({e})"),
@@ -1038,8 +1036,18 @@ fn attempt(
     let recovered = damaged_before || s.damaged();
     drop(s);
     let rows_of = if multi { prefix } else { &[] };
-    let written = stored(&target.path, &content, target.codec, markers.member_size)
-        .and_then(|raw| rewrite(&target.path, &raw, expect, held, recovery.as_deref(), None, rows_of));
+    let written =
+        stored(&target.path, &content, target.codec, markers.member_size).and_then(|raw| {
+            rewrite(
+                &target.path,
+                &raw,
+                expect,
+                held,
+                recovery.as_deref(),
+                None,
+                rows_of,
+            )
+        });
     // The recovery copy goes, unless the part was left damaged: then it is all there is.
     if !written.as_ref().is_err_and(is_damaged) {
         drop_copy();
@@ -1668,7 +1676,12 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
         Ok(()) => {}
         // A rotation cut short between the link and the unlink: finish it.
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && same_file(from, to) => {}
-        Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound) => {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
+            ) =>
+        {
             return Err(e);
         }
         Err(_) => {
@@ -2467,7 +2480,10 @@ mod tests {
         fs::write(&p, "a\t1\n").unwrap();
         let stale = Stamp::of(&fs::metadata(&p).unwrap());
         fs::write(&p, "a\t1\nb\t2\n").unwrap();
-        assert_eq!(rewrite(&p, b"x\n", stale, None, None, None, &[]).unwrap(), None);
+        assert_eq!(
+            rewrite(&p, b"x\n", stale, None, None, None, &[]).unwrap(),
+            None
+        );
         assert_eq!(fs::read_to_string(&p).unwrap(), "a\t1\nb\t2\n");
     }
 
@@ -2481,7 +2497,12 @@ mod tests {
         for (new, comes, done, after) in [
             ("a\t2\n", true, None, "a\t1\na\t2\nb\t3\n"),
             ("a\t2\nc\t4\n", true, Some(true), "a\t2\nc\t4\nb\t3\n"),
-            ("a\t2\nc\t4\nd\t5\n", true, Some(true), "a\t2\nc\t4\nd\t5\nb\t3\n"),
+            (
+                "a\t2\nc\t4\nd\t5\n",
+                true,
+                Some(true),
+                "a\t2\nc\t4\nd\t5\nb\t3\n",
+            ),
             ("a\t2\n", false, Some(true), "a\t2\n"),
         ] {
             fs::write(&p, "a\t1\na\t2\n").unwrap();
@@ -3228,7 +3249,7 @@ mod tests {
     }
 
     #[test]
-    fn a_part_narrowed_for_a_rewrite_is_widened_again_only_over_its_old_bytes() {
+    fn a_part_that_another_scrub_rewrote_stays_as_narrow_as_its_rows_ask() {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         // Part 0 is private; its row goes into part 1, which others may read. Another scrub of the store does
@@ -3258,8 +3279,17 @@ mod tests {
         scrub(&p, &opts()).unwrap();
         assert_eq!(seen.get(), 0o600, "with the row of a private part in it");
         assert_eq!(mode(&one), 0o600);
-        // A rewrite that comes to nothing leaves the part as open as it was: here a program without the lock
-        // appends to it in the middle.
+    }
+
+    #[test]
+    fn a_rewrite_that_comes_to_nothing_leaves_the_part_as_open_as_it_was() {
+        // Here since a program without the lock appends to it in the middle.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let (p, one) = (dir.path().join("s.tsvz"), dir.path().join("s.tsvz.1"));
+        fs::write(&p, "secret\t1\n").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
         let part = |path: &Path, ordinal: Option<&str>| parts::Part {
             path: path.to_path_buf(),
             ordinal: ordinal.map(str::to_string),
@@ -3420,7 +3450,12 @@ mod tests {
             (Vec::new(), false),
         ] {
             fs::write(&p, &held).unwrap();
-            assert_eq!(holds(&File::open(&p).unwrap(), &bytes), same, "{}", held.len());
+            assert_eq!(
+                holds(&File::open(&p).unwrap(), &bytes),
+                same,
+                "{}",
+                held.len()
+            );
         }
     }
 
@@ -3430,17 +3465,31 @@ mod tests {
         let copy = Path::new("s.tsvz.scrub-copy.tsvz");
         let full = || io::Error::new(io::ErrorKind::StorageFull, "no space left");
         let mut calls = Vec::new();
-        replace(p, b"new", b"old", None, |b| {
-            calls.push(b.to_vec());
-            Ok(())
-        }, |_| false)
+        replace(
+            p,
+            b"new",
+            b"old",
+            None,
+            |b| {
+                calls.push(b.to_vec());
+                Ok(())
+            },
+            |_| false,
+        )
         .unwrap();
         assert_eq!(calls, [b"new".to_vec()], "a rewrite that works writes once");
         calls.clear();
-        let e = replace(p, b"new", b"old", Some(copy), |b| {
-            calls.push(b.to_vec());
-            if b == b"new" { Err(full()) } else { Ok(()) }
-        }, |_| false)
+        let e = replace(
+            p,
+            b"new",
+            b"old",
+            Some(copy),
+            |b| {
+                calls.push(b.to_vec());
+                if b == b"new" { Err(full()) } else { Ok(()) }
+            },
+            |_| false,
+        )
         .unwrap_err();
         assert_eq!(
             calls,
@@ -3833,7 +3882,12 @@ mod tests {
         // wrote `a` for good. What it writes must read as before to a reader that replays every part too
         // (`verify`, a reader that knows no snapshot parts). With a free ordinal and without one.
         for rotten in [false, true] {
-            for (last, rotate) in [("a", "keep"), ("9", "keep"), ("a", "rename"), ("9", "rename")] {
+            for (last, rotate) in [
+                ("a", "keep"),
+                ("9", "keep"),
+                ("a", "rename"),
+                ("9", "rename"),
+            ] {
                 let what = format!("rotten {rotten}, active .{last}, {rotate}");
                 let dir = tempfile::tempdir().unwrap();
                 let p = dir.path().join("s.tsvz");
@@ -3875,7 +3929,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
         fs::write(&p, "a\t1\n").unwrap();
-        fs::write(dir.path().join("s.tsvz.1"), "#_snapshot_#\nb\t0\nb\t2\n#c\n".repeat(9)).unwrap();
+        fs::write(
+            dir.path().join("s.tsvz.1"),
+            "#_snapshot_#\nb\t0\nb\t2\n#c\n".repeat(9),
+        )
+        .unwrap();
         fs::write(dir.path().join("s.tsvz.5"), "c\t3\n").unwrap();
         let before = rows(&p);
         assert_eq!(before, [["b", "2"], ["c", "3"]]);
@@ -4019,13 +4077,23 @@ mod tests {
                 NO_LINKS.with(|no| no.set(false));
                 assert!(done.iter().all(Result::is_ok), "{what}: {done:?}");
                 let left = files(dir.path());
-                assert_eq!(left.contains(&"s.tsvz".to_string()), taken, "{what}: {left:?}");
-                assert_eq!(left.contains(&"s.tsvz.3".to_string()), !links, "{what}: {left:?}");
+                assert_eq!(
+                    left.contains(&"s.tsvz".to_string()),
+                    taken,
+                    "{what}: {left:?}"
+                );
+                assert_eq!(
+                    left.contains(&"s.tsvz.3".to_string()),
+                    !links,
+                    "{what}: {left:?}"
+                );
                 assert_eq!(rows(&p), before, "{what}");
                 let kept = fs::read_to_string(&rotated).unwrap();
                 assert_eq!(kept == "x\t9\n", taken, "{what}: {kept:?}");
                 let said = said.lock().unwrap();
-                let named = said.iter().any(|m| m.contains("s.tsvz.0.rotated is another file"));
+                let named = said
+                    .iter()
+                    .any(|m| m.contains("s.tsvz.0.rotated is another file"));
                 assert_eq!(named, taken, "{what}: {said:?}");
             }
         }

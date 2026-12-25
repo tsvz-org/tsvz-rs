@@ -415,14 +415,7 @@ impl Replay {
     /// without its `\n` and the one `\r` before it, `mark` whether line 1 began with a byte-order
     /// mark, which is part of its key, as TSVZ.py reads it (§5.2: a loose file's data semantics
     /// are implementation-defined; the framer drops it, §4.7), and `at` its number and offset.
-    fn loose(
-        &mut self,
-        raw: &[u8],
-        body: &[u8],
-        mark: bool,
-        at: (u64, u64),
-        sink: &mut dyn Sink,
-    ) {
+    fn loose(&mut self, raw: &[u8], body: &[u8], mark: bool, at: (u64, u64), sink: &mut dyn Sink) {
         const BOM: &[u8] = b"\xef\xbb\xbf";
         let marked: Vec<u8>;
         let body = if mark {

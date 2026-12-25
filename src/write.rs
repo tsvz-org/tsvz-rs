@@ -297,8 +297,7 @@ pub(crate) fn names(path: &Path, file: &File) -> bool {
 /// too, which a network mount can refuse: `fsync`, which does not, is then asked for before that is taken.
 pub(crate) fn sync(file: &File, how: fn(&File) -> io::Result<()>) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    let cannot =
-        |e: &io::Error| e.raw_os_error().is_some_and(|e| CANNOT_SYNC.contains(&e));
+    let cannot = |e: &io::Error| e.raw_os_error().is_some_and(|e| CANNOT_SYNC.contains(&e));
     match how(file) {
         Err(e) if cannot(&e) => {}
         result => return result,
@@ -312,12 +311,7 @@ pub(crate) fn sync(file: &File, how: fn(&File) -> io::Result<()>) -> io::Result<
 }
 
 /// What a sync fails with where a file cannot be synced ([`sync`]).
-const CANNOT_SYNC: [i32; 4] = [
-    libc::EINVAL,
-    libc::EROFS,
-    libc::ENOTSUP,
-    libc::EOPNOTSUPP,
-];
+const CANNOT_SYNC: [i32; 4] = [libc::EINVAL, libc::EROFS, libc::ENOTSUP, libc::EOPNOTSUPP];
 
 fn stamp(file: &File) -> io::Result<parts::Stamp> {
     file.metadata().map(|m| parts::Stamp::of(&m))
@@ -1476,7 +1470,12 @@ mod tests {
         w.append(&[Record::from_args("c", &["3".into()])]).unwrap();
         let all = fs::read(&p).unwrap();
         assert!(all.starts_with(&first));
-        assert_eq!(crate::codec::items(crate::name::Codec::Gzip, &all).unwrap().len(), 3);
+        assert_eq!(
+            crate::codec::items(crate::name::Codec::Gzip, &all)
+                .unwrap()
+                .len(),
+            3
+        );
         assert_eq!(
             read(&p).into_iter().map(|r| r.0).collect::<Vec<_>>(),
             vec!["a", "bbbbbbbbbbbbbbbbbbbb", "c"]
@@ -1538,7 +1537,8 @@ mod tests {
         w.append(&[row("a"), row("b"), marker, row("c"), row("d")])
             .unwrap();
         let members: Vec<usize> =
-            crate::codec::items(crate::name::Codec::Gzip, &fs::read(&p).unwrap()).unwrap()
+            crate::codec::items(crate::name::Codec::Gzip, &fs::read(&p).unwrap())
+                .unwrap()
                 .iter()
                 .map(|i| match i {
                     crate::codec::Item::Data(out) => out.iter().filter(|&&b| b == b'\n').count(),
@@ -1792,7 +1792,10 @@ mod tests {
         for errno in [libc::EINVAL, libc::EROFS, libc::ENOTSUP] {
             fails(errno).unwrap();
         }
-        assert_eq!(fails(libc::EIO).unwrap_err().raw_os_error(), Some(libc::EIO));
+        assert_eq!(
+            fails(libc::EIO).unwrap_err().raw_os_error(),
+            Some(libc::EIO)
+        );
         sync(&file, File::sync_all).unwrap();
         let p = dir.path().join("s.tsvz");
         std::os::unix::fs::symlink("/dev/null", &p).unwrap();
