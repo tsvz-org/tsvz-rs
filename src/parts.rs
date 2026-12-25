@@ -59,14 +59,24 @@ impl Stamp {
 /// part is listed and the store path is a directory, a FIFO or a socket, or cannot be looked at;
 /// and where the parts' directory cannot be listed.
 pub fn list(store: &Path) -> Result<Vec<Part>, Error> {
-    list_linked(store).map(|(parts, _)| parts)
+    listing(store).map(|l| l.parts)
 }
 
-/// [`list`], and whether part 0 was looked up through a symbolic link (or could not be looked
-/// at): then the listing depends on the link's target, which the directory's timestamp does
-/// not follow, and that timestamp vouches for nothing ([`DirTrust`]). Always false for a loose
-/// file, whose directory is never listed nor vouched for (§20.2.4).
-pub(crate) fn list_linked(store: &Path) -> Result<(Vec<Part>, bool), Error> {
+/// What [`listing`] gives.
+pub(crate) struct Listing {
+    pub parts: Vec<Part>,
+    /// Part 0 was looked up through a symbolic link (or could not be looked at): then the listing depends
+    /// on the link's target, which the directory's timestamp does not follow, and that timestamp vouches
+    /// for nothing ([`DirTrust`]). Always false for a loose file, whose directory is never listed nor
+    /// vouched for (§20.2.4).
+    pub linked: bool,
+    /// What a reader is told of the names (in TSVZ.py's words): which files beside part 0 hold a part 0
+    /// too, under another codec's suffix, and are left out, and which parts share an ordinal.
+    pub notes: Vec<String>,
+}
+
+/// [`list`], and what else the names say ([`Listing`]).
+pub(crate) fn listing(store: &Path) -> Result<Listing, Error> {
     #[cfg(test)]
     LISTINGS.with(|n| n.set(n.get() + 1));
     let text = store
@@ -85,7 +95,11 @@ pub(crate) fn list_linked(store: &Path) -> Result<(Vec<Part>, bool), Error> {
         } else {
             Vec::new()
         };
-        return Ok((parts, false));
+        return Ok(Listing {
+            parts,
+            linked: false,
+            notes: Vec::new(),
+        });
     }
     let base = Path::new(base);
     let file_name = base
@@ -93,8 +107,9 @@ pub(crate) fn list_linked(store: &Path) -> Result<(Vec<Part>, bool), Error> {
         .and_then(|n| n.to_str())
         .ok_or_else(|| Error::BadPath(store.to_path_buf()))?;
     let prefix = format!("{file_name}.");
+    let own = store.file_name().and_then(|n| n.to_str()).unwrap_or(text);
     let parent = base.parent().filter(|p| !p.as_os_str().is_empty());
-    let mut numbered = Vec::new();
+    let (mut numbered, mut notes) = (Vec::new(), Vec::new());
     let dir = parent.unwrap_or(Path::new("."));
     // A missing directory has no parts; one that cannot be listed is an error, or its numbered
     // parts would be skipped and appends would land in part 0, behind them.
@@ -110,7 +125,16 @@ pub(crate) fn list_linked(store: &Path) -> Result<(Vec<Part>, bool), Error> {
             let Some(entry_name) = entry_name.to_str() else {
                 continue;
             };
-            let Some(rest) = entry_name.strip_prefix(&prefix) else {
+            let rest = entry_name.strip_prefix(&prefix);
+            if entry_name == file_name || rest.is_some_and(|r| Codec::from_suffix(r).is_some()) {
+                if entry_name != own {
+                    notes.push(format!(
+                        "ignored {entry_name} beside {own}: only the named file is part 0"
+                    ));
+                }
+                continue;
+            }
+            let Some(rest) = rest else {
                 continue;
             };
             let Some(n) = name::parse_numbered(rest) else {
@@ -134,6 +158,12 @@ pub(crate) fn list_linked(store: &Path) -> Result<(Vec<Part>, bool), Error> {
         }
     }
     numbered.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    for pair in numbered.windows(2).filter(|pair| pair[0].0 == pair[1].0) {
+        notes.push(format!(
+            "parts {} and {} share an ordinal; ordered by name",
+            pair[0].1, pair[1].1
+        ));
+    }
     let mut parts = Vec::with_capacity(numbered.len() + 1);
     let linked = match std::fs::symlink_metadata(store) {
         Ok(meta) => meta.file_type().is_symlink(),
@@ -157,7 +187,11 @@ pub(crate) fn list_linked(store: &Path) -> Result<(Vec<Part>, bool), Error> {
             codec: n.codec,
         });
     }
-    Ok((parts, linked))
+    Ok(Listing {
+        parts,
+        linked,
+        notes,
+    })
 }
 
 /// Whether the store's own, unnumbered name is a part, from the look `named` at what is there, a
@@ -307,7 +341,7 @@ impl Drop for RunAhead {
 /// a listing anyway). Where the timestamp is not kept, or kept in whole seconds, the directory is
 /// not looked at again: the answer stands for the life of this value (a store keeps it across
 /// its reloads). A loose file's directory is never looked at: it is never listed (§20.2.4). A
-/// stamp vouches for no listing in which part 0 is a symbolic link ([`list_linked`]).
+/// stamp vouches for no listing in which part 0 is a symbolic link ([`Listing::linked`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct DirTrust {
     kept: Kept,

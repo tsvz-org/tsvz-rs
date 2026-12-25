@@ -303,7 +303,7 @@ impl Known {
 pub(crate) struct Follow {
     /// The directory as it was just before the parts were last listed, where its timestamp is
     /// kept and was old enough to show a change ([`parts::DirTrust`]), and part 0 was no symbolic
-    /// link in that listing ([`parts::list_linked`]); else None, and the next check lists.
+    /// link in that listing ([`parts::Listing`]); else None, and the next check lists.
     pub dir: Option<parts::DirStamp>,
     pub stamps: Vec<Option<Stamp>>,
     /// Offset just after the last committed line of the last part (plain parts only).
@@ -915,12 +915,25 @@ impl Store {
     fn load(&mut self, below: usize, hold: &Hold) -> Result<(), Error> {
         // Sampled before the listing, so that a name made meanwhile shows as a change.
         let dir = self.dirs.stamp(&self.path);
-        let (mut list, linked) = parts::list_linked(&self.path)?;
+        let parts::Listing {
+            parts: mut list,
+            linked,
+            notes,
+        } = parts::listing(&self.path)?;
         if let Some(n) = self.limit {
             list.truncate(n);
         }
         if list.is_empty() {
             return Err(Error::Missing(self.path.clone()));
+        }
+        if let Some(w) = &self.options.warnings {
+            for message in notes {
+                w(&Warning {
+                    part: self.path.clone(),
+                    offset: None,
+                    message,
+                });
+            }
         }
         let skips = self.format.strict && !self.options.verify && !self.options.every_part;
         self.start = if skips {
@@ -1278,7 +1291,11 @@ impl Store {
         if now.is_some() && now == self.follow.dir {
             return Ok(true);
         }
-        let (mut listed, linked) = parts::list_linked(&self.path)?;
+        let parts::Listing {
+            parts: mut listed,
+            linked,
+            ..
+        } = parts::listing(&self.path)?;
         if let Some(n) = self.limit {
             listed.truncate(n);
         }
@@ -3535,5 +3552,50 @@ mod tests {
         assert!(!one.has_checksums());
         let all = Store::open(&p, Options::default()).unwrap();
         assert_eq!(keys(&all), vec!["b"]);
+    }
+
+    #[test]
+    fn a_part_0_that_is_left_out_and_parts_of_one_ordinal_are_said() {
+        // `gzip s.tsvz` in a store of parts took part 0's rows out of every read without a word.
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(dir.path(), "s.tsvz.1", b"c\t3\n").with_file_name("s.tsvz");
+        write(dir.path(), "s.tsvz.gz", b"");
+        write(dir.path(), "s.tsvz.01", b"d\t4\n");
+        let said = |p: &Path| {
+            let warned = warned_none();
+            let s = Store::open(p, skipping(&warned)).unwrap();
+            let warned = warned.lock().unwrap();
+            assert!(warned.iter().all(|w| w.part == p));
+            (
+                keys(&s).len(),
+                warned.iter().map(|w| w.message.clone()).collect::<Vec<_>>(),
+            )
+        };
+        let tie = "parts s.tsvz.01 and s.tsvz.1 share an ordinal; ordered by name";
+        let left_out =
+            |f: &str, own: &str| format!("ignored {f} beside {own}: only the named file is part 0");
+        assert_eq!(
+            said(&p),
+            (2, vec![left_out("s.tsvz.gz", "s.tsvz"), tie.to_string()])
+        );
+        // The other way round too, and once a new store is begun beside such a file.
+        write(dir.path(), "s.tsvz", b"a\t1\n");
+        let gz = p.with_file_name("s.tsvz.gz");
+        assert_eq!(
+            said(&gz),
+            (2, vec![left_out("s.tsvz", "s.tsvz.gz"), tie.to_string()])
+        );
+        write(dir.path(), "t.tsvz.gz", b"");
+        let warned = warned_none();
+        let mut w = Writer::open(dir.path().join("t.tsvz"))
+            .unwrap()
+            .warnings(skipping(&warned).warnings);
+        for _ in 0..2 {
+            w.append(&[crate::Record::from_args("a", &["1".into()])])
+                .unwrap();
+        }
+        let warned = warned.lock().unwrap();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert_eq!(warned[0].message, left_out("t.tsvz.gz", "t.tsvz"));
     }
 }

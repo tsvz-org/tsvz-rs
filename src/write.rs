@@ -518,7 +518,11 @@ impl Writer {
         loop {
             // Sampled before the listing, so that a name made meanwhile shows as a change.
             let dir = self.dirs.stamp(&self.store);
-            let (listed, linked) = parts::list_linked(&self.store)?;
+            let parts::Listing {
+                parts: listed,
+                linked,
+                notes,
+            } = parts::listing(&self.store)?;
             let create = listed.is_empty();
             if create && matches!(what, What::Decided(_)) {
                 return Err(Error::Missing(self.store.clone()));
@@ -697,8 +701,13 @@ impl Writer {
                 Ok::<_, Error>(Turn::Written(before, after, batch.fsync))
             })();
             drop(guard);
-            if let (Some(w), Some(warning)) = (&self.warn, &cut) {
-                w(warning);
+            let started = notes.into_iter().filter(|_| create).map(|message| Warning {
+                part: path.to_path_buf(),
+                offset: None,
+                message,
+            });
+            if let Some(w) = &self.warn {
+                started.chain(cut).for_each(|warning| w(&warning));
             }
             match locked? {
                 Turn::Written(before, after, synced) => {
