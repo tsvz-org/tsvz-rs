@@ -2164,24 +2164,29 @@ fn a_store_on_a_file_system_without_hard_links_is_still_scrubbed() {
         return;
     }
     let _mounted = Mounted(mnt.clone());
-    fs::write(mnt.join("s.tsvz"), "a\t1\na\t2\n").unwrap();
-    fs::write(mnt.join("s.tsvz.2"), "b\t2\n").unwrap();
-    fs::write(mnt.join("s.tsvz.8"), "c\t3\n").unwrap();
-    let (code, _, err) = run_in(&mnt, &["scrub", "s.tsvz"], b"");
-    assert_eq!(code, 0, "{err}");
-    assert!(err.contains("in place"), "{err}");
-    let (_, out, _) = records(&mnt, &["read", "s.tsvz"]);
-    assert_eq!(out, "a\t2\nb\t2\nc\t3\n");
-    let mut left: Vec<_> = fs::read_dir(&mnt)
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    left.sort();
-    assert_eq!(
-        left,
-        ["s.tsvz", "s.tsvz.2", "s.tsvz.8"],
-        "no temporary file left"
-    );
+    // (Renaming the parts it replaces was refused there, at every scrub.)
+    for (rotate, names) in [
+        ("", ["s.tsvz", "s.tsvz.2", "s.tsvz.8"]),
+        (
+            "#_rotate_#\trename\n",
+            ["s.tsvz.0.rotated", "s.tsvz.2", "s.tsvz.8"],
+        ),
+    ] {
+        fs::write(mnt.join("s.tsvz"), format!("{rotate}a\t1\na\t2\n")).unwrap();
+        fs::write(mnt.join("s.tsvz.2"), "b\t2\n").unwrap();
+        fs::write(mnt.join("s.tsvz.8"), "c\t3\n").unwrap();
+        let (code, _, err) = run_in(&mnt, &["scrub", "s.tsvz"], b"");
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains("in place"), "{err}");
+        let (_, out, _) = records(&mnt, &["read", "s.tsvz"]);
+        assert_eq!(out, "a\t2\nb\t2\nc\t3\n");
+        let mut left: Vec<_> = fs::read_dir(&mnt)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, names, "no temporary file left");
+    }
 }
 
 /// `n` rows of `long` random digits each, from `seed` on.
