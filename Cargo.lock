@@ -342,6 +342,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "hashbrown",
+ "libbz2-rs-sys",
  "libc",
  "liblzma",
  "memchr",

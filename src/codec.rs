@@ -184,8 +184,8 @@ pub(crate) enum Decoder {
 }
 
 impl Decoder {
-    pub(crate) fn new(codec: Codec) -> Decoder {
-        match codec {
+    pub(crate) fn new(codec: Codec) -> io::Result<Decoder> {
+        Ok(match codec {
             Codec::Gzip => Decoder::Gzip(Box::new(GzipDecoder {
                 header: GzipHeader::default(),
                 inflate: None,
@@ -201,19 +201,26 @@ impl Decoder {
             // dictionary at most), so only a member whose header demands more is refused, as
             // damaged, instead of reserving up to 4 GiB for a few bytes.
             Codec::Xz => Decoder::Xz(
-                liblzma::stream::Stream::new_auto_decoder(1 << 30, 0)
-                    .expect("memory for an .xz decoder"),
+                liblzma::stream::Stream::new_auto_decoder(1 << 30, 0).map_err(xz_error)?,
             ),
             #[cfg(feature = "zstd")]
-            Codec::Zstd => Decoder::Zstd(zstd::zstd_safe::DCtx::create()),
+            Codec::Zstd => {
+                Decoder::Zstd(zstd::zstd_safe::DCtx::try_create().ok_or_else(no_memory)?)
+            }
             #[allow(unreachable_patterns)]
             _ => Decoder::Unsupported,
-        }
+        })
     }
 
-    /// Feed `input`, appending output to `out`. Ok((bytes consumed, member ended and checked))
-    /// or Err(()) on a data error. Output decoded before an error stays in `out`.
-    pub(crate) fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(usize, bool), ()> {
+    /// Feed `input`, appending output to `out`: the bytes consumed, and whether the member ended and
+    /// passed its check. None where the data is not valid; output decoded before that stays in `out`.
+    /// An error (`OutOfMemory`) says nothing of the data: the read fails, since a member taken for
+    /// damaged would leave the store at a scrub.
+    pub(crate) fn feed(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+    ) -> io::Result<Option<(usize, bool)>> {
         self.feed_upto(input, out, usize::MAX)
     }
 
@@ -228,7 +235,7 @@ impl Decoder {
         input: &[u8],
         out: &mut Vec<u8>,
         room: usize,
-    ) -> Result<(usize, bool), ()> {
+    ) -> io::Result<Option<(usize, bool)>> {
         // Whether `out` has grown by `room` (gzip keeps its own count, the only codec of a build
         // without features).
         #[cfg(any(feature = "bzip2", feature = "xz", feature = "zstd"))]
@@ -242,42 +249,40 @@ impl Decoder {
             Decoder::Bzip2(d) => {
                 let before = d.total_in();
                 loop {
-                    reserve(out);
-                    let status = d
-                        .decompress_vec(&input[(d.total_in() - before) as usize..], out)
-                        .map_err(|_| ())?;
+                    out.try_reserve(ROOM)?;
+                    let rest = &input[(d.total_in() - before) as usize..];
+                    let status = match d.decompress_vec(rest, out) {
+                        Ok(bzip2::Status::MemNeeded) => return Err(no_memory()),
+                        Ok(status) => status,
+                        Err(_) => return Ok(None),
+                    };
                     let used = (d.total_in() - before) as usize;
                     if status == bzip2::Status::StreamEnd {
-                        return Ok((used, true));
+                        return Ok(Some((used, true)));
                     }
                     if (used >= input.len() && out.len() < out.capacity()) || full(out) {
-                        return Ok((used, false));
+                        return Ok(Some((used, false)));
                     }
                 }
             }
             #[cfg(feature = "xz")]
             Decoder::Xz(s) => {
+                use liblzma::stream::{Action, Error, Status};
                 let before = s.total_in();
                 loop {
-                    reserve(out);
-                    let used = (s.total_in() - before) as usize;
-                    // Without memory for its dictionary a whole member is not damaged (a scrub would drop
-                    // its rows): the program ends, as where any other allocation fails.
-                    let ended = |e| {
-                        assert!(
-                            e != liblzma::stream::Error::Mem,
-                            "no memory for an .xz decoder"
-                        )
+                    out.try_reserve(ROOM)?;
+                    let rest = &input[(s.total_in() - before) as usize..];
+                    let status = match s.process_vec(rest, out, Action::Run) {
+                        Ok(status) => status,
+                        Err(Error::Mem) => return Err(no_memory()),
+                        Err(_) => return Ok(None),
                     };
-                    let status = s
-                        .process_vec(&input[used..], out, liblzma::stream::Action::Run)
-                        .map_err(ended)?;
                     let used = (s.total_in() - before) as usize;
-                    if status == liblzma::stream::Status::StreamEnd {
-                        return Ok((used, true));
+                    if status == Status::StreamEnd {
+                        return Ok(Some((used, true)));
                     }
                     if (used >= input.len() && out.len() < out.capacity()) || full(out) {
-                        return Ok((used, false));
+                        return Ok(Some((used, false)));
                     }
                 }
             }
@@ -285,49 +290,73 @@ impl Decoder {
             Decoder::Zstd(d) => {
                 let mut src = zstd::zstd_safe::InBuffer::around(input);
                 loop {
-                    reserve(out);
+                    out.try_reserve(ROOM)?;
                     let at = out.len();
-                    let hint = {
-                        let mut dst = zstd::zstd_safe::OutBuffer::around_pos(out, at);
-                        d.decompress_stream(&mut dst, &mut src).map_err(|_| ())?
+                    let mut dst = zstd::zstd_safe::OutBuffer::around_pos(out, at);
+                    let hint = match d.decompress_stream(&mut dst, &mut src) {
+                        Ok(hint) => hint,
+                        Err(ZSTD_NO_MEMORY) => return Err(no_memory()),
+                        Err(_) => return Ok(None),
                     };
                     if hint == 0 {
-                        return Ok((src.pos(), true));
+                        return Ok(Some((src.pos(), true)));
                     }
                     if (src.pos() >= input.len() && out.len() < out.capacity()) || full(out) {
-                        return Ok((src.pos(), false));
+                        return Ok(Some((src.pos(), false)));
                     }
                 }
             }
-            Decoder::Unsupported => Err(()),
+            Decoder::Unsupported => Ok(None),
         }
     }
 }
 
-/// The room a decoder is given at least for its output.
-const ROOM: usize = 64 * 1024;
-
-/// Room in `out` for at least [`ROOM`] more of output (a decoder fills it in one step).
+/// What a codec that gets no memory says.
 #[cfg(any(feature = "bzip2", feature = "xz", feature = "zstd"))]
-fn reserve(out: &mut Vec<u8>) {
-    out.reserve(ROOM);
+fn no_memory() -> io::Error {
+    io::ErrorKind::OutOfMemory.into()
 }
 
+/// The code that zstd returns where it gets no memory.
+#[cfg(feature = "zstd")]
+const ZSTD_NO_MEMORY: usize =
+    (zstd::zstd_safe::zstd_sys::ZSTD_ErrorCode::ZSTD_error_memory_allocation as usize)
+        .wrapping_neg();
+
+/// An error of liblzma's, one that got no memory as [`no_memory`] says it.
+#[cfg(feature = "xz")]
+fn xz_error(e: liblzma::stream::Error) -> io::Error {
+    match e {
+        liblzma::stream::Error::Mem => no_memory(),
+        e => e.into(),
+    }
+}
+
+/// The room a decoder is given at least for its output (it fills it in one step).
+const ROOM: usize = 64 * 1024;
+
 impl GzipDecoder {
-    fn feed(&mut self, input: &[u8], out: &mut Vec<u8>, room: usize) -> Result<(usize, bool), ()> {
+    fn feed(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        room: usize,
+    ) -> io::Result<Option<(usize, bool)>> {
         let start = out.len();
         let mut used = 0;
         if self.done {
-            return Ok((0, true));
+            return Ok(Some((0, true)));
         }
         if self.inflate.is_none() {
             loop {
                 let Some(&b) = input.get(used) else {
-                    return Ok((used, false));
+                    return Ok(Some((used, false)));
                 };
                 used += 1;
-                if self.header.push(b)? {
-                    break;
+                match self.header.push(b) {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(()) => return Ok(None),
                 }
             }
             self.inflate = Some((flate2::Decompress::new(false), false));
@@ -340,11 +369,14 @@ impl GzipDecoder {
             let before_out = out.len();
             // 64 KiB at a time, not all that `out` has spare: this inflater zeroes the room it is
             // given each time, for each small member as much as the largest before it took.
+            out.try_reserve(ROOM)?;
             out.resize(before_out + ROOM, 0);
             let none = flate2::FlushDecompress::None;
             let status = z.decompress(&input[used..], &mut out[before_out..], none);
             out.truncate(before_out + (z.total_out() - before) as usize);
-            let status = status.map_err(|_| ())?;
+            let Ok(status) = status else {
+                return Ok(None);
+            };
             used += (z.total_in() - before_in) as usize;
             self.crc.update(&out[before_out..]);
             self.size = self.size.wrapping_add((out.len() - before_out) as u32);
@@ -357,22 +389,22 @@ impl GzipDecoder {
             more = used < input.len() || out.len() - before_out == ROOM;
         }
         if !*ended {
-            return Ok((used, false));
+            return Ok(Some((used, false)));
         }
         while self.trailer.len() < 8 && used < input.len() {
             self.trailer.push(input[used]);
             used += 1;
         }
         if self.trailer.len() < 8 {
-            return Ok((used, false));
+            return Ok(Some((used, false)));
         }
         let crc = u32::from_le_bytes(self.trailer[..4].try_into().expect("4 bytes"));
         let size = u32::from_le_bytes(self.trailer[4..].try_into().expect("4 bytes"));
         if crc != self.crc.clone().finalize() || size != self.size {
-            return Err(());
+            return Ok(None);
         }
         self.done = true;
-        Ok((used, true))
+        Ok(Some((used, true)))
     }
 }
 
@@ -387,10 +419,10 @@ enum Judged {
 #[cfg(test)]
 fn member_into(codec: Codec, data: &[u8], out: &mut Vec<u8>) -> Judged {
     out.clear();
-    match Decoder::new(codec).feed(data, out) {
-        Err(()) => Judged::Bad,
-        Ok((end, true)) => Judged::Complete(end),
-        Ok((_, false)) => Judged::Short,
+    match Decoder::new(codec).unwrap().feed(data, out).unwrap() {
+        None => Judged::Bad,
+        Some((end, true)) => Judged::Complete(end),
+        Some((_, false)) => Judged::Short,
     }
 }
 
@@ -400,42 +432,42 @@ fn member_into(codec: Codec, data: &[u8], out: &mut Vec<u8>) -> Judged {
 /// every byte alone; decoders are deterministic, so the result is the same in linear time).
 /// What the failing byte itself decodes is dropped with it, as the oracle's decoders raise
 /// without returning it.
-pub fn decode_alone(codec: Codec, data: &[u8]) -> Alone {
+pub fn decode_alone(codec: Codec, data: &[u8]) -> io::Result<Alone> {
     const STEP: usize = 1 << 16;
-    let mut d = Decoder::new(codec);
+    let mut d = Decoder::new(codec)?;
     let mut out = Vec::new();
     let mut failed = None;
     for (i, chunk) in data.chunks(STEP).enumerate() {
-        match d.feed(chunk, &mut out) {
-            Err(()) => {
+        match d.feed(chunk, &mut out)? {
+            None => {
                 failed = Some(i);
                 break;
             }
-            Ok((_, true)) => return Alone::Short(out),
-            Ok(_) => {}
+            Some((_, true)) => return Ok(Alone::Short(out)),
+            Some(_) => {}
         }
     }
     let Some(step) = failed else {
-        return Alone::Short(out);
+        return Ok(Alone::Short(out));
     };
     let (before, failing) = data.split_at(step * STEP);
-    let mut d = Decoder::new(codec);
+    let mut d = Decoder::new(codec)?;
     let mut out = Vec::new();
     for piece in before
         .chunks(STEP)
         .chain(failing[..failing.len().min(STEP)].chunks(1))
     {
         let kept = out.len();
-        match d.feed(piece, &mut out) {
-            Err(()) => {
+        match d.feed(piece, &mut out)? {
+            None => {
                 out.truncate(kept);
-                return Alone::Corrupt(out);
+                return Ok(Alone::Corrupt(out));
             }
-            Ok((_, true)) => return Alone::Short(out),
-            Ok(_) => {}
+            Some((_, true)) => return Ok(Alone::Short(out)),
+            Some(_) => {}
         }
     }
-    Alone::Short(out)
+    Ok(Alone::Short(out))
 }
 
 /// Feed `input` to a raw inflater and discard the output: Ok(Some(bytes consumed)) when the
@@ -632,6 +664,7 @@ pub(crate) fn read_items<S: Source + ?Sized>(
             }
             // (past the member's own start, and from where one that ends in this page can begin)
             let from = region.len().saturating_sub(magic.len() - 1).max(1);
+            region.try_reserve(n)?;
             region.extend_from_slice(&page[..n]);
             at += n as u64;
             let rest = region.get(from..).unwrap_or_default();
@@ -644,7 +677,7 @@ pub(crate) fn read_items<S: Source + ?Sized>(
             region.truncate(gzip_keep(&region));
         }
         let offset = pos as usize;
-        let item = match decode_alone(codec, &region) {
+        let item = match decode_alone(codec, &region)? {
             Alone::Short(out) => Item::CutShort {
                 offset,
                 out: Cow::Owned(out),
@@ -703,7 +736,7 @@ fn judge<S: Source + ?Sized>(
     page: &mut [u8],
     out: &mut Vec<u8>,
 ) -> io::Result<Option<Verdict>> {
-    let mut decoder = Decoder::new(codec);
+    let mut decoder = Decoder::new(codec)?;
     out.clear();
     let mut kept = true;
     let mut at = pos;
@@ -717,16 +750,16 @@ fn judge<S: Source + ?Sized>(
         let mut fed = 0;
         loop {
             let room = keep.saturating_sub(out.len()).saturating_add(1);
-            match decoder.feed_upto(&page[fed..n], out, room) {
-                Err(()) => return Ok(Some(Verdict::Damaged)),
-                Ok((used, true)) => {
+            match decoder.feed_upto(&page[fed..n], out, room)? {
+                None => return Ok(Some(Verdict::Damaged)),
+                Some((used, true)) => {
                     held(out);
                     return Ok(Some(Verdict::Complete(
                         at + (fed + used) as u64 - pos,
                         kept,
                     )));
                 }
-                Ok((used, false)) => {
+                Some((used, false)) => {
                     fed += used;
                     held(out);
                     let filled = out.len() > keep;
@@ -771,7 +804,7 @@ fn redecode<S: Source + ?Sized>(
     out: &mut Vec<u8>,
     each: &mut dyn FnMut(Item<'_>) -> bool,
 ) -> io::Result<Redone> {
-    let mut decoder = Decoder::new(codec);
+    let mut decoder = Decoder::new(codec)?;
     let room = keep.max(1);
     let mut at = pos;
     while at < pos + len {
@@ -781,15 +814,15 @@ fn redecode<S: Source + ?Sized>(
         let mut fed = 0;
         loop {
             out.clear();
-            let step = decoder.feed_upto(&page[fed..n], out, room);
+            let step = decoder.feed_upto(&page[fed..n], out, room)?;
             held(out);
             if !out.is_empty() && !each(Item::Data(Cow::Borrowed(out))) {
                 return Ok(Redone::Stopped);
             }
             match step {
-                Ok((_, true)) => return Ok(Redone::Whole),
-                Ok((used, false)) if out.len() >= room => fed += used, // on with the rest
-                Ok((used, false)) if n > 0 && fed + used == n => break,
+                Some((_, true)) => return Ok(Redone::Whole),
+                Some((used, false)) if out.len() >= room => fed += used, // on with the rest
+                Some((used, false)) if n > 0 && fed + used == n => break,
                 _ => return Ok(Redone::Cut),
             }
         }
@@ -814,60 +847,104 @@ pub fn items(codec: Codec, data: &[u8]) -> Vec<Item<'static>> {
     all
 }
 
-/// One member holding `data`, or None when this build does not include the codec.
-/// gzip members have a fixed header (no name, mtime 0, OS 255); zstd frames carry the content
-/// checksum (§16.8).
-pub fn encode_member(codec: Codec, data: &[u8]) -> Option<Vec<u8>> {
-    use std::io::Write;
+/// One member holding `data`. An error where the codec gets no memory (`OutOfMemory`; `flate2` ends the
+/// program there, for want of a third of a MiB), and for a codec that this build does not include, which
+/// a caller has looked for before. gzip members have a fixed header (no name, mtime 0, OS 255); zstd
+/// frames carry the content checksum (§16.8).
+pub fn encode_member(codec: Codec, data: &[u8]) -> io::Result<Vec<u8>> {
     match codec {
         Codec::Gzip => {
+            use std::io::Write;
             let mut out = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff".to_vec();
             let mut e = flate2::write::DeflateEncoder::new(
                 out.split_off(10),
                 flate2::Compression::default(),
             );
-            e.write_all(data).ok()?;
-            out.extend(e.finish().ok()?);
+            e.write_all(data)?;
+            out.extend(e.finish()?);
             out.extend(crc32fast::hash(data).to_le_bytes());
             out.extend((data.len() as u32).to_le_bytes());
-            Some(out)
+            Ok(out)
         }
         #[cfg(feature = "bzip2")]
         Codec::Bzip2 => {
-            let mut e = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
-            e.write_all(data).ok()?;
-            e.finish().ok()
+            use libbz2_rs_sys::{BZ_MEM_ERROR, BZ_OK, BZ2_bzBuffToBuffCompress};
+            // The library itself: `bzip2`'s own encoder, which this one's bytes are the same as, ends the
+            // program where it gets no memory.
+            let level = bzip2::Compression::default().level();
+            let most = data.len() + data.len() / 100 + 600; // what the library may need at most
+            let mut len =
+                u32::try_from(most).map_err(|_| io::Error::from(io::ErrorKind::FileTooLarge))?;
+            let mut out: Vec<u8> = Vec::new();
+            out.try_reserve_exact(most)?;
+            // SAFETY: `out` has room for `len` bytes, and `data`, which is only read, is shorter.
+            let code = unsafe {
+                BZ2_bzBuffToBuffCompress(
+                    out.as_mut_ptr().cast(),
+                    &mut len,
+                    data.as_ptr().cast_mut().cast(),
+                    data.len() as u32,
+                    level as i32,
+                    0,
+                    30,
+                )
+            };
+            match code {
+                BZ_OK => {
+                    // SAFETY: the library wrote `len` bytes there.
+                    unsafe { out.set_len(len as usize) };
+                    Ok(out)
+                }
+                BZ_MEM_ERROR => Err(no_memory()),
+                code => Err(io::Error::other(format!("bzip2 error {code}"))),
+            }
         }
         #[cfg(feature = "xz")]
         Codec::Xz => {
-            use liblzma::stream::{Check, Filters, LzmaOptions, Stream};
+            use liblzma::stream::{Action, Check, Filters, LzmaOptions, Status, Stream};
             // `xz -6`, but its dictionary of 8 MiB is no larger than the data, which can use no more:
             // an encoder at work holds some 11 MiB for 1 MiB of data then, and not 23.
-            let mut options = LzmaOptions::new_preset(6).ok()?;
+            let mut options = LzmaOptions::new_preset(6).map_err(xz_error)?;
             options.dict_size(data.len().clamp(4096, 8 << 20) as u32);
             let mut filters = Filters::new();
-            let stream = Stream::new_stream_encoder(filters.lzma2(&options), Check::Crc64).ok()?;
-            let mut e = liblzma::write::XzEncoder::new_stream(Vec::new(), stream);
-            e.write_all(data).ok()?;
-            e.finish().ok()
+            let mut e = Stream::new_stream_encoder(filters.lzma2(&options), Check::Crc64)
+                .map_err(xz_error)?;
+            let mut out = Vec::new();
+            loop {
+                out.try_reserve(ROOM.min(data.len() + 128))?;
+                let rest = &data[e.total_in() as usize..];
+                let step = e.process_vec(rest, &mut out, Action::Finish);
+                if step.map_err(xz_error)? == Status::StreamEnd {
+                    return Ok(out);
+                }
+            }
         }
         #[cfg(feature = "zstd")]
         Codec::Zstd => {
-            let mut c = zstd::bulk::Compressor::new(3).ok()?;
-            c.set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(true))
-                .ok()?;
-            c.compress(data).ok()
+            use zstd::zstd_safe::{CCtx, CParameter, compress_bound, get_error_name};
+            let failed = |code| match code {
+                ZSTD_NO_MEMORY => no_memory(),
+                code => io::Error::other(get_error_name(code)),
+            };
+            let mut c = CCtx::try_create().ok_or_else(no_memory)?;
+            c.set_parameter(CParameter::CompressionLevel(3))
+                .and_then(|_| c.set_parameter(CParameter::ChecksumFlag(true)))
+                .map_err(failed)?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(compress_bound(data.len()))?;
+            c.compress2(&mut out, data).map_err(failed)?;
+            Ok(out)
         }
         #[allow(unreachable_patterns)]
-        _ => None,
+        _ => Err(io::ErrorKind::Unsupported.into()),
     }
 }
 
 /// `payload` (whole records ending in `\n`) as members of at most `member_size` uncompressed
 /// bytes each, ending at record boundaries; a single longer record is a member of its own
-/// (§16.7). None when this build does not include the codec. Several members are compressed side by
+/// (§16.7). An error as [`encode_member`]'s. Several members are compressed side by
 /// side (see `workers`), each as it is alone: the bytes do not depend on how many cores there are.
-pub fn encode_members(codec: Codec, payload: &[u8], member_size: usize) -> Option<Vec<u8>> {
+pub fn encode_members(codec: Codec, payload: &[u8], member_size: usize) -> io::Result<Vec<u8>> {
     let mut members = Vec::new();
     let mut start = 0;
     while start < payload.len() {
@@ -886,19 +963,28 @@ pub fn encode_members(codec: Codec, payload: &[u8], member_size: usize) -> Optio
         members.push(&payload[start..end]);
         start = end;
     }
-    side_by_side(codec, &members, workers(&members))
+    side_by_side(&members, workers(&members), |m| encode_member(codec, m))
 }
 
-/// Each of `members` compressed, `workers` of them at once, put together in order.
-fn side_by_side(codec: Codec, members: &[&[u8]], workers: usize) -> Option<Vec<u8>> {
-    let done: Vec<OnceLock<Vec<u8>>> = members.iter().map(|_| OnceLock::new()).collect();
+/// Each of `members` compressed (`encode`), `workers` of them at once, put together in order; the error
+/// of the first that failed.
+fn side_by_side(
+    members: &[&[u8]],
+    workers: usize,
+    encode: impl Fn(&[u8]) -> io::Result<Vec<u8>> + Sync,
+) -> io::Result<Vec<u8>> {
+    let done: Vec<OnceLock<io::Result<Vec<u8>>>> =
+        members.iter().map(|_| OnceLock::new()).collect();
     let next = AtomicUsize::new(0);
     let work = || {
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
-            let Some(bytes) = members.get(i).and_then(|m| encode_member(codec, m)) else {
-                return; // no member is left, or none can be compressed
+            let Some(bytes) = members.get(i).map(|m| encode(m)) else {
+                return; // no member is left
             };
+            if bytes.is_err() {
+                next.store(members.len(), Ordering::Relaxed); // the rest would be for nothing
+            }
             let _ = done[i].set(bytes);
         }
     };
@@ -911,11 +997,15 @@ fn side_by_side(codec: Codec, members: &[&[u8]], workers: usize) -> Option<Vec<u
         }
         work();
     });
-    let mut out = Vec::with_capacity(done.iter().filter_map(OnceLock::get).map(Vec::len).sum());
-    for bytes in done {
-        out.extend(bytes.into_inner()?);
-    }
-    Some(out)
+    // (one that was left is behind one that failed)
+    let done: Vec<Vec<u8>> = done
+        .into_iter()
+        .map_while(OnceLock::into_inner)
+        .collect::<io::Result<_>>()?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(done.iter().map(Vec::len).sum())?;
+    done.into_iter().for_each(|bytes| out.extend(bytes));
+    Ok(out)
 }
 
 /// How many of `members` are compressed at once: one on each core, but at most one for each eight times
@@ -926,7 +1016,7 @@ fn side_by_side(codec: Codec, members: &[&[u8]], workers: usize) -> Option<Vec<u
 /// 8 MiB of text 1087 for 100 in members of 8 MiB (517; 333); with one for each eight members 802 for
 /// 50 in short rows and six rows of 8 MiB (448; 307). One alone where the address space is limited
 /// (`ulimit -v`, as some batch systems set it): each thread takes 64 MiB of it for itself in glibc, so
-/// an encoder would find no room (a `.bz2` of 100 MiB and 1.5 GB: aborted).
+/// an encoder would find no room (a `.bz2` of 100 MiB and 1.5 GB: it failed).
 fn workers(members: &[&[u8]]) -> usize {
     let sizes = members.iter().map(|m| m.len());
     let longest = sizes.clone().max().unwrap_or(0).max(1 << 20);
@@ -949,6 +1039,11 @@ fn workers(members: &[&[u8]]) -> usize {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// [`super::decode_alone`], with memory for it.
+    fn decode_alone(codec: Codec, data: &[u8]) -> Alone {
+        super::decode_alone(codec, data).unwrap()
+    }
 
     /// How the member at the start of some bytes decoded (§16.6 rule 1).
     #[derive(Debug, PartialEq, Eq)]
@@ -1611,10 +1706,52 @@ mod tests {
                 .iter()
                 .flat_map(|m| encode_member(codec, m).unwrap())
                 .collect();
-            assert!(
-                side_by_side(codec, &members, 8).unwrap() == alone,
-                "{codec:?}"
-            );
+            let all = side_by_side(&members, 8, |m| encode_member(codec, m));
+            assert!(all.unwrap() == alone, "{codec:?}");
+        }
+    }
+
+    #[test]
+    fn a_member_that_cannot_be_compressed_fails_them_all_with_its_error() {
+        // One thread finds no memory, whichever it is, and the others are done with theirs, or never begin.
+        let pieces: Vec<String> = (0..80).map(|i| format!("k{i}\n")).collect();
+        let members: Vec<&[u8]> = pieces.iter().map(String::as_bytes).collect();
+        for workers in [1, 8] {
+            for bad in [0, 40, 79] {
+                let all = side_by_side(&members, workers, |m| match m == members[bad] {
+                    true => Err(io::ErrorKind::OutOfMemory.into()),
+                    false => encode_member(Codec::Gzip, m),
+                });
+                assert_eq!(all.unwrap_err().to_string(), "out of memory", "{bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_member_s_bytes_are_those_the_codec_crates_own_encoders_make() {
+        // As up to 0.2.11, where these made them: others would have the first scrub after an upgrade write
+        // every store anew. (A `.bz2` block of level 6 holds 599,981 bytes of such text.)
+        let text = noise(40_000);
+        for codec in codecs().into_iter().filter(|&c| c != Codec::Gzip) {
+            for n in [0, 1, 5_000, 599_980, 599_981, 599_982, text.len()] {
+                #[allow(unused_mut)]
+                let mut theirs = fixture(codec, &text[..n]);
+                #[cfg(feature = "xz")]
+                if codec == Codec::Xz {
+                    use liblzma::stream::{Check, Filters, LzmaOptions, Stream};
+                    let mut options = LzmaOptions::new_preset(6).unwrap();
+                    options.dict_size(n.max(4096) as u32);
+                    let mut filters = Filters::new();
+                    let stream = Stream::new_stream_encoder(filters.lzma2(&options), Check::Crc64);
+                    let mut e = liblzma::write::XzEncoder::new_stream(Vec::new(), stream.unwrap());
+                    e.write_all(&text[..n]).unwrap();
+                    theirs = e.finish().unwrap();
+                }
+                assert!(
+                    encode_member(codec, &text[..n]).unwrap() == theirs,
+                    "{codec:?}, {n} bytes"
+                );
+            }
         }
     }
 

@@ -11,7 +11,8 @@ use std::sync::Arc;
 pub enum Error {
     /// The store has no part (§20.2.2).
     Missing(PathBuf),
-    /// Reading or writing a file failed.
+    /// Reading or writing a file failed; of kind `OutOfMemory` where the codec of a compressed part got no
+    /// memory, which says nothing of what the part holds.
     Io { path: PathBuf, source: io::Error },
     /// A part is compressed with a codec this build does not include (§16.5).
     UnsupportedCodec { path: PathBuf, codec: &'static str },

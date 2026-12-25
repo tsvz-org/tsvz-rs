@@ -138,6 +138,18 @@ share a store: their file locks exclude each other. Where the specification leav
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
 
+## Upgrading to 0.2.12 from 0.2.11
+
+Stores, the handler protocol and the library's documented API need nothing. Restart a running `tsvz serve`
+after upgrading.
+
+- **Where there is no memory to read or write a compressed store (a tight `ulimit -v`), a command fails with `out of
+  memory`, exit 1, and leaves the store as it is;** `tsvz serve` answers so and goes on, and the library's `Store::open`
+  returns that error. A `get` or `read` first prints the rows it could read. 0.2.11 ended the program (`Aborted`,
+  exit 134) or took a healthy `.bz2` or `.zst` store for damaged: `len` said 0, and a `scrub` could leave a `.zst` one
+  without its rows, with exit 0. Where there is no memory for the rows themselves, the program still ends, and the
+  store is as it was.
+
 ## Upgrading to 0.2.11 from 0.2.10
 
 Stores, the handler protocol and the library's documented API need nothing. Restart a running `tsvz serve`

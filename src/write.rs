@@ -259,7 +259,7 @@ fn stored<'t>(
         .max(1);
     codec::encode_members(codec, &text, size)
         .map(Cow::Owned)
-        .ok_or_else(|| unsupported(part))
+        .map_err(|e| Error::io(&part.path, e))
 }
 
 /// What [`Writer::append_decided`] asks once the part is locked, by this lock; again at each turn, where

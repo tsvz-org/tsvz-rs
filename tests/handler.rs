@@ -1640,6 +1640,64 @@ fn a_stop_after_an_acknowledged_write_was_lost_fails_and_so_does_serve() {
     assert!(served.stderr().contains("were lost"), "{}", served.stderr());
 }
 
+#[cfg(all(target_os = "linux", feature = "xz"))]
+#[test]
+fn a_handler_without_memory_for_a_member_fails_the_read_and_goes_on() {
+    // Another program appends a member whose decoder asks for 64 MiB (`xz -9`) where the handler may take 32
+    // more: 0.2.11 ended there, and before that the member counted as damaged, which a scrub leaves out.
+    let mut options = liblzma::stream::LzmaOptions::new_preset(1).unwrap();
+    options.dict_size(64 << 20);
+    let mut filters = liblzma::stream::Filters::new();
+    filters.lzma2(&options);
+    let check = liblzma::stream::Check::Crc64;
+    let stream = liblzma::stream::Stream::new_stream_encoder(&filters, check).unwrap();
+    let mut large = liblzma::write::XzEncoder::new_stream(Vec::new(), stream);
+    large.write_all(b"large\t1\n").unwrap();
+    let small = tsvz::codec::encode_member(tsvz::Codec::Xz, b"a\t1\n").unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let s = dir.path().join("s.tsvz.xz");
+    fs::write(&s, &small).unwrap();
+    let mut served = Served::start(&s, &[]);
+    assert_eq!(ask(&s, "get\ta").lines, ["a\t1"]);
+    let pid = served.child.id();
+    let limit = |bytes: u64| {
+        let limit = libc::rlimit {
+            rlim_cur: bytes,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: it only reads `limit`, and sets the limit of the child, which is still ours to reap.
+        let set =
+            unsafe { libc::prlimit(pid as i32, libc::RLIMIT_AS, &limit, std::ptr::null_mut()) };
+        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+    };
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let size = status.lines().find_map(|l| l.strip_prefix("VmSize:"));
+    let kib: u64 = size
+        .unwrap()
+        .trim()
+        .trim_end_matches(" kB")
+        .parse()
+        .unwrap();
+    limit((kib + (32 << 10)) << 10);
+    fs::write(&s, [small, large.finish().unwrap()].concat()).unwrap();
+    let part = fs::read(&s).unwrap();
+    for _ in 0..2 {
+        let read = ask(&s, "len");
+        assert_eq!((read.status, &read.lines[..]), (1, &["1".into()][..]));
+        let said = read.diagnostics.concat();
+        assert!(said.contains("out of memory"), "{read:?}");
+    }
+    let scrub = ask(&s, "scrub");
+    assert_eq!((scrub.status, scrub.message.as_str()), (1, "out of memory"));
+    assert!(fs::read(&s).unwrap() == part, "the scrub left it alone");
+    assert_eq!(ask(&s, "--x-written\tset\tb\t2").status, 0);
+    limit(libc::RLIM_INFINITY);
+    assert_eq!(ask(&s, "keys").lines, ["a", "large", "b"]);
+    assert_eq!(ask(&s, "stop").status, 0);
+    assert_eq!(served.wait(), 0, "{}", served.stderr());
+}
+
 #[test]
 fn a_stale_pointer_is_taken_over() {
     let dir = tempfile::tempdir().unwrap();
