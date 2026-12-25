@@ -643,6 +643,13 @@ impl Feed<'_> {
     }
 }
 
+/// Whether `e` says that a part that was listed is gone since: another program renamed or removed it. (A
+/// link that leads nowhere is still there.)
+fn gone(e: &Error) -> bool {
+    matches!(e, Error::Io { path, source } if source.kind() == std::io::ErrorKind::NotFound
+        && std::fs::symlink_metadata(path).is_err())
+}
+
 /// Whether `file` begins with the `len` bytes that `known` was taken of.
 fn begins_with(file: &File, len: u64, known: &Known) -> std::io::Result<bool> {
     #[cfg(test)]
@@ -683,6 +690,8 @@ pub struct Store {
     /// read may be torn; or a part could not be read for a reason that may pass ([`Store::skip`]).
     /// The next look reads the store again.
     torn: bool,
+    /// A part that was listed was gone when it was to be read: the store is read again.
+    vanished: bool,
     /// The last part (plain), kept open to follow what is appended to it: no other file takes its
     /// inode meanwhile.
     last: Option<File>,
@@ -740,7 +749,8 @@ impl Store {
     }
 
     /// Readers take no lock, and an earlier part may be rewritten in place while it is read (a
-    /// scrub, §19.8): a read that finds one changed afterwards reads the store again, up to
+    /// scrub, §19.8), or a listed one be renamed or removed before it is opened (a rotation, §19.5): a
+    /// read that finds one changed so reads the store again, up to
     /// [`READS`] times, then is taken as torn ([`Store::incomplete`]).
     /// What was learnt of the directory (`dirs`) is kept from one read to the next.
     fn open_limited(
@@ -749,36 +759,42 @@ impl Store {
         limit: Option<usize>,
         dirs: parts::DirTrust,
     ) -> Result<Store, Error> {
-        let mut store = Store::open_once(path, options.clone(), limit, dirs)?;
-        for _ in 1..READS {
-            if store.earlier_parts_kept() {
+        let (mut dirs, mut left) = (dirs, READS);
+        let mut store = loop {
+            left -= 1;
+            let store = match Store::open_once(path, options.clone(), limit, dirs) {
+                Err(e) if left > 0 && gone(&e) => continue,
+                store => store?,
+            };
+            if store.parts_kept() {
                 return Ok(store);
             }
-            store = Store::open_once(path, options.clone(), limit, store.dirs)?;
-        }
-        if !store.earlier_parts_kept() {
-            store.torn = true;
-            if let Some(w) = &store.options.warnings {
-                w(&Warning {
-                    part: store.path.clone(),
-                    offset: None,
-                    message: format!(
-                        "the parts before the last kept changing while they were read ({READS} reads); the read may be torn"
-                    ),
-                });
+            if left == 0 {
+                break store;
             }
+            dirs = store.dirs;
+        };
+        store.torn = true;
+        if let Some(w) = &store.options.warnings {
+            w(&Warning {
+                part: store.path.clone(),
+                offset: None,
+                message: format!(
+                    "the parts before the last kept changing while they were read ({READS} reads); the read may be torn"
+                ),
+            });
         }
         Ok(store)
     }
 
-    /// Whether every part but the last is as it was when it was opened.
-    fn earlier_parts_kept(&self) -> bool {
+    /// Whether every part but the last is as it was when it was opened, and none was gone by then.
+    fn parts_kept(&self) -> bool {
         #[cfg(test)]
         if TORN.with(|t| t.replace(t.get().saturating_sub(1))) > 0 {
             return false;
         }
         let earlier = self.parts.len().saturating_sub(1);
-        (0..earlier).all(|i| self.look(i).1)
+        !self.vanished && (0..earlier).all(|i| self.look(i).1)
     }
 
     /// Part `i` as it is now, None where it cannot be looked at (a link that leads nowhere, a directory
@@ -850,6 +866,7 @@ impl Store {
                 limit,
                 follow: Follow::default(),
                 torn: false,
+                vanished: false,
                 last: None,
                 dirs,
                 start: 0,
@@ -1052,9 +1069,14 @@ impl Store {
     /// Record part `i` as skipped: it could not be read (§21.8.5). The replay goes on with the
     /// next part from the state it had reached.
     fn skip(&mut self, i: usize, part: &parts::Part, e: &Error) {
+        self.unreadable.push(part.path.clone());
         if self.follow.stamps.len() == i {
             let meta = std::fs::metadata(&part.path).ok();
             self.follow.stamps.push(meta.map(|m| Stamp::of(&m)));
+        }
+        if gone(e) {
+            self.vanished = true;
+            return;
         }
         let reason = match e {
             Error::Io { source, .. } => {
@@ -1080,7 +1102,6 @@ impl Store {
                 ),
             });
         }
-        self.unreadable.push(part.path.clone());
     }
 
     pub fn path(&self) -> &Path {
@@ -1879,6 +1900,37 @@ mod tests {
             assert!(!s.incomplete(), "{to}");
             for _ in 0..2 {
                 assert_eq!(s.refresh().unwrap(), Refreshed::Unchanged, "{to}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_that_a_rotation_takes_away_once_it_was_listed_has_the_store_read_again() {
+        // Another program's scrub renames or removes a part between the listing and the read of it: a
+        // library's read failed (`No such file or directory`), and the command's said that it was
+        // incomplete on the way. (The read of part 0 warns, and that program comes in then.)
+        for (gone, left) in [("s.tsvz.1", &["a", "c"][..]), ("s.tsvz.2", &["a", "b"])] {
+            for skip_unreadable in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let p = write(dir.path(), "s.tsvz", b"a\t\xff\n");
+                write(dir.path(), "s.tsvz.1", b"b\t2\n");
+                write(dir.path(), "s.tsvz.2", b"c\t3\n");
+                let gone = dir.path().join(gone);
+                let said = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let log = said.clone();
+                let options = Options {
+                    skip_unreadable,
+                    warnings: Some(Arc::new(move |w: &crate::Warning| {
+                        log.lock().unwrap().push(w.message.clone());
+                        let _ = fs::rename(&gone, gone.with_extension("x"));
+                    })),
+                    ..Options::default()
+                };
+                let s = Store::open(&p, options).unwrap();
+                assert_eq!(keys(&s), left);
+                assert!(!s.incomplete());
+                let said = said.lock().unwrap();
+                assert!(!said.iter().any(|m| m.contains("incomplete")), "{said:?}");
             }
         }
     }
@@ -2852,7 +2904,7 @@ mod tests {
             assert!(s.incomplete());
             // No change of the file: a read of the store is not made three times for it, nor does a
             // handler's `set` read the store (each took a second for a part that stayed unreadable).
-            assert!(s.earlier_parts_kept(), "{errno}");
+            assert!(s.parts_kept(), "{errno}");
             assert_eq!(s.refresh().unwrap(), then, "{errno}");
             assert_eq!(s.incomplete(), then == Refreshed::Unchanged, "{errno}");
         }

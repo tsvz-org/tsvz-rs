@@ -667,7 +667,9 @@ impl Engine {
     fn write(&self, req: &Request, bulk: Option<&[String]>) -> Response {
         let delete = req.op == "delete";
         let records: Vec<Record> = if req.bulk() {
-            let mut input = String::new();
+            // (an empty line first: a byte-order mark that begins the input is a file's, and is left out;
+            // one that begins the first key here is the key's own)
+            let mut input = String::from("\n");
             for line in bulk.unwrap_or_default() {
                 input.push_str(line);
                 input.push('\n');

@@ -30,19 +30,25 @@ impl Served {
     /// [`Served::start`] with these environment variables too. Its socket's directory is made
     /// beside the store, where the test's own clean-up takes one that a killed handler left.
     fn start_with(store: &Path, extra: &[&str], env: &[(&str, &Path)]) -> Served {
+        Served::start_as(store, |serve| {
+            serve.args(extra).envs(env.iter().copied());
+        })
+    }
+
+    /// [`Served::start`], the command changed by `more`.
+    fn start_as(store: &Path, more: impl FnOnce(&mut Command)) -> Served {
         let stderr = store.with_extension("serve-stderr");
-        let child = tsvz()
+        let mut serve = tsvz();
+        serve
             .arg("serve")
             .arg(store)
-            .args(extra)
             .env_remove("XDG_RUNTIME_DIR")
             .env("TMPDIR", store.parent().unwrap())
-            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(fs::File::create(&stderr).unwrap())
-            .spawn()
-            .unwrap();
+            .stderr(fs::File::create(&stderr).unwrap());
+        more(&mut serve);
+        let child = serve.spawn().unwrap();
         let mut served = Served { child, stderr };
         let deadline = Instant::now() + Duration::from_secs(10);
         while connect(store).is_none() {
@@ -1865,6 +1871,89 @@ fn the_rust_client_speaks_to_a_handler() {
     c.stop().unwrap();
     assert_eq!(served.wait(), 0);
     assert!(matches!(Client::connect(&s), Err(Error::NoHandler(_))));
+}
+
+#[test]
+fn a_client_may_delete_and_set_the_key_that_stands_for_standard_input() {
+    // `delete -` in the protocol means that record lines follow: the handler waited for them, the client
+    // for its answer.
+    use tsvz::Record;
+    use tsvz::handler::Client;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "-\t1\na\t2\n");
+    let _served = Served::start(&s, &[]);
+    let connect = || {
+        let c = Client::connect(&s).unwrap();
+        c.timeout(Some(Duration::from_secs(10)))
+    };
+    let mut c = connect();
+    c.delete(&["-"]).unwrap();
+    assert_eq!(c.keys().unwrap(), ["a"]);
+    let row = Record::Data {
+        key: "-".into(),
+        values: vec!["3".into()],
+    };
+    c.set(&[row]).unwrap();
+    assert_eq!(c.keys().unwrap(), ["a", "-"]);
+    c.set(&[Record::Tombstone { key: "-".into() }]).unwrap();
+    assert_eq!(c.keys().unwrap(), ["a"]);
+    assert_eq!(c.request(&["delete", "-"], None).unwrap().status, 0);
+    assert_eq!(c.request(&["delete", "a"], None).unwrap().status, 0);
+    assert_eq!(c.len().unwrap(), 0);
+}
+
+#[test]
+fn a_byte_order_mark_that_begins_the_first_key_of_several_is_kept() {
+    // The records of a request are no file: the handler took the mark off the first of them.
+    use tsvz::Record;
+    use tsvz::handler::Client;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "a\t1\n");
+    let _served = Served::start(&s, &[]);
+    let mut c = Client::connect(&s).unwrap();
+    let row = |key: &str| Record::Data {
+        key: key.into(),
+        values: vec!["v".into()],
+    };
+    c.set(&[row("\u{feff}id"), row("\u{feff}b")]).unwrap();
+    assert_eq!(c.keys().unwrap(), ["a", "\u{feff}id", "\u{feff}b"]);
+}
+
+/// `command` with at most `soft` files open, which it may raise to `hard`.
+fn few_files(command: &mut Command, soft: u64, hard: u64) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    let limit = libc::rlimit {
+        rlim_cur: soft as libc::rlim_t,
+        rlim_max: hard as libc::rlim_t,
+    };
+    // SAFETY: the closure runs in the forked child, before exec, and calls only setrlimit.
+    unsafe {
+        command.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        })
+    }
+}
+
+#[test]
+fn a_client_costs_the_handler_one_descriptor_and_it_opens_as_many_as_it_may() {
+    // Three each: at 1,024 about the 340th client was closed unread, and its `set` exited 1 after 30 s.
+    // And the limit in force is only where it starts: it may raise it to the hard one.
+    for (soft, hard, clients) in [(64, 64, 40), (32, 256, 200)] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), "a\t1\n");
+        let _served = Served::start_as(&s, |serve| {
+            few_files(serve, soft, hard);
+        });
+        let mut open: Vec<UnixStream> = (0..clients).map(|_| connect(&s).unwrap()).collect();
+        let started = Instant::now();
+        let set = run(dir.path(), &["set", s.to_str().unwrap(), "b", "2"], b"");
+        assert!(set.status.success(), "{clients}: {}", text(&set.stderr));
+        assert!(started.elapsed() < Duration::from_secs(20), "{clients}");
+        for conn in [0, clients - 1] {
+            assert_eq!(send(&mut open[conn], b"get\tb\n").lines, ["b\t2"]);
+        }
+    }
 }
 
 #[test]
