@@ -979,11 +979,13 @@ fn side_by_side(
     let work = || {
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
-            let Some(bytes) = members.get(i).map(|m| encode(m)) else {
+            let Some(mut bytes) = members.get(i).map(|m| encode(m)) else {
                 return; // no member is left
             };
-            if bytes.is_err() {
-                next.store(members.len(), Ordering::Relaxed); // the rest would be for nothing
+            match &mut bytes {
+                // Room for the largest that its bytes could be would stay taken until the last is done.
+                Ok(bytes) => bytes.shrink_to_fit(),
+                Err(_) => next.store(members.len(), Ordering::Relaxed), // the rest would be for nothing
             }
             let _ = done[i].set(bytes);
         }
