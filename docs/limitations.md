@@ -89,6 +89,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: 0.2.14.
 - Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
 
+### A loose `scrub` does not follow the strict library reads of TSVZ.py 5.4 and older
+- Kind: deferred
+- What the operator sees: a program that reads a loose file with such a read (`readTSV`, `readTabularFile`: strict unless told otherwise) can
+  lose a key at a `scrub`: with the lines `x<TAB>0`, `b<TAB>1`, `a<TAB>1`, `a<TAB>1<TAB>`, the key `a` is gone for it afterwards. Of
+  40,000 random files of up to 7 lines, 1,125 read otherwise for 3.39 and for 5.4 after a scrub; none did for 5.5 or 5.28, nor in a
+  read that is not strict.
+- The way out: read with TSVZ.py 5.5 or newer.
+- Why: such a read leaves out a row that is not as wide as its file; the scrub keeps the rows that the reads of 5.5 and newer take.
+- Revisit when: 0.2.14.
+- Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
+
 ### Where neither file lock exists, a multi-threaded process can lose its write lock for a moment
 - Kind: known limitation
 - What the operator sees: tsvz-rs takes TSVZ.py's write lock, an open file description lock on Linux and `flock` on
@@ -209,7 +220,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   other writers append to the old one. TSVZ.py has the same limit.
 - Revisit when: somebody's store is cut this way, or the specification gets a mark that says a part is being rewritten.
 - Approved: chief's decision C1131, 2026-12-23, not the user's words. To undo, the user says: "a read must fail when a
-  scrub was cut".
+  scrub was cut". Widened: chief is asked (2026-12-25).
 
 ### A `scrub` or `clear` beside a program whose writes no lock holds back can give up, or lose a row
 - Kind: known limitation
@@ -222,7 +233,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - The way out: write with `tsvz set` or `append`; on such a mount, or with `>>`, stop the writers for the scrub.
 - Why: a rewrite in place cannot hold back an append that takes no lock.
 - Revisit when: somebody's nightly `scrub` fails this way, or loses a row.
-- Approved: chief's decision C1252, 2026-12-24, not the user's words. To undo, the user says: "no entry for it".
+- Approved: chief's decision C1252, 2026-12-24, not the user's words. To undo, the user says: "no entry for it". Widened:
+  chief is asked (2026-12-25).
 
 ### A `.zst` part whose damaged header asks for a large window ends a read where there is not that much memory
 - Kind: known limitation
@@ -251,3 +263,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: someone reads a loose file that way.
 - Approved: chief's decisions C250 and C251, 2026-11-25 (not the user's words; the user may reverse them: "leave the
   one-column-header reader an open finding", "leave the strict-reader scrub cases open findings").
+
+### tsvz-rs cannot use a store whose path is not UTF-8
+- Kind: known limitation
+- What the operator sees: where the name of a file or folder in the path of a store, as it is given, is not UTF-8, every `tsvz` command
+  exits 2 (`an argument is not valid UTF-8`) and writes nothing, and the library returns `Error::BadPath`. TSVZ.py opens such a store.
+- The way out: use TSVZ.py, or rename. Where only the name of a folder is not UTF-8, run `tsvz` from inside it, with a path that does
+  not name it.
+- Why: paths are text throughout.
+- Revisit when: someone has such a path.
+- Approved: chief's decision C1361, 2026-12-25, not the user's words. To undo, the user says: "tsvz-rs must open a store whatever
+  bytes its path has".
