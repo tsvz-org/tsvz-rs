@@ -152,6 +152,15 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1131, 2026-12-23, not the user's words. To undo, the user says: "a read must fail when a
   scrub was cut".
 
+### An `.xz` encoder that gets no memory is reported as `this tsvz cannot read xz parts`
+- Kind: deferred
+- What the operator sees: where the machine has no memory left to give, a `scrub` or a large write of an `.xz` store ends with
+  `this tsvz cannot read xz parts`, exit 1, though it can. The store is as it was. 0.2.10 and before do the same.
+- The way out: give it more memory, or run it when more is free.
+- Why: a member that could not be compressed and a codec that this build does not have come out as the same answer.
+- Revisit when: 0.2.12.
+- Noted: 2026-12-24, found by the review of 0.2.11 (read, not run); a deferral, not asked.
+
 ### A `scrub` or `clear` beside a program whose writes no lock holds back can give up, or lose a row
 - Kind: known limitation
 - What the operator sees: no lock holds back a program that takes none (`>>`), nor, on a cifs (SMB) mount of a Linux client before 7.0,
