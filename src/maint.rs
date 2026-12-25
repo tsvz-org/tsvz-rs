@@ -270,7 +270,10 @@ fn open_to_rewrite(path: &Path) -> Result<File, Error> {
 /// Ok(Some(false)): it already held these bytes. With `damaged`, the part's old bytes are first
 /// copied to a `.damaged-` backup ([`copy_damaged`]), under the same lock, just before the rewrite,
 /// once the part is the one read and holds other bytes, and the backup's path is put there for the caller to tell
-/// ([`tell_kept`]) once the lock is let go.
+/// ([`tell_kept`]) once the lock is let go. `rows_of`: the parts whose rows `raw` holds, where there are
+/// several. The part is made no more open than any of them ([`narrow`]), under the lock too: two scrubs at
+/// once would each undo the other's narrowing, over its rows. It is as open as before again only where it
+/// surely holds its old bytes.
 fn rewrite(
     path: &Path,
     raw: &[u8],
@@ -278,6 +281,7 @@ fn rewrite(
     held: Option<lock::Guard<'_>>,
     recovery: Option<&Path>,
     damaged: Option<&mut Option<PathBuf>>,
+    rows_of: &[parts::Part],
 ) -> Result<Option<bool>, Error> {
     let io = |e: io::Error| Error::io(path, e);
     let opened;
@@ -298,25 +302,36 @@ fn rewrite(
     if old.len() as u64 != expect.size {
         return Ok(None); // another host's append, which its look at the file did not show
     }
+    let narrowed = narrow(file, path, rows_of)?;
     if old[..] == raw[..] {
         return Ok(Some(false));
     }
-    if let Some(kept) = damaged {
-        let part = file.metadata().map_err(io)?;
-        *kept = Some(copy_damaged(path, &part, &mut &old[..])?);
-    }
-    if file.metadata().map_err(io)?.len() != expect.size {
-        return Ok(None); // (a longer content would go over what a program without the lock appended)
-    }
-    // Reserve the space first (§19.8), so a full disk or a file-size limit refuses the rewrite
-    // before any byte changes.
-    if let Err(e) = reserve(file, raw.len() as u64) {
-        if raw.len() > old.len() {
-            let _ = file.set_len(expect.size); // (ext4 can leave it longer, by zeros, and find no room)
+    let written = (|| {
+        if let Some(kept) = damaged {
+            let part = file.metadata().map_err(io)?;
+            *kept = Some(copy_damaged(path, &part, &mut &old[..])?);
         }
-        return Err(io(e));
+        if file.metadata().map_err(io)?.len() != expect.size {
+            return Ok(false); // (a longer content would go over what a program without the lock appended)
+        }
+        // Reserve the space first (§19.8), so a full disk or a file-size limit refuses the rewrite
+        // before any byte changes.
+        if let Err(e) = reserve(file, raw.len() as u64) {
+            if raw.len() > old.len() {
+                let _ = file.set_len(expect.size); // (ext4 can leave it longer, by zeros, and find no room)
+            }
+            return Err(io(e));
+        }
+        overwrite(path, file, raw, &old, recovery)
+    })();
+    let holds_old = match &written {
+        Ok(written) => !written,
+        Err(e) => !is_damaged(e),
+    };
+    if let (Some(mode), true) = (narrowed, holds_old) {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
     }
-    Ok(overwrite(path, file, raw, &old, recovery)?.then_some(true))
+    Ok(written?.then_some(true))
 }
 
 /// Write `new` over `old`, which `file` (at `path`) holds, from offset 0, cut the file to it, and sync
@@ -349,7 +364,7 @@ fn overwrite(
         sync(file, File::sync_all)
     };
     match replace(path, new, old, recovery, put, |bytes| holds(file, bytes)) {
-        Err(e) if appended && !damaged(&e) => Ok(false),
+        Err(e) if appended && !is_damaged(&e) => Ok(false),
         replaced => replaced.map(|()| true),
     }
 }
@@ -402,7 +417,7 @@ impl std::fmt::Display for Damaged {
 impl std::error::Error for Damaged {}
 
 /// Whether `e` says a part was left damaged by a failed rewrite.
-fn damaged(e: &Error) -> bool {
+fn is_damaged(e: &Error) -> bool {
     matches!(e, Error::Io { source, .. } if source.get_ref().is_some_and(|r| r.is::<Damaged>()))
 }
 
@@ -754,7 +769,7 @@ fn io_path(e: &Error) -> Option<&Path> {
 /// Whether `e` says a file being read is not there (any more): never a rewrite that left a
 /// part damaged, whatever its kind.
 fn gone(e: &Error) -> bool {
-    matches!(e, Error::Io { source, .. } if source.kind() == io::ErrorKind::NotFound) && !damaged(e)
+    matches!(e, Error::Io { source, .. } if source.kind() == io::ErrorKind::NotFound) && !is_damaged(e)
 }
 
 /// The value of a read, or, when its file is gone (the parts changed), an early return of
@@ -1015,40 +1030,18 @@ fn attempt(
         drop_copy();
         return Ok(Step::Again(None)); // another process changed a part being compacted
     }
-    // Narrowed only now that the rows are about to go in, and put back if they do not.
-    let narrowed = if multi {
-        match narrow_mode(&target.path, prefix) {
-            Ok(old) => old,
-            Err(e) => {
-                drop_copy();
-                return if gone(&e) {
-                    Ok(Step::Again(Some(e)))
-                } else {
-                    Err(e)
-                };
-            }
-        }
-    } else {
-        None
-    };
-    let mut expect = before[before.len() - 1];
-    if narrowed.is_some() {
-        // That moved the change time; the rest is to be as it was.
-        expect.ctime = stamp(&target.path).map_or(expect.ctime, |now| now.ctime);
-    }
+    let expect = before[before.len() - 1];
     between();
     // The rows go now that the content holds them: what follows takes room for an encoder on each core
     // and for the old bytes.
     let (markers, stopped) = (s.markers().clone(), s.stopped().is_some());
     let recovered = damaged_before || s.damaged();
     drop(s);
+    let rows_of = if multi { prefix } else { &[] };
     let written = stored(&target.path, &content, target.codec, markers.member_size)
-        .and_then(|raw| rewrite(&target.path, &raw, expect, held, recovery.as_deref(), None));
-    if let (Some(old), true) = (narrowed, put_mode_back(&written)) {
-        let _ = std::fs::set_permissions(&target.path, std::fs::Permissions::from_mode(old));
-    }
+        .and_then(|raw| rewrite(&target.path, &raw, expect, held, recovery.as_deref(), None, rows_of));
     // The recovery copy goes, unless the part was left damaged: then it is all there is.
-    if !written.as_ref().is_err_and(damaged) {
+    if !written.as_ref().is_err_and(is_damaged) {
         drop_copy();
     }
     // Missing before a byte was written (a rewrite that damaged the part is never `gone`).
@@ -1389,16 +1382,6 @@ fn same_markers(a: &Markers, b: &Markers) -> bool {
     trim(a) == trim(b)
 }
 
-/// Whether a part narrowed for a rewrite gets its mode back: only when it surely holds its old
-/// bytes (nothing was written, or the old bytes went back), never when it may hold new rows.
-fn put_mode_back(written: &Result<Option<bool>, Error>) -> bool {
-    match written {
-        Ok(None) => true,
-        Ok(Some(_)) => false,
-        Err(e) => !damaged(e),
-    }
-}
-
 /// The keys live after any first ones of `others` (all of them read as `earlier`), in order:
 /// what a rotation cut short leaves before the compacted part, read from the start (rotate
 /// removes the newest first). None when the parts changed under the reads.
@@ -1595,20 +1578,23 @@ fn owners_checked(tmp: &Path) {
         .push((tmp.to_path_buf(), len));
 }
 
-/// Make `target` no more open than any of `prefix`, whose rows it is about to hold: the
+/// Make `file`, a part, no more open than any of `rows_of`, whose rows it is about to hold: the
 /// intersection of their modes, without group access unless they all share its group, except
 /// that its owner keeps reading and writing it. The mode before, when it changed.
-fn narrow_mode(target: &Path, prefix: &[parts::Part]) -> Result<Option<u32>, Error> {
+fn narrow(file: &File, path: &Path, rows_of: &[parts::Part]) -> Result<Option<u32>, Error> {
     use std::os::unix::fs::MetadataExt;
-    let metas = metas(prefix)?;
-    let own = std::fs::metadata(target).map_err(|e| Error::io(target, e))?;
+    if rows_of.is_empty() {
+        return Ok(None);
+    }
+    let io = |e: io::Error| Error::io(path, e);
+    let own = file.metadata().map_err(io)?;
     let old = own.mode() & 0o7777;
-    let mode = closed_mode(old, &metas, own.gid());
+    let mode = closed_mode(old, &metas(rows_of)?, own.gid());
     if mode == old {
         return Ok(None);
     }
-    std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode))
-        .map_err(|e| Error::io(target, e))?;
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
+        .map_err(io)?;
     Ok(Some(old))
 }
 
@@ -1804,7 +1790,7 @@ pub fn clear(store: &Path, options: &Options) -> Result<Outcome, Error> {
         };
         let part = &s.parts()[0];
         let raw = stored(&part.path, &content, part.codec, s.markers().member_size)?;
-        match rewrite(&part.path, &raw, before, held, None, None)? {
+        match rewrite(&part.path, &raw, before, held, None, None, &[])? {
             None => continue,
             Some(true) => return Ok(Outcome::Written),
             Some(false) => return Ok(Outcome::Unchanged),
@@ -1957,7 +1943,7 @@ pub(crate) fn take_out(
         let raw = stored(store, &content, codec, DEFAULT_MEMBER_SIZE)?;
         let mut kept = None;
         let damaged = s.damaged().then_some(&mut kept);
-        let written = rewrite(store, &raw, before, held, None, damaged);
+        let written = rewrite(store, &raw, before, held, None, damaged, &[]);
         if let Some(copy) = &kept {
             tell_kept(store, copy, options);
         }
@@ -2445,7 +2431,7 @@ mod tests {
         fs::write(&p, "a\t1\n").unwrap();
         let stale = Stamp::of(&fs::metadata(&p).unwrap());
         fs::write(&p, "a\t1\nb\t2\n").unwrap();
-        assert_eq!(rewrite(&p, b"x\n", stale, None, None, None).unwrap(), None);
+        assert_eq!(rewrite(&p, b"x\n", stale, None, None, None, &[]).unwrap(), None);
         assert_eq!(fs::read_to_string(&p).unwrap(), "a\t1\nb\t2\n");
     }
 
@@ -2466,7 +2452,7 @@ mod tests {
             let appends = comes.then(|| unlocked(&p, "b\t3\n"));
             WITHIN.with(|w| *w.borrow_mut() = appends);
             let read = stamp(&p).unwrap();
-            let got = rewrite(&p, new.as_bytes(), read, None, None, None).unwrap();
+            let got = rewrite(&p, new.as_bytes(), read, None, None, None, &[]).unwrap();
             assert_eq!(got, done, "{new:?}");
             assert_eq!(fs::read_to_string(&p).unwrap(), after);
         }
@@ -2497,7 +2483,7 @@ mod tests {
         let held = lock::lock(&holder).unwrap();
         let rewriting = {
             let p = p.clone();
-            std::thread::spawn(move || rewrite(&p, b"a\t2\n", before, None, None, None))
+            std::thread::spawn(move || rewrite(&p, b"a\t2\n", before, None, None, None, &[]))
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         while lock::waiters_on(&p) == 0 {
@@ -2961,7 +2947,7 @@ mod tests {
                 Damaged("the part is damaged".into()),
             ),
         );
-        assert!(damaged(&e) && !gone(&e));
+        assert!(is_damaged(&e) && !gone(&e));
     }
 
     #[test]
@@ -3206,24 +3192,53 @@ mod tests {
     }
 
     #[test]
-    fn a_narrowed_mode_is_put_back_only_over_the_old_bytes() {
-        // Widening again a part that a failed rewrite left holding new rows would show them.
-        let full = || io::Error::new(io::ErrorKind::StorageFull, "no space left");
-        let p = Path::new("s.tsvz");
-        let kept = replace(p, b"new", b"old", None, |b| {
-            if b == b"new" { Err(full()) } else { Ok(()) }
-        }, |_| false);
-        let lost = replace(p, b"new", b"old", None, |_| Err(full()), |_| false);
-        assert!(put_mode_back(&Ok(None)), "nothing written");
-        assert!(
-            put_mode_back(&kept.map(|()| Some(true))),
-            "the old bytes went back"
-        );
-        assert!(
-            !put_mode_back(&lost.map(|()| Some(true))),
-            "damaged: new rows may be there"
-        );
-        assert!(!put_mode_back(&Ok(Some(true))), "written");
+    fn a_part_narrowed_for_a_rewrite_is_widened_again_only_over_its_old_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // Part 0 is private; its row goes into part 1, which others may read. Another scrub of the store does
+        // the same while this one works, whose rewrite then comes too late: the part stays as narrow as the
+        // rows in it ask for.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        let one = dir.path().join("s.tsvz.1");
+        fs::write(&p, "secret\t1\n").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&one, "b\t2\n").unwrap();
+        fs::set_permissions(&one, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(dir.path().join("s.tsvz.2"), "c\t3\n").unwrap();
+        let q = p.clone();
+        let another = move || {
+            let rest = BETWEEN.with(|b| std::mem::take(&mut *b.borrow_mut()));
+            assert_eq!(scrub(&q, &opts()).unwrap(), Outcome::Written);
+            BETWEEN.with(|b| *b.borrow_mut() = rest);
+        };
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (at, tell) = (one.clone(), seen.clone());
+        let look = move || {
+            assert!(fs::read_to_string(&at).unwrap().contains("secret"));
+            tell.set(fs::metadata(&at).unwrap().permissions().mode() & 0o777);
+        };
+        let _late = meanwhile(vec![Box::new(|| {}), Box::new(another), Box::new(look)]);
+        scrub(&p, &opts()).unwrap();
+        assert_eq!(seen.get(), 0o600, "with the row of a private part in it");
+        assert_eq!(mode(&one), 0o600);
+        // A rewrite that comes to nothing leaves the part as open as it was: here a program without the lock
+        // appends to it in the middle.
+        let part = |path: &Path, ordinal: Option<&str>| parts::Part {
+            path: path.to_path_buf(),
+            ordinal: ordinal.map(str::to_string),
+            codec: None,
+        };
+        let rows_of = [part(&p, None), part(&one, Some("1"))];
+        for (appended, done, left) in [(true, None, 0o644), (false, Some(true), 0o600)] {
+            fs::write(&one, "b\t2\nb\t2\n").unwrap();
+            fs::set_permissions(&one, fs::Permissions::from_mode(0o644)).unwrap();
+            let appends = appended.then(|| unlocked(&one, "d\t4\n"));
+            WITHIN.with(|w| *w.borrow_mut() = appends);
+            let read = stamp(&one).unwrap();
+            let got = rewrite(&one, b"b\t2\n", read, None, None, None, &rows_of).unwrap();
+            assert_eq!((got, mode(&one)), (done, left));
+        }
     }
 
     #[test]
@@ -3396,12 +3411,12 @@ mod tests {
             [b"new".to_vec(), b"old".to_vec()],
             "the old bytes go back"
         );
-        assert!(!e.to_string().contains("damaged") && !damaged(&e), "{e}");
+        assert!(!e.to_string().contains("damaged") && !is_damaged(&e), "{e}");
         // Where the part holds the old bytes all the same (a full disk that copies on write took neither),
         // it is not.
         let fails = |_: &[u8]| Err(full());
         let e = replace(p, b"new", b"old", Some(copy), fails, |b| b == b"old").unwrap_err();
-        assert!(!damaged(&e) && !e.to_string().contains("damaged"), "{e}");
+        assert!(!is_damaged(&e) && !e.to_string().contains("damaged"), "{e}");
         let e = replace(p, b"new", b"old", Some(copy), fails, |_| false).unwrap_err();
         let text = e.to_string();
         assert!(
@@ -3410,7 +3425,7 @@ mod tests {
         );
         assert!(text.contains("s.tsvz.scrub-copy.tsvz"), "{text}");
         assert!(
-            damaged(&e),
+            is_damaged(&e),
             "scrub keeps the recovery copy of a damaged part"
         );
     }
