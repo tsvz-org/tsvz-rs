@@ -291,15 +291,21 @@ pub(crate) fn names(path: &Path, file: &File) -> bool {
     named.dev() == open.dev() && named.ino() == open.ino()
 }
 
-/// Sync `file` with `how` (`File::sync_data`, `File::sync_all`). Done, as TSVZ.py takes it, where it cannot
-/// be synced and what was written stands all the same: EINVAL and EROFS (a device, say), ENOTSUP and
-/// EOPNOTSUPP (some FUSE and network file systems). `how` asks macOS to have the disk write its own cache
-/// too, which a network mount can refuse: `fsync`, which does not, is then asked for before that is taken.
+/// Sync `file` with `how` (`File::sync_data`, `File::sync_all`). Done where it cannot be synced and what was
+/// written stands all the same: EINVAL (a device, say), ENOTSUP and EOPNOTSUPP (some FUSE and network file
+/// systems). Not EROFS, which TSVZ.py takes so too: a file system answers it that a disk error made read-only
+/// since the write (ext4, btrfs), and what was written is lost. `how` asks macOS to have the disk write its own
+/// cache too, which a network mount or a device can refuse (ENOTTY, ENODEV): `fsync`, which does not, is then
+/// asked for, and decides.
 pub(crate) fn sync(file: &File, how: fn(&File) -> io::Result<()>) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let cannot = |e: &io::Error| e.raw_os_error().is_some_and(|e| CANNOT_SYNC.contains(&e));
+    let refused = |e: &io::Error| {
+        cfg!(target_vendor = "apple")
+            && matches!(e.raw_os_error(), Some(libc::ENOTTY | libc::ENODEV))
+    };
     match how(file) {
-        Err(e) if cannot(&e) => {}
+        Err(e) if cannot(&e) || refused(&e) => {}
         result => return result,
     }
     // SAFETY: fsync only takes the descriptor, which `file` keeps open.
@@ -311,7 +317,7 @@ pub(crate) fn sync(file: &File, how: fn(&File) -> io::Result<()>) -> io::Result<
 }
 
 /// What a sync fails with where a file cannot be synced ([`sync`]).
-const CANNOT_SYNC: [i32; 4] = [libc::EINVAL, libc::EROFS, libc::ENOTSUP, libc::EOPNOTSUPP];
+const CANNOT_SYNC: [i32; 3] = [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP];
 
 fn stamp(file: &File) -> io::Result<parts::Stamp> {
     file.metadata().map(|m| parts::Stamp::of(&m))
@@ -1866,8 +1872,9 @@ mod tests {
 
     #[test]
     fn a_file_that_cannot_be_synced_takes_the_write_all_the_same() {
-        // As TSVZ.py takes it; any other error is one. A device has no sync: 0.2.12 answered `Invalid
-        // argument` for a write that was made.
+        // A device has no sync: 0.2.12 answered `Invalid argument` for a write that was made. Any other error
+        // is one, also what a file system answers that a disk error made read-only since the write: 0.2.12 said
+        // so, and the row may never reach the disk.
         let dir = tempfile::tempdir().unwrap();
         let file = File::create(dir.path().join("f")).unwrap();
         let fails = |errno| match errno {
@@ -1876,13 +1883,12 @@ mod tests {
             libc::ENOTSUP => sync(&file, |_| Err(io::Error::from_raw_os_error(libc::ENOTSUP))),
             _ => sync(&file, |_| Err(io::Error::from_raw_os_error(libc::EIO))),
         };
-        for errno in [libc::EINVAL, libc::EROFS, libc::ENOTSUP] {
+        for errno in [libc::EINVAL, libc::ENOTSUP] {
             fails(errno).unwrap();
         }
-        assert_eq!(
-            fails(libc::EIO).unwrap_err().raw_os_error(),
-            Some(libc::EIO)
-        );
+        for errno in [libc::EIO, libc::EROFS] {
+            assert_eq!(fails(errno).unwrap_err().raw_os_error(), Some(errno));
+        }
         sync(&file, File::sync_all).unwrap();
         let p = dir.path().join("s.tsvz");
         std::os::unix::fs::symlink("/dev/null", &p).unwrap();

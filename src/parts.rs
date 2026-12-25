@@ -37,11 +37,12 @@ impl Stamp {
         }
     }
 
-    /// Whether the file was written to in the last second, so that a program that goes on writing to it may well
-    /// overtake a read of it: one that writes less often than that does to one read in seven at most, of 100 MB
-    /// (0.15 s).
+    /// Whether the file was written to so lately that a program that goes on writing to it may well overtake a read
+    /// of it: in the last second, or, of a larger one, whose read takes longer, in the last second for each 100 MB
+    /// (which take 0.15 s). One that writes less often than that does to one read in seven at most.
     pub(crate) fn lately(&self) -> bool {
-        (0..1_000_000_000).contains(&(now_ns() - self.mtime))
+        let within = (i128::from(self.size) * 10).max(1_000_000_000);
+        (0..within).contains(&(now_ns() - self.mtime))
     }
 
     /// Whether the file was written so lately that it can be written again within the same tick of
@@ -667,6 +668,21 @@ mod tests {
             .iter()
             .map(|p| p.path.file_name().unwrap().to_str().unwrap().to_string())
             .collect()
+    }
+
+    #[test]
+    fn a_large_file_counts_as_written_to_lately_for_longer() {
+        // A `get` in 600 MB took twice as long now and then beside a program that appends every 1.5 s: it was made
+        // again, since nothing was there to compare.
+        let now = now_ns();
+        let written = |size, seconds: i128| Stamp {
+            ino: 1,
+            size,
+            mtime: now - seconds * 1_000_000_000,
+            ctime: now,
+        };
+        assert!(written(1, 0).lately() && !written(1, 2).lately());
+        assert!(written(1 << 30, 5).lately() && !written(1 << 30, 20).lately());
     }
 
     #[test]

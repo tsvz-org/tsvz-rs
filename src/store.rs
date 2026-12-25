@@ -697,7 +697,8 @@ pub struct Store {
     /// Read only the first this many parts (a prefix to snapshot, §19.2).
     limit: Option<usize>,
     pub(crate) follow: Follow,
-    /// An earlier part kept changing while the store was read (an in-place rewrite, §19.8), so the
+    /// A part kept changing while the store was read (an in-place rewrite, §19.8: an earlier one in any way, the
+    /// last by more than appends), so the
     /// read may be torn; or a part could not be read for a reason that may pass ([`Store::skip`]).
     /// The next look reads the store again.
     torn: bool,
@@ -2006,6 +2007,9 @@ mod tests {
                     let dir = tempfile::tempdir().unwrap();
                     let name = codec.map_or("s.tsvz", |_| "s.tsvz.gz");
                     let p = write(dir.path(), name, &bytes(&old));
+                    // (half a second ago: a coarse clock can give the rewrite the time of this write)
+                    let then = std::time::SystemTime::now() - std::time::Duration::from_millis(500);
+                    fs::File::open(&p).unwrap().set_modified(then).unwrap();
                     let (at, new) = (p.clone(), bytes(new));
                     let options = Options {
                         once,
@@ -3263,7 +3267,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let p = write(dir.path(), "s.tsvz", b"a\t1\n");
             let _late = parts::RunAhead::by(5); // (no look comes right after a write)
-            let at = p.clone();
+            let (at, calls) = (p.clone(), std::sync::atomic::AtomicU64::new(0));
             let options = Options {
                 // (called as the second piece is replayed)
                 warnings: Some(Arc::new(move |_| {
@@ -3271,9 +3275,11 @@ mod tests {
                         return append(&at, b"z\t1\n");
                     }
                     change(&at, 2, b"2");
-                    // (a coarse clock can give it the time of the write before)
+                    // (a time of its own at each call: a coarse clock can give it that of the write before)
+                    let n = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(n);
                     let f = fs::File::open(&at).unwrap();
-                    f.set_modified(std::time::UNIX_EPOCH).unwrap();
+                    f.set_modified(time).unwrap();
                 })),
                 ..Options::default()
             };

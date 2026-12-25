@@ -200,7 +200,7 @@ after upgrading.
   whole store. 0.2.11 ended the program (`Aborted`, exit 134) or took a healthy `.bz2` or `.zst` store for damaged:
   `len` counted too few rows, and a `scrub` could leave a `.zst` one without them, with exit 0. Where there is no memory
   for the rows themselves, or for the codec of a `.gz` store, the program still ends, and the store reads as before.
-  A `.zst` part whose header is damaged can ask for as much as 2 GiB, and ends a read so on a machine that has less
+  A `.zst` part whose header is damaged can ask for as much as 2 GiB: on a machine that has less, a read stops there
   ([docs/limitations.md](docs/limitations.md)).
 - **A `.zst` store with a window over 128 MiB (`zstd --long=28` and up, of a large file or a pipe) is read, as by TSVZ.py
   from 5.21 on,** and an `.xz` one with a dictionary of 1 GiB or more. They counted as damaged, however much memory

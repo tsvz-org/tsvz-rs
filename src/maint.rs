@@ -302,36 +302,48 @@ fn rewrite(
     if old.len() as u64 != expect.size {
         return Ok(None); // another host's append, which its look at the file did not show
     }
-    let narrowed = narrow(file, path, rows_of)?;
-    if old[..] == raw[..] {
-        return Ok(Some(false));
-    }
-    let written = (|| {
-        if let Some(kept) = damaged {
-            let part = file.metadata().map_err(io)?;
-            *kept = Some(copy_damaged(path, &part, &mut &old[..])?);
+    // From here on a Ctrl-C waits until the part is whole again, with the mode of the rows in it, and the copy that
+    // nobody needs then is gone.
+    uninterrupted(|| {
+        let narrowed = narrow(file, path, rows_of)?;
+        if old[..] == raw[..] {
+            return Ok(Some(false));
         }
-        if file.metadata().map_err(io)?.len() != expect.size {
-            return Ok(false); // (a longer content would go over what a program without the lock appended)
-        }
-        // Reserve the space first (§19.8), so a full disk or a file-size limit refuses the rewrite
-        // before any byte changes.
-        if let Err(e) = reserve(file, raw.len() as u64) {
-            if raw.len() > old.len() {
-                let _ = file.set_len(expect.size); // (ext4 can leave it longer, by zeros, and find no room)
+        let written = (|| {
+            if let Some(kept) = damaged {
+                let part = file.metadata().map_err(io)?;
+                *kept = Some(copy_damaged(path, &part, &mut &old[..])?);
             }
-            return Err(io(e));
+            if file.metadata().map_err(io)?.len() != expect.size {
+                return Ok(false); // (a longer content would go over what a program without the lock appended)
+            }
+            // Reserve the space first (§19.8), so a full disk or a file-size limit refuses the rewrite
+            // before any byte changes.
+            if let Err(e) = reserve(file, raw.len() as u64) {
+                if raw.len() > old.len() {
+                    let _ = file.set_len(expect.size); // (ext4 can leave it longer, by zeros, and find no room)
+                }
+                return Err(io(e));
+            }
+            overwrite(path, file, raw, &old, recovery)
+        })();
+        if let (Some(mode), true) = (narrowed, holds_old(&written)) {
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
         }
-        overwrite(path, file, raw, &old, recovery)
-    })();
-    let holds_old = match &written {
+        if let (Some(copy), false) = (recovery, written.as_ref().is_err_and(is_damaged)) {
+            let _ = std::fs::remove_file(copy);
+        }
+        Ok(written?.then_some(true))
+    })
+}
+
+/// Whether a part surely holds its old bytes, and none of the rows of others, after a rewrite that came to
+/// `written`.
+fn holds_old(written: &Result<bool, Error>) -> bool {
+    match written {
         Ok(written) => !written,
         Err(e) => !is_damaged(e),
-    };
-    if let (Some(mode), true) = (narrowed, holds_old) {
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
     }
-    Ok(written?.then_some(true))
 }
 
 /// Write `new` over `old`, which `file` (at `path`) holds, from offset 0, cut the file to it, and sync
@@ -346,6 +358,8 @@ fn overwrite(
     recovery: Option<&Path>,
 ) -> Result<bool, Error> {
     let mut appended = false;
+    // After a sync that failed the file reads as it was written, and the disk can hold any mix of both.
+    let unsynced = std::cell::Cell::new(false);
     let put = |bytes: &[u8]| {
         let mut f = file;
         f.seek(SeekFrom::Start(0))?;
@@ -361,18 +375,18 @@ fn overwrite(
         } else if bytes.len() < new.len() {
             file.set_len(bytes.len() as u64)?; // the old bytes, in a file that the new ones made longer
         }
-        sync(file, File::sync_all)
+        sync(file, File::sync_all).inspect_err(|_| unsynced.set(true))
     };
-    let holds = |bytes: &[u8]| holds(file, bytes);
-    match uninterrupted(|| replace(path, new, old, recovery, put, holds)) {
+    let holds = |bytes: &[u8]| !unsynced.get() && holds(file, bytes);
+    match replace(path, new, old, recovery, put, holds) {
         Err(e) if appended && !is_damaged(&e) => Ok(false),
         replaced => replaced.map(|()| true),
     }
 }
 
-/// `act`, for whose length Ctrl-C, SIGTERM and SIGHUP wait: one that came ends the program once the part holds
-/// its old bytes or its new ones, not a mix of them, which would read with rows missing. (A handler has
-/// them blocked all the time.)
+/// `act`, for whose length Ctrl-C, SIGTERM and SIGHUP wait: one that came ends the program after it. A part that
+/// is rewritten holds its old bytes or its new ones by then, not a mix of them, which would read with rows
+/// missing. (A handler has them blocked all the time.)
 fn uninterrupted<T>(act: impl FnOnce() -> T) -> T {
     // SAFETY: the sets are initialized by sigemptyset and pthread_sigmask before use, and the mask is this
     // thread's own.
@@ -572,7 +586,8 @@ fn copy_damaged(
     // The copy is readable by whoever could read the part, and writable by its owner only when
     // the part is: its read bits and owner write bit (`mode & 0o644`), never its setuid, setgid,
     // sticky or execute bits, nor write access for others (the umask still applies on top).
-    let mode = part.permissions().mode() & 0o644;
+    // Its group reads it where the part's group could ([`listed_group`]).
+    let mode = part.permissions().mode() & 0o644 & (0o604 | listed_group(path).unwrap_or(0o040));
     let first = PathBuf::from(format!("{}.damaged-{}", path.display(), local_timestamp()));
     let mut target = first.clone();
     let mut n = 0;
@@ -1191,6 +1206,9 @@ fn snapshot_part(
             Store::open_prefix(store, whole(options), prefix.len()),
             Snapshotted::Again
         );
+        if !read_parts(&every, prefix) {
+            return Ok(Snapshotted::Again(None)); // the parts changed under the read
+        }
         if let Some(why) = refused(&every, true) {
             return Ok(Snapshotted::Refused(why));
         }
@@ -1232,7 +1250,7 @@ fn snapshot_part(
         let _ = std::fs::remove_file(&tmp);
         return Ok(Snapshotted::Refused(kept_from(owner, &part, uid)));
     }
-    if let Err(e) = fill_snapshot(file, &tmp, &bytes, &metas) {
+    if let Err(e) = fill_snapshot(file, &tmp, &bytes, &metas, prefix) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
@@ -1326,6 +1344,42 @@ fn closed_mode(mode: u32, metas: &[std::fs::Metadata], gid: u32) -> u32 {
     (mode & 0o600) | shared
 }
 
+/// What the access control list of the file at `path` lets the file's own group do, as the group bits of a mode;
+/// None where it has none. With a list those bits of its mode are the most that anyone it names may do.
+fn listed_group(path: &Path) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut list = vec![0u8; 1 << 16]; // (no attribute is longer)
+        // SAFETY: getxattr reads the two names and writes at most the length given into `list`.
+        let n = unsafe {
+            let name = c"system.posix_acl_access".as_ptr();
+            libc::getxattr(path.as_ptr(), name, list.as_mut_ptr().cast(), list.len())
+        };
+        // (four bytes, then eight for each entry: whose it is, 4 for the group, and its rights, two bytes each)
+        let entries = list.get(4..usize::try_from(n).ok()?)?;
+        let group = entries.chunks_exact(8).find(|e| e[..2] == [4, 0])?;
+        Some((u32::from(group[2]) << 3) & 0o070)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// `mode`, as [`closed_mode`] gives it, for the file at `path` that holds the rows of `parts`: its group may do no
+/// more than the list of each part lets that part's group do. (A file with a list of its own keeps `mode`, whose
+/// group bits are not its group's then.)
+fn as_listed(mode: u32, path: &Path, parts: &[parts::Part]) -> u32 {
+    if listed_group(path).is_some() {
+        return mode;
+    }
+    let groups = parts.iter().filter_map(|p| listed_group(&p.path));
+    groups.fold(mode, |mode, group| mode & (!0o070 | group))
+}
+
 /// Make the new, empty file `path` (0600), owned like the part with `like` when this process
 /// may give it away: the file and its owner. A file it made is removed if it fails after.
 fn new_snapshot(path: &Path, like: &std::fs::Metadata) -> Result<(File, u32), Error> {
@@ -1348,21 +1402,21 @@ fn new_snapshot(path: &Path, like: &std::fs::Metadata) -> Result<(File, u32), Er
 }
 
 /// Write `bytes` to the new snapshot `file` (at `path`), give it a mode no more open than any
-/// of the parts with `metas` (its owner reads and writes it), and sync it.
+/// of `parts`, with `metas` (its owner reads and writes it), and sync it.
 fn fill_snapshot(
     mut file: File,
     path: &Path,
     bytes: &[u8],
     metas: &[std::fs::Metadata],
+    parts: &[parts::Part],
 ) -> Result<(), Error> {
     use std::os::unix::fs::MetadataExt;
     let io = |e: io::Error| Error::io(path, e);
     file.write_all(bytes).map_err(io)?;
     let gid = file.metadata().map_err(io)?.gid();
-    file.set_permissions(std::fs::Permissions::from_mode(closed_mode(
-        0o666, metas, gid,
-    )))
-    .map_err(io)?;
+    let mode = as_listed(closed_mode(0o666, metas, gid), path, parts);
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
+        .map_err(io)?;
     sync(&file, File::sync_all).map_err(io)
 }
 
@@ -1661,7 +1715,7 @@ fn narrow(file: &File, path: &Path, rows_of: &[parts::Part]) -> Result<Option<u3
     let io = |e: io::Error| Error::io(path, e);
     let own = file.metadata().map_err(io)?;
     let old = own.mode() & 0o7777;
-    let mode = closed_mode(old, &metas(rows_of)?, own.gid());
+    let mode = as_listed(closed_mode(old, &metas(rows_of)?, own.gid()), path, rows_of);
     if mode == old {
         return Ok(None);
     }
@@ -1692,7 +1746,7 @@ fn trimmed_rows(s: &Store) -> Vec<(String, Vec<String>)> {
 
 /// Apply `#_rotate_#` to parts whose rows another part now holds (§19.5): `rename` gives each
 /// the `.rotated` component, never replacing a file; `delete` removes them; `keep` leaves them, as
-/// `rename` leaves one whose new name another file has, with a warning (§19.5 allows both).
+/// `rename` leaves one whose new name another file has, and those before it, with a warning (§19.5 allows both).
 fn rotate(parts: &[parts::Part], action: &str, options: &Options) -> Result<(), Error> {
     // Newest first: cut short, it leaves the oldest parts, read from the start as written. A
     // part already gone was rotated by another scrub.
@@ -2012,8 +2066,8 @@ pub(crate) fn take_out(
             continue; // the file changed between the reads
         };
         between();
-        // A damaged file is backed up by the rewrite itself, under its lock, once: an attempt that
-        // loses its race to another writer makes no copy.
+        // A damaged file is backed up by the rewrite itself, under its lock: an attempt that finds the file
+        // changed makes no copy (one that a program without the lock overtakes later has made it).
         let raw = stored(store, &content, codec, DEFAULT_MEMBER_SIZE)?;
         let mut kept = None;
         let damaged = s.damaged().then_some(&mut kept);
@@ -2208,17 +2262,23 @@ mod tests {
     fn a_signal_waits_until_the_part_that_is_overwritten_is_whole() {
         // A Ctrl-C, or systemd's SIGTERM, in the middle of it ended the command there, and a store of
         // several parts read without a third of its rows, exit 0.
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         static CAME: AtomicBool = AtomicBool::new(false);
+        static FILES: AtomicUsize = AtomicUsize::new(0);
+        static AT: Mutex<Option<PathBuf>> = Mutex::new(None);
         extern "C" fn came(_: libc::c_int) {
             CAME.store(true, Ordering::SeqCst);
+            // (it comes as it is let through, in the middle of nothing)
+            let at = AT.lock().unwrap();
+            FILES.store(files(at.as_ref().unwrap()).len(), Ordering::SeqCst);
         }
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
         fs::write(&p, "a\t1\na\t2\n").unwrap();
+        *AT.lock().unwrap() = Some(dir.path().to_path_buf());
         let within = std::rc::Rc::new(std::cell::Cell::new(None));
         let seen = within.clone();
-        // SAFETY: the handler only sets a flag; the action before is put back.
+        // SAFETY: the handler comes where this thread holds nothing that it takes; the action before is put back.
         let old = unsafe {
             let mut act: libc::sigaction = std::mem::zeroed();
             let mut old: libc::sigaction = std::mem::zeroed();
@@ -2236,6 +2296,8 @@ mod tests {
         assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
         assert_eq!(within.get(), Some(false), "it came in the middle");
         assert!(CAME.load(Ordering::SeqCst), "it comes afterwards");
+        let left = FILES.load(Ordering::SeqCst);
+        assert_eq!(left, 1, "the copy of the new content is gone by then");
         // SAFETY: `old` is the action that was read above.
         unsafe { libc::sigaction(libc::SIGHUP, &old, std::ptr::null_mut()) };
     }
@@ -2778,9 +2840,9 @@ mod tests {
         delete_loose(p, options, &[key.to_string()])
     }
 
-    /// Queue what another process does at each step of the next scrub, clear or loose delete in this
-    /// thread, whose clock runs ahead while the guard lives: a file written a moment ago is read under the
-    /// lock from the start, and holds another process back.
+    /// Queue what another process does at each step of the next scrub, clear or loose delete in this thread.
+    /// While the guard lives, this thread's clock runs ahead, so that no file counts as written a moment ago:
+    /// such a one is read under the lock from the start, and an act that writes to it would wait for good.
     #[must_use]
     fn meanwhile(acts: Vec<Box<dyn FnOnce()>>) -> parts::RunAhead {
         BETWEEN.with(|b| *b.borrow_mut() = acts.into());
@@ -3623,6 +3685,59 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn a_part_and_its_copy_are_read_by_no_more_than_the_rows_were() {
+        // With an access control list the group bits of a file's mode are the most that anyone it names may do:
+        // here a user may read the parts, whose own group may not, or may.
+        use std::os::unix::ffi::OsStrExt;
+        let mode = |p: PathBuf| fs::metadata(p).unwrap().mode() & 0o777;
+        for (group, left) in [(0u8, 0o600), (4, 0o640)] {
+            let none = [0xff; 4];
+            let entry = |kind: u8, may: u8, id: [u8; 4]| [&[kind, 0, may, 0][..], &id].concat();
+            let user = entry(2, 4, 33u32.to_le_bytes());
+            let rest = [
+                entry(4, group, none),
+                entry(0x10, 4, none),
+                entry(0x20, 0, none),
+            ]
+            .concat();
+            let list = [vec![2, 0, 0, 0], entry(1, 6, none), user, rest].concat();
+            let listed = |p: &Path, bytes: &[u8]| {
+                fs::write(p, bytes).unwrap();
+                let path = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+                // SAFETY: setxattr reads the two names and the list, of the length given.
+                let set = unsafe {
+                    let name = c"system.posix_acl_access".as_ptr();
+                    libc::setxattr(path.as_ptr(), name, list.as_ptr().cast(), list.len(), 0)
+                };
+                set == 0
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz");
+            if !listed(&p, b"caf\xe9\t1\n") {
+                eprintln!("skipped: no access control lists here");
+                return;
+            }
+            scrub(&p, &opts()).unwrap();
+            let names = files(dir.path());
+            let copy = names.iter().find(|n| n.contains(".damaged-")).unwrap();
+            assert_eq!(mode(dir.path().join(copy)), left, "the copy, {group}");
+            assert_eq!(mode(p), 0o640, "the part keeps its own");
+            // A new part, and one that has no list and takes the rows of one that has.
+            for (active, takes) in [("8", "s.tsvz.5"), ("3", "s.tsvz.2")] {
+                let dir = tempfile::tempdir().unwrap();
+                let at = |name: &str| dir.path().join(name);
+                assert!(listed(&at("s.tsvz"), b"a\t1\na\t2\n"));
+                fs::write(at("s.tsvz.2"), "b\t1\nb\t2\n").unwrap();
+                fs::set_permissions(at("s.tsvz.2"), fs::Permissions::from_mode(0o640)).unwrap();
+                fs::write(at(&format!("s.tsvz.{active}")), "c\t3\n").unwrap();
+                scrub(&at("s.tsvz"), &opts()).unwrap();
+                assert_eq!(mode(at(takes)), left, "{takes}, {group}");
+            }
+        }
+    }
+
+    #[test]
     fn a_file_holds_bytes_only_whole_and_alone() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("f");
@@ -3687,6 +3802,8 @@ mod tests {
         let fails = |_: &[u8]| Err(full());
         let e = replace(p, b"new", b"old", Some(copy), fails, |b| b == b"old").unwrap_err();
         assert!(!is_damaged(&e) && !e.to_string().contains("damaged"), "{e}");
+        // (its mode goes back then, as after a program that takes no lock came in between, and never over new rows)
+        assert!(holds_old(&Err(e)) && holds_old(&Ok(false)) && !holds_old(&Ok(true)));
         let e = replace(p, b"new", b"old", Some(copy), fails, |_| false).unwrap_err();
         let text = e.to_string();
         assert!(
@@ -3698,6 +3815,7 @@ mod tests {
             is_damaged(&e),
             "scrub keeps the recovery copy of a damaged part"
         );
+        assert!(!holds_old(&Err(e)));
     }
 
     #[test]

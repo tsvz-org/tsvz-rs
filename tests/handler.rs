@@ -1303,6 +1303,33 @@ const NO_SYNC: &str = "#include <errno.h>\nint fdatasync(int fd) { errno = EIO; 
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
+fn a_scrub_whose_rewrite_cannot_be_synced_keeps_its_copy() {
+    // The disk fails once the copy of the new content is synced: the part reads as before, from memory, and the
+    // disk can hold any mix of the old and the new. So the copy stays, and the command says where it is.
+    let dir = tempfile::tempdir().unwrap();
+    let source = "#include <errno.h>\nint fsync(int fd) { static int n; if (!n++) return 0; errno = EIO; return -1; }\n";
+    let so = shim(dir.path(), source);
+    store(dir.path(), "a\t1\na\t2\n");
+    let out = tsvz()
+        .current_dir(dir.path())
+        .args(["scrub", "s.tsvz"])
+        .env("LD_PRELOAD", &so)
+        .output()
+        .unwrap();
+    let said = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains("the part is damaged; its new content is in"),
+        "{said}"
+    );
+    let mut names = fs::read_dir(dir.path()).unwrap().map(|f| f.unwrap().path());
+    let copy = names.find(|p| p.to_str().unwrap().contains(".scrub-"));
+    let copy = fs::read_to_string(copy.expect("the copy")).unwrap();
+    assert_eq!(copy, "#_version_#\t1\na\t2\n");
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
 fn a_row_put_back_on_the_files_is_synced_before_it_is_said_to_be_back() {
     // As every put-back of a handler's. Here every sync fails, so the row must be printed instead:
     // a power cut could still take it (0.2.5 said "it was put back").
@@ -1337,12 +1364,16 @@ fn a_row_put_back_on_the_files_is_synced_before_it_is_said_to_be_back() {
 fn a_write_made_on_the_files_for_a_lost_handler_is_synced() {
     // As its handler syncs it before it answers where the store says `#_write_ack_# disk`. Here
     // every sync fails, and so must the command: one that does not sync exits 0.
+    use std::io::BufRead;
     let dir = tempfile::tempdir().unwrap();
     let so = shim(dir.path(), NO_SYNC);
     let s = store(dir.path(), "");
     let (listener, held) = stand_in_handler(dir.path(), &s);
     let handler = std::thread::spawn(move || {
         let conn = accept_within_10s(&listener);
+        // (read first: before it sends a request, the client looks whether the pointer file is held)
+        let mut request = String::new();
+        BufReader::new(&conn).read_line(&mut request).unwrap();
         drop((listener, held)); // before the connection, as all go at once with a process
         drop(conn);
     });
@@ -1946,6 +1977,12 @@ fn a_client_costs_the_handler_one_descriptor_and_it_opens_as_many_as_it_may() {
             few_files(serve, soft, hard);
         });
         let mut open: Vec<UnixStream> = (0..clients).map(|_| connect(&s).unwrap()).collect();
+        // (asked through the last one first: a handler that has no descriptor left for it keeps a command waiting for good)
+        assert_eq!(
+            send(&mut open[clients - 1], b"len\n").lines,
+            ["1"],
+            "{clients}"
+        );
         let started = Instant::now();
         let set = run(dir.path(), &["set", s.to_str().unwrap(), "b", "2"], b"");
         assert!(set.status.success(), "{clients}: {}", text(&set.stderr));

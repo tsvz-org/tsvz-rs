@@ -1383,6 +1383,7 @@ fn a_rewrite_that_cannot_get_its_space_leaves_the_part_as_it_was() {
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         command.pre_exec(move || {
+            libc::signal(libc::SIGXFSZ, libc::SIG_DFL); // (the command ignores it itself)
             let rlimit = libc::rlimit {
                 rlim_cur: limit,
                 rlim_max: limit,
@@ -2062,6 +2063,7 @@ fn a_write_fails_part_way(text: &str) {
     // SAFETY: between fork and exec only async-signal-safe calls: signal and setrlimit.
     unsafe {
         child.pre_exec(|| {
+            libc::signal(libc::SIGXFSZ, libc::SIG_DFL); // (the command ignores it itself)
             let limit = libc::rlimit {
                 rlim_cur: 200,
                 rlim_max: 200,
@@ -2440,7 +2442,7 @@ fn no_limit_costs_a_row(ext: &str, told: &[&str]) {
                 assert_eq!(left, 0, ".{ext}, {bytes} bytes: {said}");
                 out_of_memory += 1;
             }
-            _ => {} // (the program ended before it began)
+            _ => assert_eq!(left, 0, ".{ext}, {bytes} bytes"), // (the program ended before it began)
         }
     }
     // (one row takes little of an `.xz` encoder)

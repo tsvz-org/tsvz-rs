@@ -54,4 +54,4 @@ Claude Code read returns, measured 2026-11-15), ask the user.
 - **2026-12-25 A read looks whether its last part was rewritten under it**: "it changes all the time" is no reason not to look: say which of the changes matter, and tell those from the others.
 - **2026-12-25 An append to a compressed store ends an open last line**: a mend made for one kind of file is asked of every other kind that the same step writes, and not copied where the other kind counts what it adds.
 - **2026-12-25 A scrub removes old parts only as far as the newest marker says**: before a step that can't be undone, ask for the setting as it is now, not as it was where the data was written.
-- **2026-12-25 A scrub keeps a copy of all that it does not write back as it was**: whether a rewrite needs a backup is asked of what it writes: does it hold all that was there.
+- **2026-12-25 A scrub keeps a copy of a part whose bytes or checksum it cannot write back**: whether a rewrite needs a backup is asked of what it writes: does it hold all that was there.

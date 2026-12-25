@@ -1607,6 +1607,10 @@ mod tests {
                     parts.push(last[1..].to_vec());
                 }
             }
+            // The last member's first byte is in one page of the look, the rest of its magic in the page behind it.
+            let open = m(b"a\t1");
+            let padding = vec![0u8; PAGE + 1 - open.len()];
+            parts.push([&m(b"b\t2\n")[..], &open, &padding].concat());
             for (i, part) in parts.iter().enumerate() {
                 let read = items(codec, part)
                     .iter()

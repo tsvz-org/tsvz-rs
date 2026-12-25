@@ -481,7 +481,8 @@ pub fn reach(store: &Path, info: &Info) -> Result<UnixStream, Unreachable> {
         return Ok(stream);
     }
     Err(unreachable(
-        "no process holds that file: it is a copy, or its handler has ended".into(),
+        "no process holds that file: it is a copy, or its handler has ended; it can be removed"
+            .into(),
     ))
 }
 

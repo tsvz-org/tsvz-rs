@@ -675,14 +675,15 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-25 A scrub reads a store as readers do
 - Changed: a `scrub` of a store of several parts writes the rows that readers have, who begin at the last snapshot part. Where the parts
-  before that one say otherwise, what it writes undoes them for a reader that replays every part. It looks at them only where it
-  writes something.
+  before that one say otherwise, what it writes undoes them for a reader that replays every part. With a free number for the new
+  part, it looks at them only where it writes something.
 - Why we had to change: it replayed every part and wrote what it found. Under `#_rotate_# keep`, the default, the parts that a snapshot
   part holds stay beside it for years; one of them was removed to free space, or rotted, and a key whose deletion was in it was back in
   the next snapshot part, for good, with exit 0. A test pinned it.
 - Original design was wrong because: §19.10 had given readers a shorter way to the same rows, and the scrub kept the long one, as the more
   thorough. The two ways agree only for as long as nobody touches the parts that the shorter one never opens.
-- What it costs: a scrub that writes, with a snapshot part among those it holds, reads as often as before; one that writes nothing, less.
+- What it costs: a scrub that writes, with a snapshot part among those it holds, reads as often as before; one that writes nothing, with
+  a free number for the new part, less.
 - Lesson: what rewrites a store reads it as its readers do. Where they may leave a part out, what that part says is no longer a fact of
   the store, and a tool that reads it all the same makes it one again.
 
@@ -700,9 +701,9 @@ entries go last, in the same commit as the change:
 ## 2026-12-25 A read looks whether its last part was rewritten under it
 - Changed: a read of a store looks at the last part once more when it is done. Where another program wrote to it, what was read is
   compared with what is there, and a read whose bytes no longer stand (a `scrub` or a `clear` rewrote them in place) is made
-  again, ten times at most; then it is incomplete (exit 1). What the compare takes
-  (a tenth of a read) is made ready only where the part was written to in the last second; under an older one the first write costs a
-  read more.
+  again, ten reads in all; then it is incomplete (exit 1). What the compare takes
+  (a tenth of a read) is made ready only where the part was written to lately (in the last second, a larger one in the last second
+  for each 100 MB, since its read takes longer); under an older one the first write costs a read more.
 - Why we had to change: such a read went on in the new bytes. A `get` beside a `scrub` of a store of over 1 MB gave an old value, or a key
   that was deleted, or missed one, with exit 0. Every part but the last was looked at so, and TSVZ.py looks at the last too.
 - Original design was wrong because: the last part is the one that changes all the time, by appends, which a read may overlook. That a
@@ -731,7 +732,7 @@ entries go last, in the same commit as the change:
   operator's present wish too. For a step that destroys something, the newest word counts, wherever it stands.
 - Lesson: before a step that can't be undone, ask for the setting as it is now, not as it was where the data was written.
 
-## 2026-12-25 A scrub keeps a copy of all that it does not write back as it was
+## 2026-12-25 A scrub keeps a copy of a part whose bytes or checksum it cannot write back
 - Changed: a store's part with a checksum that does not match, or with bytes that are not UTF-8, is copied to `.damaged-` before it is
   rewritten, as a damaged one is, and is renamed where `#_rotate_#` says `delete`. A checksum that does not match is a warning.
 - Why we had to change: the scrub dropped the checksum lines unread, the only sign that a store was damaged. And it wrote U+FFFD for the
