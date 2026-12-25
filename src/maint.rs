@@ -265,7 +265,8 @@ fn open_to_rewrite(path: &Path) -> Result<File, Error> {
 /// Make `raw` a part's bytes in place, keeping the file (§18.7, §19.8), under the write lock (`held`,
 /// or one taken here) and only while the part still has the stamp it had before it was read and its
 /// path still names it: another scrub's rotation may rename it away between its opening and the lock,
-/// as [`Writer::append_at`] checks too. Ok(None): another writer changed it or renamed it;
+/// as [`Writer::append_at`] checks too. Ok(None): another writer changed it or renamed it, or appended to
+/// it without the lock while it was written ([`overwrite`]);
 /// Ok(Some(false)): it already held these bytes. With `damaged`, the part's old bytes are first
 /// copied to a `.damaged-` backup ([`copy_damaged`]), under the same lock, just before the rewrite,
 /// once the part is the one read and holds other bytes, and the backup's path is put there for the caller to tell
@@ -304,6 +305,9 @@ fn rewrite(
         let part = file.metadata().map_err(io)?;
         *kept = Some(copy_damaged(path, &part, &mut &old[..])?);
     }
+    if file.metadata().map_err(io)?.len() != expect.size {
+        return Ok(None); // (a longer content would go over what a program without the lock appended)
+    }
     // Reserve the space first (§19.8), so a full disk or a file-size limit refuses the rewrite
     // before any byte changes.
     if let Err(e) = reserve(file, raw.len() as u64) {
@@ -312,18 +316,57 @@ fn rewrite(
         }
         return Err(io(e));
     }
-    let held_by_file = |bytes: &[u8]| holds(file, bytes);
-    replace(path, raw, &old, recovery, |bytes| put(file, bytes), held_by_file)?;
-    Ok(Some(true))
+    Ok(overwrite(path, file, raw, &old, recovery)?.then_some(true))
 }
 
-/// Make `bytes` the whole content of `file`, from offset 0, and sync it.
-fn put(file: &File, bytes: &[u8]) -> io::Result<()> {
-    let mut f = file;
-    f.seek(SeekFrom::Start(0))?;
-    f.write_all(bytes)?;
-    file.set_len(bytes.len() as u64)?;
-    sync(file, File::sync_all)
+/// Write `new` over `old`, which `file` (at `path`) holds, from offset 0, cut the file to it, and sync
+/// it. Ok(false): a program that takes no lock (`>>`) has appended to the file meanwhile, and the cut
+/// would lose its rows: the old bytes are back, and what it wrote behind them. (A row that comes
+/// between the look and the cut is still lost.)
+fn overwrite(
+    path: &Path,
+    file: &File,
+    new: &[u8],
+    old: &[u8],
+    recovery: Option<&Path>,
+) -> Result<bool, Error> {
+    let mut appended = false;
+    let put = |bytes: &[u8]| {
+        let mut f = file;
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(bytes)?;
+        within();
+        if bytes.len() < old.len() {
+            let _ = reserve(file, 1); // (there already: it waits for an append that waited for the write)
+            if file.metadata()?.len() > old.len() as u64 {
+                appended = true;
+                return Err(io::Error::other("another program appended to it"));
+            }
+            file.set_len(bytes.len() as u64)?;
+        } else if bytes.len() < new.len() {
+            file.set_len(bytes.len() as u64)?; // the old bytes, in a file that the new ones made longer
+        }
+        sync(file, File::sync_all)
+    };
+    match replace(path, new, old, recovery, put, |bytes| holds(file, bytes)) {
+        Err(e) if appended && !damaged(&e) => Ok(false),
+        replaced => replaced.map(|()| true),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a program that takes no lock does in the middle of this thread's next rewrite.
+    static WITHIN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+
+/// In a rewrite, the new bytes written and the file not yet cut to them: where a test lets another program
+/// act ([`WITHIN`]).
+fn within() {
+    #[cfg(test)]
+    if let Some(act) = WITHIN.with(|w| w.borrow_mut().take()) {
+        act();
+    }
 }
 
 /// Whether `file` holds `bytes` and nothing else.
@@ -2404,6 +2447,40 @@ mod tests {
         fs::write(&p, "a\t1\nb\t2\n").unwrap();
         assert_eq!(rewrite(&p, b"x\n", stale, None, None, None).unwrap(), None);
         assert_eq!(fs::read_to_string(&p).unwrap(), "a\t1\nb\t2\n");
+    }
+
+    #[test]
+    fn a_rewrite_keeps_what_a_program_without_the_lock_appends_meanwhile() {
+        // A `>>` comes once the new bytes are written, before the cut to them, which lost its row without a
+        // word. Where the new content is shorter the old one goes back, `b` behind it, and the caller reads
+        // again; where it is not, nothing is cut, and `b` stays behind it.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        for (new, comes, done, after) in [
+            ("a\t2\n", true, None, "a\t1\na\t2\nb\t3\n"),
+            ("a\t2\nc\t4\n", true, Some(true), "a\t2\nc\t4\nb\t3\n"),
+            ("a\t2\nc\t4\nd\t5\n", true, Some(true), "a\t2\nc\t4\nd\t5\nb\t3\n"),
+            ("a\t2\n", false, Some(true), "a\t2\n"),
+        ] {
+            fs::write(&p, "a\t1\na\t2\n").unwrap();
+            let appends = comes.then(|| unlocked(&p, "b\t3\n"));
+            WITHIN.with(|w| *w.borrow_mut() = appends);
+            let read = stamp(&p).unwrap();
+            let got = rewrite(&p, new.as_bytes(), read, None, None, None).unwrap();
+            assert_eq!(got, done, "{new:?}");
+            assert_eq!(fs::read_to_string(&p).unwrap(), after);
+        }
+        // So a scrub keeps it.
+        for (name, left) in [
+            ("s.tsvz", "#h\n#_version_#\t1\na\t2\nb\t3\n"),
+            ("s.tsv", "#h\na\t2\nb\t3\n"),
+        ] {
+            let p = dir.path().join(name);
+            fs::write(&p, format!("#h\n{}a\t2\n", "a\t1\n".repeat(9))).unwrap();
+            WITHIN.with(|w| *w.borrow_mut() = Some(unlocked(&p, "b\t3\n")));
+            assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+            assert_eq!(fs::read_to_string(&p).unwrap(), left);
+        }
     }
 
     #[test]
