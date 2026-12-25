@@ -138,6 +138,28 @@ share a store: their file locks exclude each other. Where the specification leav
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
 
+## Upgrading to 0.2.12 from 0.2.11
+
+Stores, the handler protocol and the library's documented API need nothing. Restart a running `tsvz serve`
+after upgrading.
+
+- **Where there is no memory to read or write a compressed store (a tight `ulimit -v`), a command fails with `out of
+  memory`, exit 1, and leaves the store as it is;** `tsvz serve` answers so and goes on, and the library's `Store::open`
+  returns that error. `read`, `get`, `keys` and `len` first print what they could read: exit 1 says that it is not the
+  whole store. 0.2.11 ended the program (`Aborted`, exit 134) or took a healthy `.bz2` or `.zst` store for damaged:
+  `len` counted too few rows, and a `scrub` could leave a `.zst` one without them, with exit 0. Where there is no memory
+  for the rows themselves, or for the codec of a `.gz` store, the program still ends, and the store reads as before.
+- **A `.zst` store with a window over 128 MiB (`zstd --long=28` and up, of a large file or a pipe) is read, as by TSVZ.py
+  from 5.21 on,** and an `.xz` one with a dictionary of 1 GiB or more. They counted as damaged, however much memory
+  there was: `len` said 0, and a `scrub` left them without their rows, with exit 0. (On a 32-bit system such a `.zst`
+  store still counts as damaged.)
+- **After a `scrub` that took a healthy store for damaged, the copy beside it, `<part>.damaged-<time>`, holds the rows.**
+  It is not read under that name: copy it to one with the store's own ending and read that with 0.2.12
+  (`cp s.tsvz.zst.damaged-<time> old.tsvz.zst`, then `tsvz read old.tsvz.zst`). Do not move it over a store that was
+  written to since: the newer rows are only in the store. In a store of several parts, an old part with no such copy
+  still holds its rows itself (`rename` puts `.rotated` in its name): copy and read it the same way.
+- One `scrub` of a store of several parts says once, not two or three times, that a line of it is damaged.
+
 ## Upgrading to 0.2.11 from 0.2.10
 
 Stores, the handler protocol and the library's documented API need nothing. Restart a running `tsvz serve`

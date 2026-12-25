@@ -1,6 +1,6 @@
 [package]
 name = "tsvz"
-version = "0.2.11"
+version = "0.2.12"
 edition = "2024"
 rust-version = "1.85"
 license = "GPL-3.0-or-later"
@@ -16,7 +16,7 @@ exclude = ["docs/superpowers/", "docs/progress*"]
 [features]
 default = ["cli", "bzip2", "xz", "zstd"]
 cli = []
-bzip2 = ["dep:bzip2"]
+bzip2 = ["dep:bzip2", "dep:libbz2-rs-sys"]
 xz = ["dep:liblzma"]
 zstd = ["dep:zstd"]
 
@@ -30,6 +30,8 @@ sha2 = "0.11"
 blake3 = { version = "1.8", features = ["pure"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 bzip2 = { version = "0.6", optional = true }
+# What `bzip2` is built on, for the encoder: `bzip2`'s own ends the program where it gets no memory.
+libbz2-rs-sys = { version = "0.2.1", default-features = false, features = ["rust-allocator"], optional = true }
 liblzma = { version = "0.4", features = ["static"], optional = true }
 zstd = { version = "0.14", optional = true }
 

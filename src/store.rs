@@ -454,7 +454,8 @@ impl SnapshotLines {
 /// false, the part ends or a data error stops it; a compressed one's decoded member after member (a
 /// line can span members; gzip's zero padding between them is skipped). What a page decodes before an
 /// error is dropped with it. The output is used before its member's check, so what it says is only a
-/// first look. The framer, for a last line that no newline ends.
+/// first look. The framer, for a last line that no newline ends. An error where a read fails, or a
+/// decoder gets no memory.
 fn first_lines(
     codec: Option<Codec>,
     reader: &mut impl Read,
@@ -494,14 +495,14 @@ fn first_lines(
                         break;
                     }
                 }
-                decoder = codec::Decoder::new(codec);
+                decoder = codec::Decoder::new(codec)?;
                 between = false;
             }
             out.clear();
             // No more output at a time than a member of the default size, however well a page
             // compresses.
             let room = DEFAULT_MEMBER_SIZE as usize;
-            let Ok((used, ended)) = decoder.feed_upto(input, &mut out, room) else {
+            let Some((used, ended)) = decoder.feed_upto(input, &mut out, room)? else {
                 return Ok(framer);
             };
             if !framer.push(&out, on_line) {

@@ -250,10 +250,7 @@ fn stored<'c>(
 ) -> Result<std::borrow::Cow<'c, [u8]>, Error> {
     Ok(match codec {
         Some(c) if !content.is_empty() => codec::encode_members(c, content, member_size as usize)
-            .ok_or_else(|| Error::UnsupportedCodec {
-                path: path.to_path_buf(),
-                codec: c.name(),
-            })?
+            .map_err(|e| Error::io(path, e))?
             .into(),
         _ => content.into(),
     })
@@ -538,6 +535,14 @@ fn whole(options: &Options) -> Options {
     }
 }
 
+/// `options` for one more read of what a first one read: that one said the warnings.
+fn quiet(options: &Options) -> Options {
+    Options {
+        warnings: None,
+        ..options.clone()
+    }
+}
+
 /// The delimiter of the loose file `store` as a read takes it (`-d`, else its name's), or None for
 /// a strict store.
 fn loose_delimiter(store: &Path, options: &Options) -> Result<Option<u8>, Error> {
@@ -563,11 +568,7 @@ fn write_kept(
     kept: loose::Kept,
 ) -> Result<Option<Vec<u8>>, Error> {
     let writer = Arc::new(Mutex::new(loose::Writer::new(kept)));
-    let quiet = Options {
-        warnings: None, // the first read said them
-        ..options.clone()
-    };
-    Store::open(store, planned(&quiet, &writer))?;
+    Store::open(store, planned(&quiet(options), &writer))?;
     let mut w = writer.lock().expect("a planner never panics");
     if !w.same_lines() {
         return Ok(None);
@@ -786,7 +787,7 @@ fn attempt(
     };
     let why = match (multi, slot) {
         (true, Some(ordinal)) => {
-            match snapshot_part(store, options, prefix, &ordinal, &s, &before)? {
+            match snapshot_part(store, &quiet(options), prefix, &ordinal, &s, &before)? {
                 Snapshotted::Done(outcome) => return Ok(Step::Done(outcome)),
                 Snapshotted::Again(gone) => return Ok(Step::Again(gone)),
                 Snapshotted::Refused(why) => return Ok(Step::Refused(why)),
@@ -840,7 +841,7 @@ fn attempt(
         None
     } else {
         let earlier = read!(
-            Store::open_prefix(store, whole(options), others.len()),
+            Store::open_prefix(store, whole(&quiet(options)), others.len()),
             Step::Again
         );
         if !read_parts(&earlier, others) {
@@ -861,7 +862,7 @@ fn attempt(
         }
         (None, None) => snapshot(&s).into_bytes(),
         (Some(earlier), None) => match read!(
-            live_after_any_prefix(store, options, others, earlier),
+            live_after_any_prefix(store, &quiet(options), others, earlier),
             Step::Again
         ) {
             Some(deleted) => marked(&s, restating_snapshot(&s, &deleted)).into_bytes(),
@@ -893,8 +894,14 @@ fn attempt(
         }
     };
     if let (true, Some(copy)) = (multi, &recovery) {
-        if !(reads_as(copy, &s) && earlier.is_none_or(|e| reads_as_after(e, copy, &s))) {
+        let same = reads_as(copy, &s).and_then(|alone| match earlier {
+            Some(earlier) if alone => reads_as_after(earlier, copy, &s),
+            _ => Ok(alone),
+        });
+        if !matches!(same, Ok(true)) {
             drop_copy();
+        }
+        if !read!(same, Step::Again) {
             return Ok(Step::Refused(
                 "the compacted content did not read back as the parts it replaces (please report this)".into(),
             ));
@@ -999,10 +1006,7 @@ fn snapshot_part(
         Some(c) if !content.is_empty() => {
             let bytes =
                 codec::encode_members(c, content.as_bytes(), s.markers().member_size as usize)
-                    .ok_or_else(|| Error::UnsupportedCodec {
-                        path: last.path.clone(),
-                        codec: c.name(),
-                    })?;
+                    .map_err(|e| Error::io(&last.path, e))?;
             drop(content); // the checks below read the rows twice more
             bytes
         }
@@ -1049,17 +1053,25 @@ fn snapshot_part(
     }
     // A guard before it is in the store: alone, and after every part before it, it reads as
     // those parts did.
-    let all = Store::open_prefix(store, whole(options), prefix.len());
-    let same_parts = all.as_ref().is_ok_and(|a| read_parts(a, prefix));
-    if !same_parts || !unchanged(prefix, before) {
+    let same = (|| {
+        let all = Store::open_prefix(store, whole(options), prefix.len())?;
+        if !read_parts(&all, prefix) || !unchanged(prefix, before) {
+            return Ok(None); // the parts changed under the read
+        }
+        Ok(Some(reads_as(&tmp, s)? && reads_as_after(all, &tmp, s)?))
+    })();
+    if !matches!(same, Ok(Some(true))) {
         let _ = std::fs::remove_file(&tmp);
-        return Ok(Snapshotted::Again(None));
     }
-    if !(reads_as(&tmp, s) && all.is_ok_and(|a| reads_as_after(a, &tmp, s))) {
-        let _ = std::fs::remove_file(&tmp);
-        return Ok(Snapshotted::Refused(
-            "the snapshot did not read back as the parts it replaces (please report this)".into(),
-        ));
+    match read!(same, Snapshotted::Again) {
+        None => return Ok(Snapshotted::Again(None)),
+        Some(false) => {
+            return Ok(Snapshotted::Refused(
+                "the snapshot did not read back as the parts it replaces (please report this)"
+                    .into(),
+            ));
+        }
+        Some(true) => {}
     }
     // A link never replaces a file: a name taken meanwhile (another scrub) means try again;
     // a file system without links (FAT, some network and FUSE mounts) means in place.
@@ -1215,8 +1227,8 @@ fn write_recovery(store: &Path, part: &Path, content: &[u8]) -> Result<PathBuf, 
 
 /// Whether the recovery copy reads as the store it compacts: the same rows (padding aside, §3.6)
 /// and the same final markers (§19.4). A guard before a part is rewritten.
-fn reads_as(recovery: &Path, s: &Store) -> bool {
-    Store::open(recovery, all_rows()).is_ok_and(|r| same_reading(&r, s))
+fn reads_as(recovery: &Path, s: &Store) -> Result<bool, Error> {
+    Ok(same_reading(&Store::open(recovery, all_rows())?, s))
 }
 
 /// A read of every row, for a check of what a part reads as alone.
@@ -1229,10 +1241,8 @@ fn all_rows() -> Options {
 
 /// Whether the recovery copy, read after the parts `earlier` read, reads as the store it
 /// compacts: what a reader of the store sees while those parts stay (§19.5).
-fn reads_as_after(earlier: Store, recovery: &Path, s: &Store) -> bool {
-    earlier
-        .read_after(recovery)
-        .is_ok_and(|r| same_reading(&r, s))
+fn reads_as_after(earlier: Store, recovery: &Path, s: &Store) -> Result<bool, Error> {
+    Ok(same_reading(&earlier.read_after(recovery)?, s))
 }
 
 fn same_reading(r: &Store, s: &Store) -> bool {
@@ -3700,15 +3710,15 @@ mod tests {
         let copy = dir.path().join("copy.tsvz");
         // A plain snapshot reads right alone but brings `a` back after the part before it.
         fs::write(&copy, snapshot(&s)).unwrap();
-        assert!(reads_as(&copy, &s));
+        assert!(reads_as(&copy, &s).unwrap());
         assert!(
-            !reads_as_after(earlier(), &copy, &s),
+            !reads_as_after(earlier(), &copy, &s).unwrap(),
             "seed 107: `a` resurrects"
         );
         let deleted: Vec<String> = earlier().iter().map(|(k, _)| k.to_string()).collect();
         fs::write(&copy, restating_snapshot(&s, &deleted)).unwrap();
-        assert!(reads_as(&copy, &s));
-        assert!(reads_as_after(earlier(), &copy, &s));
+        assert!(reads_as(&copy, &s).unwrap());
+        assert!(reads_as_after(earlier(), &copy, &s).unwrap());
     }
 
     #[test]

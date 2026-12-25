@@ -152,27 +152,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1131, 2026-12-23, not the user's words. To undo, the user says: "a read must fail when a
   scrub was cut".
 
-### A `.bz2` or `.zst` store that there is no memory to read is taken for damaged
-- Kind: deferred
-- What the operator sees: under a tight `ulimit -v` a healthy `.zst` store with a very large window (128 MB, as `zstd --ultra -22` makes it) counts as
-  damaged: `len` says 0, and a `scrub` leaves it without its rows, both with exit 0; the scrub keeps the old bytes in a `.damaged-` copy. A `.bz2` store
-  reads as empty at some limits between 3 and 12 MB; no `scrub` of one lost a row. 0.2.10 and before do the same. A store that tsvz wrote itself lost
-  nothing at 5 to 24 MB.
-- The way out: run it with more memory. After such a `scrub`, the `.damaged-` copy holds the store.
-- Why: a decoder without memory and a damaged member came out as one answer. In `.xz` the program ends instead, from 0.2.11 on
-  (`no memory for an .xz decoder`, `Aborted`, exit 134; `tsvz serve` too).
-- Revisit when: 0.2.12, which is to make it an ordinary read error (exit 1, the store untouched, a server goes on) in all three.
-- Noted: 2026-12-24, found by the review of 0.2.11; a deferral, not asked.
-
-### An `.xz` encoder that gets no memory is reported as `this tsvz cannot read xz parts`
-- Kind: deferred
-- What the operator sees: where the machine has no memory left to give, a `scrub` or a large write of an `.xz` store ends with
-  `this tsvz cannot read xz parts`, exit 1, though it can. The store is as it was. 0.2.10 and before do the same.
-- The way out: give it more memory, or run it when more is free.
-- Why: a member that could not be compressed and a codec that this build does not have come out as the same answer.
-- Revisit when: 0.2.12.
-- Noted: 2026-12-24, found by the review of 0.2.11 (read, not run); a deferral, not asked.
-
 ### A `scrub` or `clear` beside a program whose writes no lock holds back can give up, or lose a row
 - Kind: known limitation
 - What the operator sees: no lock holds back a program that takes none (`>>`), nor, on a cifs (SMB) mount of a Linux client before 7.0,
@@ -183,6 +162,26 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a rewrite in place cannot see an append that takes no lock.
 - Revisit when: somebody's nightly `scrub` fails this way, or loses a row.
 - Approved: chief's decision C1252, 2026-12-24, not the user's words. To undo, the user says: "no entry for it".
+
+### An append that makes a loose compressed file and finds no memory to compress leaves it empty
+- Kind: deferred
+- What the operator sees: `tsvz set new.csv.xz a 1` under a tight `ulimit -v` ends with `out of memory`, exit 1, and an empty `new.csv.xz` stays. The next `set`
+  then writes its row on the first line, where a new file gets an empty line first: a program that takes the first line for the header (TSVZ.py, given a
+  header) takes that row for it. 0.2.11 and before do the same.
+- The way out: remove the empty file, then try again with more memory.
+- Why: the file is made before the row is compressed.
+- Revisit when: 0.2.13.
+- Noted: 2026-12-24, found by the review of 0.2.12 (read, not run); a deferral, not asked.
+
+### On a 32-bit system a `.zst` store with a window over 128 MiB is still taken for damaged
+- Kind: deferred
+- What the operator sees: with a tsvz built for 32 bits, `len` of a healthy store made by `zstd --long=28` or more says 0, and a `scrub` leaves it
+  without its rows, both with exit 0; the scrub keeps the old bytes in a `.damaged-` copy. 0.2.11 and before do the same. TSVZ.py reads windows up to
+  1 GiB there.
+- The way out: compress it again without `--long`, or read it on a 64-bit system.
+- Why: the limit that tsvz asks zstd for, 2 GiB, is more than zstd takes on 32 bits, so zstd's own stays.
+- Revisit when: 0.2.13.
+- Noted: 2026-12-24, found by the review of 0.2.12 (read, not run); a deferral, not asked.
 
 ### A loose scrub does not follow a TSVZ.py reader given a one-column header for a multi-column file
 - Kind: known limitation

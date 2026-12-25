@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "tsvz"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "blake3",
  "bzip2",
@@ -342,6 +342,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "hashbrown",
+ "libbz2-rs-sys",
  "libc",
  "liblzma",
  "memchr",

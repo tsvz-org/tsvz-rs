@@ -2216,23 +2216,14 @@ fn a_store_on_a_file_system_without_hard_links_is_still_scrubbed() {
     );
 }
 
+/// `n` rows of `long` random digits each, from `seed` on.
 #[cfg(target_os = "linux")]
-#[test]
-fn a_scrub_compresses_a_store_on_several_cores() {
-    // Beside a busy writer it compresses with the store locked: on one core, others waited up to 30 s
-    // for 100 MB in `.xz` (0.2.10). Its 18 members, for two cores, take long enough here for its threads
-    // to be seen. With a limit on the address space, however large, it uses one: each thread takes 64 MiB of
-    // it in glibc, and an encoder without room aborts.
-    use std::os::unix::process::CommandExt;
-    if std::thread::available_parallelism().map_or(1, |cores| cores.get()) == 1 {
-        eprintln!("skipped: one core");
-        return;
-    }
-    let mut x: u64 = 1;
+fn random_rows(seed: u64, n: usize, long: usize) -> String {
+    let mut x = seed;
     let mut rows = String::new();
-    for i in 0..2_000 {
-        rows.push_str(&format!("k{i:06}\t"));
-        for _ in 0..450 {
+    for i in 0..n {
+        rows.push_str(&format!("k{seed}-{i:06}\t"));
+        for _ in 0..long / 20 {
             x = x
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
@@ -2240,26 +2231,46 @@ fn a_scrub_compresses_a_store_on_several_cores() {
         }
         rows.push('\n');
     }
+    rows
+}
+
+/// `command` with `bytes` of address space at most (`ulimit -v`).
+#[cfg(target_os = "linux")]
+fn limited(command: &mut Command, bytes: u64) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    let limit = libc::rlimit {
+        rlim_cur: bytes,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    // SAFETY: the closure runs in the forked child, before exec, and calls only setrlimit.
+    unsafe {
+        command.pre_exec(move || match libc::setrlimit(libc::RLIMIT_AS, &limit) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_scrub_compresses_a_store_on_several_cores() {
+    // Beside a busy writer it compresses with the store locked: on one core, others waited up to 30 s
+    // for 100 MB in `.xz` (0.2.10). Its 18 members, for two cores, take long enough here for its threads
+    // to be seen. With a limit on the address space, however large, it uses one: each thread takes 64 MiB of
+    // it in glibc, and an encoder without room fails.
+    if std::thread::available_parallelism().map_or(1, |cores| cores.get()) == 1 {
+        eprintln!("skipped: one core");
+        return;
+    }
+    let rows = random_rows(1, 2_000, 9_000);
     let dir = tempfile::tempdir().unwrap();
     let (code, _, err) = run_in(dir.path(), &["set", "s.tsvz.gz", "-"], rows.as_bytes());
     assert_eq!(code, 0, "{err}");
-    for limited in [false, true] {
+    for few in [false, true] {
         let mut scrub = tsvz();
         scrub.current_dir(dir.path()).args(["scrub", "s.tsvz.gz"]);
-        if limited {
-            // SAFETY: the closure runs in the forked child, before exec, and calls only setrlimit.
-            unsafe {
-                scrub.pre_exec(|| {
-                    let limit = libc::rlimit {
-                        rlim_cur: 1 << 36,
-                        rlim_max: libc::RLIM_INFINITY,
-                    };
-                    match libc::setrlimit(libc::RLIMIT_AS, &limit) {
-                        0 => Ok(()),
-                        _ => Err(std::io::Error::last_os_error()),
-                    }
-                })
-            };
+        if few {
+            limited(&mut scrub, 1 << 36);
         }
         let mut scrub = scrub.spawn().unwrap();
         let threads = format!("/proc/{}/task", scrub.id());
@@ -2271,49 +2282,202 @@ fn a_scrub_compresses_a_store_on_several_cores() {
             }
         };
         assert!(status.success());
-        assert_eq!(most > 1, !limited, "{most} threads");
+        assert_eq!(most > 1, !few, "{most} threads");
     }
     let (_, len, _) = records(dir.path(), &["len", "s.tsvz.gz"]);
     assert_eq!(len, "2000\n");
 }
 
-#[cfg(all(target_os = "linux", feature = "xz"))]
+#[cfg(all(target_os = "linux", feature = "xz", feature = "zstd"))]
 #[test]
-fn a_scrub_without_memory_to_decode_a_member_leaves_the_store_alone() {
-    // A whole member whose dictionary (64 MiB, as `xz -9` makes it) finds no room is not a damaged one: taken
-    // for one, its rows left the store. In 0.2.10 the encoder found no room either then, which ended the scrub.
+fn a_store_that_there_is_no_memory_to_decode_is_not_taken_for_damaged() {
+    // A whole member whose dictionary (64 MiB, as `xz -9` makes it; 128 MiB, as `zstd --ultra -22` does of a
+    // pipe) finds no room. Taken for damaged, its rows left the store at a scrub, `len` counted none, and a
+    // loose append took the file's column count for unknown; 0.2.11 ended the program in `.xz`.
     use std::io::Write;
-    use std::os::unix::process::CommandExt;
-    let dir = tempfile::tempdir().unwrap();
+    let rows = b"a\t1\nb\t2\n";
     let mut options = liblzma::stream::LzmaOptions::new_preset(1).unwrap();
     options.dict_size(64 << 20);
     let mut filters = liblzma::stream::Filters::new();
     filters.lzma2(&options);
     let check = liblzma::stream::Check::Crc64;
     let stream = liblzma::stream::Stream::new_stream_encoder(&filters, check).unwrap();
-    let mut encoder = liblzma::write::XzEncoder::new_stream(Vec::new(), stream);
-    encoder.write_all(b"a\t1\nb\t2\n").unwrap();
-    let member = encoder.finish().unwrap();
-    fs::write(dir.path().join("s.tsvz.xz"), &member).unwrap();
-    let mut scrub = tsvz();
-    scrub.current_dir(dir.path()).args(["scrub", "s.tsvz.xz"]);
-    // SAFETY: the closure runs in the forked child, before exec, and calls only setrlimit.
-    unsafe {
-        scrub.pre_exec(|| {
-            let limit = libc::rlimit {
-                rlim_cur: 64 << 20,
-                rlim_max: libc::RLIM_INFINITY,
+    let mut xz = liblzma::write::XzEncoder::new_stream(Vec::new(), stream);
+    xz.write_all(rows).unwrap();
+    let mut zst = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+    zst.window_log(27).unwrap();
+    zst.write_all(rows).unwrap();
+    zst.flush().unwrap(); // (its length is not known then: the frame asks for the whole window)
+    for (ext, member) in [("xz", xz.finish().unwrap()), ("zst", zst.finish().unwrap())] {
+        for command in ["len", "get", "scrub", "clear", "append"] {
+            let dir = tempfile::tempdir().unwrap();
+            // (an append decodes nothing of a strict store)
+            let kind = if command == "append" { "tsv" } else { "tsvz" };
+            let name = format!("s.{kind}.{ext}");
+            fs::write(dir.path().join(&name), &member).unwrap();
+            assert_eq!(records(dir.path(), &["len", &name]).1, "2\n");
+            let args: &[&str] = match command {
+                "get" => &["get", &name, "a"],
+                "append" => &["append", &name, "c", "3"],
+                _ => &[command, &name],
             };
-            match libc::setrlimit(libc::RLIMIT_AS, &limit) {
-                0 => Ok(()),
-                _ => Err(std::io::Error::last_os_error()),
-            }
-        })
+            let out = limited(tsvz().current_dir(dir.path()).args(args), 64 << 20)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{command} {name}: {said}");
+            assert!(said.contains("out of memory"), "{command} {name}: {said}");
+            assert!(fs::read(dir.path().join(&name)).unwrap() == member);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+}
+
+#[cfg(all(target_pointer_width = "64", feature = "xz", feature = "zstd"))]
+#[test]
+fn a_store_with_the_largest_window_is_not_taken_for_damaged() {
+    // 2 GiB, as `zstd --long=31` makes it of a pipe, and 1.5, the most that `xz` takes (reserved, not used:
+    // the rows are 8 bytes). The decoders refused both, and a scrub left the store without its rows.
+    let rows = b"a\t1\nb\t2\n";
+    // The frame's magic, no length and no checksum, the window (1 << (10 + 21)); the last block, 8 bytes as they are.
+    let zst = [&b"\x28\xb5\x2f\xfd\x00\xa8\x41\0\0"[..], rows].concat();
+    let mut xz = tsvz::codec::encode_member(tsvz::Codec::Xz, rows).unwrap();
+    xz[16] = 37; // the dictionary in the block's header (3 << 29), and that header's check
+    let check = crc32fast::hash(&xz[12..20]);
+    xz[20..24].copy_from_slice(&check.to_le_bytes());
+    for (name, member) in [("s.tsvz.zst", zst), ("s.tsvz.xz", xz)] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(name), member).unwrap();
+        for command in ["len", "scrub", "len"] {
+            let (code, out, err) = records(dir.path(), &[command, name]);
+            assert_eq!(code, 0, "{command} {name}: {err}");
+            assert!(
+                command == "scrub" || out == "2\n",
+                "{command} {name}: {out}, {err}"
+            );
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "{name}");
+    }
+}
+
+/// At no limit on the address space, from what a `len` of the same rows takes in a plain store to 8 MiB more,
+/// does a `len`, a `scrub` (of one part, and of three into a fourth) or an `append` of a `.EXT` store cost a
+/// row, answer wrong with exit 0, or leave a file of its own where it fails and says why. Where the rows find
+/// no room the program ends, as any does. `told`: the commands whose decoder or encoder takes so much more
+/// than the rest (2.4 and 5 MiB in `.bz2`) that some of these limits have to find it out of memory.
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "bzip2", feature = "xz", feature = "zstd")
+))]
+fn no_limit_costs_a_row(ext: &str, told: &[&str]) {
+    let (rows, more) = (random_rows(1, 2_000, 80), random_rows(2, 2_000, 80));
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let set = |name: &str, rows: &str| {
+        let (code, _, err) = run_in(dir.path(), &["set", name, "-"], rows.as_bytes());
+        assert_eq!(code, 0, "{err}");
     };
-    let out = scrub.output().unwrap();
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{said}");
-    assert!(said.contains("no memory for an .xz decoder"), "{said}");
-    assert!(fs::read(dir.path().join("s.tsvz.xz")).unwrap() == member);
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    set("plain.tsvz", &rows);
+    fs::write(at("more"), &more).unwrap();
+    let mut base = 2 << 20;
+    let len = |bytes: u64| {
+        let mut len = tsvz();
+        len.current_dir(dir.path()).args(["len", "plain.tsvz"]);
+        limited(&mut len, bytes).output().unwrap().stdout
+    };
+    while len(base) != b"2000\n" {
+        base += 1 << 18;
+        assert!(base < 1 << 30, "no `len` runs in 1 GiB");
+    }
+    let one = format!("s.tsvz.{ext}");
+    set(&one, &rows);
+    let lines: Vec<&str> = rows.split_inclusive('\n').collect();
+    let parts = ["", ".1", ".5"].map(|n| format!("p.tsvz{n}.{ext}"));
+    let made = format!("made.tsvz.{ext}"); // (each a store of its own first)
+    for (part, lines) in parts.iter().zip(lines.chunks(700)) {
+        set(&made, &lines.concat());
+        fs::rename(at(&made), at(part)).unwrap();
+    }
+    for (command, args, files) in [
+        ("len", vec!["len", &one], std::slice::from_ref(&one)),
+        ("scrub", vec!["scrub", &one], std::slice::from_ref(&one)),
+        (
+            "append",
+            vec!["append", &one, "-"],
+            std::slice::from_ref(&one),
+        ),
+        ("scrub of three", vec!["scrub", &parts[0]], &parts),
+    ] {
+        let mut out_of_memory = 0;
+        for bytes in (base..base + (8 << 20)).step_by(1 << 19) {
+            let work = tempfile::tempdir().unwrap();
+            for file in files {
+                fs::copy(at(file), work.path().join(file)).unwrap();
+            }
+            let out = limited(tsvz().current_dir(work.path()).args(&args), bytes)
+                .stdin(fs::File::open(at("more")).unwrap())
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            let what = format!("{command} .{ext}, {bytes} bytes, {}: {said}", out.status);
+            let (_, now, _) = records(work.path(), &["read", args[1]]);
+            let done = out.status.success();
+            let added = if done && command == "append" {
+                &more[..]
+            } else {
+                ""
+            };
+            assert!(now.strip_prefix(&rows) == Some(added), "{what}");
+            if done && command == "len" {
+                assert_eq!(out.stdout, b"2000\n", "{what}");
+            }
+            if out.status.code() == Some(1) {
+                // (the second is the system's word for it, where it could not list the directory)
+                let why = ["out of memory", "Cannot allocate memory"];
+                assert!(why.iter().any(|why| said.contains(why)), "{what}");
+                let left = fs::read_dir(work.path()).unwrap().count();
+                assert_eq!(left, files.len(), "{what}");
+                out_of_memory += 1;
+            }
+        }
+        assert!(
+            out_of_memory > 0 || !told.contains(&command),
+            "{command} .{ext}"
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "bzip2"))]
+#[test]
+fn no_limit_on_the_address_space_costs_a_row_in_bz2() {
+    no_limit_costs_a_row("bz2", &["len", "scrub", "append", "scrub of three"]);
+}
+
+#[cfg(all(target_os = "linux", feature = "xz"))]
+#[test]
+fn no_limit_on_the_address_space_costs_a_row_in_xz() {
+    no_limit_costs_a_row("xz", &["scrub", "append"]);
+}
+
+#[cfg(all(target_os = "linux", feature = "zstd"))]
+#[test]
+fn no_limit_on_the_address_space_costs_a_row_in_zst() {
+    no_limit_costs_a_row("zst", &[]);
+}
+
+#[test]
+fn a_scrub_says_once_that_a_line_is_damaged() {
+    // It reads a store of several parts two or three times: each read said it again.
+    for (rotate, last) in [
+        ("keep", "s.tsvz.2"), // compacted in place
+        ("keep", "s.tsvz.9"), // into a new part
+        ("rename", "s.tsvz.9"),
+    ] {
+        let dir = store(&format!("#_rotate_#\t{rotate}\na\t1\n\0\0b\t2\n"));
+        fs::write(dir.path().join("s.tsvz.1"), "c\t3\n").unwrap();
+        fs::write(dir.path().join(last), "d\t4\n").unwrap();
+        let (code, _, err) = run_in(dir.path(), &["scrub", "s.tsvz"], b"");
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(err.matches("holds zero bytes").count(), 1, "{err}");
+    }
 }
