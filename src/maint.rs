@@ -787,7 +787,7 @@ fn attempt(
     };
     let why = match (multi, slot) {
         (true, Some(ordinal)) => {
-            match snapshot_part(store, &quiet(options), prefix, &ordinal, &s, &before)? {
+            match snapshot_part(store, options, prefix, &ordinal, &s, &before)? {
                 Snapshotted::Done(outcome) => return Ok(Step::Done(outcome)),
                 Snapshotted::Again(gone) => return Ok(Step::Again(gone)),
                 Snapshotted::Refused(why) => return Ok(Step::Refused(why)),
@@ -957,7 +957,7 @@ fn attempt(
             "delete" if recovered => "rename",
             action => action,
         };
-        rotate(others, action)?;
+        rotate(others, action, options)?;
     }
     Ok(Step::Done(if stopped {
         Outcome::Partial { backup: copy }
@@ -988,13 +988,14 @@ fn snapshot_part(
     before: &[Stamp],
 ) -> Result<Snapshotted, Error> {
     let last = &prefix[prefix.len() - 1];
+    let reads = quiet(options); // (what they warn of, the read of `s` said)
     let content = marked(
         s,
         if s.markers().rotate == "keep" {
             snapshot(s)
         } else {
             match read!(
-                live_after_any_prefix(store, options, prefix, s),
+                live_after_any_prefix(store, &reads, prefix, s),
                 Snapshotted::Again
             ) {
                 Some(deleted) => restating_snapshot(s, &deleted),
@@ -1034,7 +1035,7 @@ fn snapshot_part(
         if others.is_empty() || action == "keep" {
             return Ok(Snapshotted::Done(Outcome::Unchanged));
         }
-        rotate(others, action)?;
+        rotate(others, action, options)?;
         return Ok(Snapshotted::Done(Outcome::Written));
     }
     let suffix = parts::codec_suffix(&last.path);
@@ -1057,7 +1058,7 @@ fn snapshot_part(
     // A guard before it is in the store: alone, and after every part before it, it reads as
     // those parts did.
     let same = (|| {
-        let all = Store::open_prefix(store, whole(options), prefix.len())?;
+        let all = Store::open_prefix(store, whole(&reads), prefix.len())?;
         if !read_parts(&all, prefix) || !unchanged(prefix, before) {
             return Ok(None); // the parts changed under the read
         }
@@ -1078,7 +1079,7 @@ fn snapshot_part(
     }
     // A link never replaces a file: a name taken meanwhile (another scrub) means try again;
     // a file system without links (FAT, some network and FUSE mounts) means in place.
-    let linked = std::fs::hard_link(&tmp, &target);
+    let linked = hard_link(&tmp, &target);
     let _ = std::fs::remove_file(&tmp);
     match linked {
         Ok(()) => {}
@@ -1094,7 +1095,7 @@ fn snapshot_part(
         }
     }
     sync_dir(&target);
-    rotate(prefix, action)?;
+    rotate(prefix, action, options)?;
     Ok(Snapshotted::Done(Outcome::Written))
 }
 
@@ -1506,41 +1507,82 @@ fn trimmed_rows(s: &Store) -> Vec<(String, Vec<String>)> {
 }
 
 /// Apply `#_rotate_#` to parts whose rows another part now holds (§19.5): `rename` gives each
-/// the `.rotated` component, never replacing a file; `delete` removes them; `keep` leaves them.
-fn rotate(parts: &[parts::Part], action: &str) -> Result<(), Error> {
+/// the `.rotated` component, never replacing a file; `delete` removes them; `keep` leaves them, as
+/// `rename` leaves one whose new name another file has, with a warning (§19.5 allows both).
+fn rotate(parts: &[parts::Part], action: &str, options: &Options) -> Result<(), Error> {
     // Newest first: cut short, it leaves the oldest parts, read from the start as written. A
     // part already gone was rotated by another scrub.
     let not_found = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
     for part in parts.iter().rev() {
-        let io = |e: io::Error| Error::io(&part.path, e);
-        match action {
+        let done = match action {
             "rename" => {
                 let rotated = parts::rotated_path(&part.path, part.ordinal.is_none());
-                match std::fs::hard_link(&part.path, &rotated) {
-                    Ok(()) => {}
-                    // A rotation cut short between the link and the unlink: finish it.
-                    Err(e)
-                        if e.kind() == io::ErrorKind::AlreadyExists
-                            && same_file(&part.path, &rotated) => {}
-                    Err(e) if not_found(&e) => continue,
-                    Err(e) => return Err(io(e)),
-                }
-                match std::fs::remove_file(&part.path) {
-                    Err(e) if !not_found(&e) => return Err(io(e)),
-                    _ => {}
+                match rename_new(&part.path, &rotated) {
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        if let Some(w) = &options.warnings {
+                            w(&Warning {
+                                part: part.path.clone(),
+                                offset: None,
+                                message: format!(
+                                    "not renamed (#_rotate_# rename): {} is another file; the parts up to this one stay as they are",
+                                    rotated.display()
+                                ),
+                            });
+                        }
+                        break;
+                    }
+                    done => done,
                 }
             }
-            "delete" => match std::fs::remove_file(&part.path) {
-                Err(e) if !not_found(&e) => return Err(io(e)),
-                _ => {}
-            },
+            "delete" => std::fs::remove_file(&part.path),
             _ => return Ok(()),
+        };
+        match done {
+            Err(e) if !not_found(&e) => return Err(Error::io(&part.path, e)),
+            _ => {}
         }
     }
     if let Some(first) = parts.first() {
         sync_dir(&first.path);
     }
     Ok(())
+}
+
+/// Rename `from` to `to`, never over another file: by a link and an unlink, whose first half finds the
+/// name taken; where there are no hard links (FAT, some network and FUSE mounts), by a rename once the
+/// name was looked for. (Between the two only another scrub makes it, by renaming `from` itself.)
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    match hard_link(from, to) {
+        Ok(()) => {}
+        // A rotation cut short between the link and the unlink: finish it.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && same_file(from, to) => {}
+        Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound) => {
+            return Err(e);
+        }
+        Err(_) => {
+            return match std::fs::symlink_metadata(to) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::rename(from, to),
+                Err(e) => Err(e),
+                Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+            };
+        }
+    }
+    std::fs::remove_file(from)
+}
+
+/// Give the file `from` the name `to` too, unless a file has it; an error where there are no hard links.
+fn hard_link(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if NO_LINKS.with(|no| no.get()) {
+        return Err(io::Error::from_raw_os_error(libc::EPERM)); // as FAT answers
+    }
+    std::fs::hard_link(from, to)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// This thread finds no hard links, as on FAT.
+    static NO_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Make the store empty (§20.2 `clear`): rewrite a one-part store keeping its header comment and
@@ -2717,7 +2759,7 @@ mod tests {
                     codec: None,
                 },
             ];
-            rotate(&parts, action).unwrap();
+            rotate(&parts, action, &opts()).unwrap();
             assert!(!here.exists(), "{action}");
         }
     }
@@ -3221,7 +3263,7 @@ mod tests {
         fs::create_dir(dir.path().join("s.tsvz")).unwrap(); // cannot be removed as a file
         fs::write(dir.path().join("s.tsvz.1"), "a\n").unwrap();
         let earlier = [part("s.tsvz", None), part("s.tsvz.1", Some("1"))];
-        assert!(rotate(&earlier, "delete").is_err());
+        assert!(rotate(&earlier, "delete", &opts()).is_err());
         assert!(
             !dir.path().join("s.tsvz.1").exists(),
             "the newest went first"
@@ -3622,6 +3664,47 @@ mod tests {
                 }
                 let after = rows(&state.path().join("s.tsvz"));
                 assert_eq!(after, before, "{p2:?}: {kept} earlier parts kept");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rename_rotation_gets_through_without_hard_links_and_beside_a_name_that_is_taken() {
+        // Where the link was refused, or another file had the name (part 0 rotated a second time), every
+        // scrub failed (`Operation not permitted`, `File exists`), at a part that it did not name. A part
+        // whose name is taken stays, and so do those before it; no file is replaced.
+        for links in [true, false] {
+            for taken in [false, true] {
+                let what = format!("links {links}, taken {taken}");
+                let dir = tempfile::tempdir().unwrap();
+                let p = dir.path().join("s.tsvz");
+                fs::write(&p, "#_rotate_#\trename\na\t1\n").unwrap();
+                fs::write(dir.path().join("s.tsvz.3"), "b\t2\n").unwrap();
+                fs::write(dir.path().join("s.tsvz.8"), "c\t3\n").unwrap();
+                let rotated = dir.path().join("s.tsvz.0.rotated");
+                if taken {
+                    fs::write(&rotated, "x\t9\n").unwrap();
+                }
+                let before = rows(&p);
+                let said = Arc::new(Mutex::new(Vec::new()));
+                let log = said.clone();
+                let mut options = opts();
+                options.warnings = Some(Arc::new(move |w: &Warning| {
+                    log.lock().unwrap().push(w.message.clone())
+                }));
+                NO_LINKS.with(|no| no.set(!links));
+                let done = [scrub(&p, &options), scrub(&p, &options)];
+                NO_LINKS.with(|no| no.set(false));
+                assert!(done.iter().all(Result::is_ok), "{what}: {done:?}");
+                let left = files(dir.path());
+                assert_eq!(left.contains(&"s.tsvz".to_string()), taken, "{what}: {left:?}");
+                assert_eq!(left.contains(&"s.tsvz.3".to_string()), !links, "{what}: {left:?}");
+                assert_eq!(rows(&p), before, "{what}");
+                let kept = fs::read_to_string(&rotated).unwrap();
+                assert_eq!(kept == "x\t9\n", taken, "{what}: {kept:?}");
+                let said = said.lock().unwrap();
+                let named = said.iter().any(|m| m.contains("s.tsvz.0.rotated is another file"));
+                assert_eq!(named, taken, "{what}: {said:?}");
             }
         }
     }
