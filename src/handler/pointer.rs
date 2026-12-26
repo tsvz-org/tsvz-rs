@@ -51,6 +51,16 @@ fn try_flock(file: &File) -> io::Result<bool> {
     }
 }
 
+/// Whether the lock that another open file holds on `file` is a shared one: a look whether a handler holds
+/// it ([`held`]), and no handler, which holds it alone.
+fn looked_at(file: &File) -> bool {
+    // SAFETY: flock only operates on the descriptor, which `file` keeps open.
+    unsafe {
+        libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) == 0
+            && libc::flock(file.as_raw_fd(), libc::LOCK_UN) == 0
+    }
+}
+
 /// Whether `path` still names the open `file` (no link is followed).
 fn names(path: &Path, file: &File) -> bool {
     match (std::fs::symlink_metadata(path), file.metadata()) {
@@ -166,7 +176,7 @@ pub fn lookup(store: &Path) -> Result<Option<Info>, String> {
 /// the handler's process ends, so that a handler killed before it removed its pointer file holds
 /// none. True when that cannot be told (the file cannot be opened, or locking it fails otherwise
 /// than because the lock is held). The look takes a shared lock for a moment, when none is held: a
-/// `serve` that starts in that moment finds the file busy.
+/// `serve` that starts in that moment looks again ([`take`]).
 pub fn held(store: &Path) -> bool {
     let Ok(file) = open_pointer(&path_of(store)) else {
         return true;
@@ -460,6 +470,22 @@ pub fn connect(info: &Info, timeout: Option<Duration>) -> Result<UnixStream, Unr
     Ok(stream)
 }
 
+/// Connect to the handler that serves `store`, which its pointer file, read as `info`, names
+/// ([`connect`]), and which holds that file ([`held`]). A copy of a served store's directory (`cp -r`, a
+/// snapshot) holds a copy of the pointer file: that one names the original's handler and is held by none,
+/// and what was meant for the copy would be done to the original. Looked at once connected, so that a
+/// handler that does not answer is said to be that; one that stops meanwhile is found gone as ever.
+pub fn reach(store: &Path, info: &Info) -> Result<UnixStream, Unreachable> {
+    let stream = connect(info, None)?;
+    if held(store) {
+        return Ok(stream);
+    }
+    Err(unreachable(
+        "no process holds that file: it is a copy, or its handler has ended; it can be removed"
+            .into(),
+    ))
+}
+
 /// Why a handler could not take the pointer file.
 #[derive(Debug)]
 pub enum Take {
@@ -515,8 +541,14 @@ pub fn take(store: &Path) -> Result<Held, Take> {
                 path.display()
             )));
         }
-        if !try_flock(old).map_err(other)? {
-            return Err(busy(&path));
+        // (a command that looks whether a handler holds it locks it for microseconds; on a busy machine, put
+        // aside in the middle of its look, for over 60 ms)
+        let started = Instant::now();
+        while !try_flock(old).map_err(other)? {
+            if !looked_at(old) || started.elapsed() > Duration::from_secs(1) {
+                return Err(busy(&path));
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
         if names(&path, old) {
             remove_left(old);
@@ -622,7 +654,7 @@ impl Held {
         self.file.set_len(0)?;
         self.file.rewind()?;
         self.file.write_all(text.as_bytes())?;
-        self.file.sync_all()
+        crate::write::sync(&self.file, File::sync_all)
     }
 
     /// Remove the pointer file if its path still names this handler's file, and unlock it.
@@ -996,6 +1028,23 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         // The look let go of its own lock: a handler can take the file.
         take(&s).unwrap().release();
+        // And one that starts during such a look waits for it to end.
+        plant(&s, &text("unix:/x/s", &hostname()), 0o644);
+        let look = open_pointer(&path_of(&s)).unwrap();
+        // SAFETY: flock only operates on the descriptor, which `look` keeps open.
+        assert_eq!(unsafe { libc::flock(look.as_raw_fd(), libc::LOCK_SH) }, 0);
+        let looking = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(look);
+        });
+        take(&s).unwrap().release();
+        looking.join().unwrap();
+        // Not for a handler, which holds the lock alone.
+        plant(&s, &text("unix:/x/s", &hostname()), 0o644);
+        let _lock = hold(&s);
+        let started = Instant::now();
+        assert!(matches!(take(&s), Err(Take::Busy(_))));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

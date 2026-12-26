@@ -672,3 +672,80 @@ entries go last, in the same commit as the change:
   asks for 2 GiB has them reserved, not used, while it is read; where the system refuses them, that is such a read.
 - Lesson: "I could not look" is an answer of its own. Where a call can fail for want of memory, give that another type of answer than
   "the data is bad" at the place where the library is called: a caller that acts on "bad" destroys what a later try would have read.
+
+## 2026-12-25 A scrub reads a store as readers do
+- Changed: a `scrub` of a store of several parts writes the rows that readers have, who begin at the last snapshot part. Where the parts
+  before that one say otherwise, what it writes undoes them for a reader that replays every part. With a free number for the new
+  part, it looks at them only where it writes something.
+- Why we had to change: it replayed every part and wrote what it found. Under `#_rotate_# keep`, the default, the parts that a snapshot
+  part holds stay beside it for years; one of them was removed to free space, or rotted, and a key whose deletion was in it was back in
+  the next snapshot part, for good, with exit 0. A test pinned it.
+- Original design was wrong because: §19.10 had given readers a shorter way to the same rows, and the scrub kept the long one, as the more
+  thorough. The two ways agree only for as long as nobody touches the parts that the shorter one never opens.
+- What it costs: a scrub that writes, with a snapshot part among those it holds, reads as often as before; one that writes nothing, with
+  a free number for the new part, less.
+- Lesson: what rewrites a store reads it as its readers do. Where they may leave a part out, what that part says is no longer a fact of
+  the store, and a tool that reads it all the same makes it one again.
+
+## 2026-12-25 A pointer file counts only while its handler holds it
+- Changed: a command and the library's `Client` use the handler that a pointer file names only where a process holds the lock on that file
+  (§21.2.3); else the command warns and works on the files. A `serve` that finds the file locked by such a look, whose lock is a shared one, looks
+  again for 1 s; a handler holds it alone.
+- Why we had to change: `cp -r` of a served store's directory copies the pointer file. It passed every check (its owner, its mode, its host,
+  a socket that answers), so that `tsvz clear` of the copy emptied the original, and a `get` gave the original's rows.
+- Original design was wrong because: each check asked whether the file could be trusted, and none whether it was still the one that its
+  handler wrote. The lock that tells it was there, and `tsvz stop` asked for it.
+- Lesson: a record that names a running thing is copied with the folder it lies in. Check that the thing holds this very record (a lock on
+  it), not only that the record is well formed and the thing is there.
+
+## 2026-12-25 A read looks whether its last part was rewritten under it
+- Changed: a read of a store looks at the last part once more when it is done. Where another program wrote to it, what was read is
+  compared with what is there, and a read whose bytes no longer stand (a `scrub` or a `clear` rewrote them in place) is made
+  again, ten reads in all; then it is incomplete (exit 1). What the compare takes
+  (a tenth of a read) is made ready only where the part was written to lately (in the last second, a larger one in the last second
+  for each 100 MB, since its read takes longer); under an older one the first write costs a read more.
+- Why we had to change: such a read went on in the new bytes. A `get` beside a `scrub` of a store of over 1 MB gave an old value, or a key
+  that was deleted, or missed one, with exit 0. Every part but the last was looked at so, and TSVZ.py looks at the last too.
+- Original design was wrong because: the last part is the one that changes all the time, by appends, which a read may overlook. That a
+  rewrite changes it too was seen for the handler, which compares, and not for a command, which reads once.
+- Lesson: "it changes all the time" is no reason not to look: say which of the changes matter, and tell those from the others.
+
+## 2026-12-25 An append to a compressed store ends an open last line
+- Changed: what is appended to a compressed part of a store begins with an empty line where the text of its last member ends without a
+  newline. That member is decoded for it, under the lock.
+- Why we had to change: the text of a part that was compressed by hand can end within a line. The first record appended was read as more of
+  that line: `k` got the cells `va` and `1`, and the `a` that was set was nowhere, with exit 0.
+- Original design was wrong because: an uncompressed store's end is looked at, a loose file's newline was a mend for loose files, and
+  nobody asked what stands for either in a compressed store.
+- What was tried first: the empty line before every batch, as a loose file gets it since 0.2.2. A checksum segment written row by row
+  then held lines that its digest does not count, and `verify` called the store damaged. Loose files have no checksums.
+- What it costs: the decoding of the last member at each append, which is a small one, but for the first append after a file was
+  compressed by hand.
+- Lesson: a mend made for one kind of file is asked of every other kind that the same step writes, and not copied where the other kind
+  counts what it adds.
+
+## 2026-12-25 A scrub removes old parts only as far as the newest marker says
+- Changed: `#_rotate_#` is applied to the parts that a snapshot replaces as they say it, but no further than the active part says.
+- Why we had to change: the operator turned `delete` off (`set STORE '#_rotate_#' keep`, which goes to the active part), and the next
+  scrub deleted the old parts all the same, their history with them, without a word: it went by the marker of the parts it compacts.
+- Original design was wrong because: the marker is a row's state in the replay, right for what a row reads as, and it was taken for the
+  operator's present wish too. For a step that destroys something, the newest word counts, wherever it stands.
+- Lesson: before a step that can't be undone, ask for the setting as it is now, not as it was where the data was written.
+
+## 2026-12-25 A scrub keeps a copy of a part whose bytes or checksum it cannot write back
+- Changed: a store's part with a checksum that does not match, or with bytes that are not UTF-8, is copied to `.damaged-` before it is
+  rewritten, as a damaged one is, and is renamed where `#_rotate_#` says `delete`. A checksum that does not match is a warning.
+- Why we had to change: the scrub dropped the checksum lines unread, the only sign that a store was damaged. And it wrote U+FFFD for the
+  bytes it could not read: two keys that differ in nothing else were one from then on.
+- Original design was wrong because: "damaged" was what the reader had a rule for (zero bytes, a member cut short), not what the rewrite
+  loses.
+- Lesson: whether a rewrite needs a backup is asked of what it writes: does it hold all that was there.
+
+## 2026-12-25 A loose scrub keeps every line of keys that read alike
+- Changed: a loose `scrub` keeps every line of a name that holds U+FFFD, in its place, where the lines of that name differ in the key's
+  bytes, as TSVZ.py 5.29 does. Lines with the same bytes are one key's, and are compacted as any other's.
+- Why we had to change: bytes that are not UTF-8 read as U+FFFD, so two keys that differ in those alone (a CSV file in cp1252) read as
+  one, whose last line took the place of the first: for a reader with the file's own encoding a row was gone, for good.
+- Original design was wrong because: the scrub dropped what no reader given the file as UTF-8 needs, and a reading that had to replace
+  bytes does not know which lines are one key's.
+- Lesson: where a read replaces what it cannot decode, tell the names apart by their bytes before a rewrite drops a line of one.

@@ -30,19 +30,25 @@ impl Served {
     /// [`Served::start`] with these environment variables too. Its socket's directory is made
     /// beside the store, where the test's own clean-up takes one that a killed handler left.
     fn start_with(store: &Path, extra: &[&str], env: &[(&str, &Path)]) -> Served {
+        Served::start_as(store, |serve| {
+            serve.args(extra).envs(env.iter().copied());
+        })
+    }
+
+    /// [`Served::start`], the command changed by `more`.
+    fn start_as(store: &Path, more: impl FnOnce(&mut Command)) -> Served {
         let stderr = store.with_extension("serve-stderr");
-        let child = tsvz()
+        let mut serve = tsvz();
+        serve
             .arg("serve")
             .arg(store)
-            .args(extra)
             .env_remove("XDG_RUNTIME_DIR")
             .env("TMPDIR", store.parent().unwrap())
-            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(fs::File::create(&stderr).unwrap())
-            .spawn()
-            .unwrap();
+            .stderr(fs::File::create(&stderr).unwrap());
+        more(&mut serve);
+        let child = serve.spawn().unwrap();
         let mut served = Served { child, stderr };
         let deadline = Instant::now() + Duration::from_secs(10);
         while connect(store).is_none() {
@@ -1297,6 +1303,33 @@ const NO_SYNC: &str = "#include <errno.h>\nint fdatasync(int fd) { errno = EIO; 
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
+fn a_scrub_whose_rewrite_cannot_be_synced_keeps_its_copy() {
+    // The disk fails once the copy of the new content is synced: the part reads as before, from memory, and the
+    // disk can hold any mix of the old and the new. So the copy stays, and the command says where it is.
+    let dir = tempfile::tempdir().unwrap();
+    let source = "#include <errno.h>\nint fsync(int fd) { static int n; if (!n++) return 0; errno = EIO; return -1; }\n";
+    let so = shim(dir.path(), source);
+    store(dir.path(), "a\t1\na\t2\n");
+    let out = tsvz()
+        .current_dir(dir.path())
+        .args(["scrub", "s.tsvz"])
+        .env("LD_PRELOAD", &so)
+        .output()
+        .unwrap();
+    let said = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains("the part is damaged; its new content is in"),
+        "{said}"
+    );
+    let mut names = fs::read_dir(dir.path()).unwrap().map(|f| f.unwrap().path());
+    let copy = names.find(|p| p.to_str().unwrap().contains(".scrub-"));
+    let copy = fs::read_to_string(copy.expect("the copy")).unwrap();
+    assert_eq!(copy, "#_version_#\t1\na\t2\n");
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
 fn a_row_put_back_on_the_files_is_synced_before_it_is_said_to_be_back() {
     // As every put-back of a handler's. Here every sync fails, so the row must be printed instead:
     // a power cut could still take it (0.2.5 said "it was put back").
@@ -1331,12 +1364,16 @@ fn a_row_put_back_on_the_files_is_synced_before_it_is_said_to_be_back() {
 fn a_write_made_on_the_files_for_a_lost_handler_is_synced() {
     // As its handler syncs it before it answers where the store says `#_write_ack_# disk`. Here
     // every sync fails, and so must the command: one that does not sync exits 0.
+    use std::io::BufRead;
     let dir = tempfile::tempdir().unwrap();
     let so = shim(dir.path(), NO_SYNC);
     let s = store(dir.path(), "");
     let (listener, held) = stand_in_handler(dir.path(), &s);
     let handler = std::thread::spawn(move || {
         let conn = accept_within_10s(&listener);
+        // (read first: before it sends a request, the client looks whether the pointer file is held)
+        let mut request = String::new();
+        BufReader::new(&conn).read_line(&mut request).unwrap();
         drop((listener, held)); // before the connection, as all go at once with a process
         drop(conn);
     });
@@ -1868,6 +1905,95 @@ fn the_rust_client_speaks_to_a_handler() {
 }
 
 #[test]
+fn a_client_may_delete_and_set_the_key_that_stands_for_standard_input() {
+    // `delete -` in the protocol means that record lines follow: the handler waited for them, the client
+    // for its answer.
+    use tsvz::Record;
+    use tsvz::handler::Client;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "-\t1\na\t2\n");
+    let _served = Served::start(&s, &[]);
+    let connect = || {
+        let c = Client::connect(&s).unwrap();
+        c.timeout(Some(Duration::from_secs(10)))
+    };
+    let mut c = connect();
+    c.delete(&["-"]).unwrap();
+    assert_eq!(c.keys().unwrap(), ["a"]);
+    let row = Record::Data {
+        key: "-".into(),
+        values: vec!["3".into()],
+    };
+    c.set(&[row]).unwrap();
+    assert_eq!(c.keys().unwrap(), ["a", "-"]);
+    c.set(&[Record::Tombstone { key: "-".into() }]).unwrap();
+    assert_eq!(c.keys().unwrap(), ["a"]);
+    assert_eq!(c.request(&["delete", "-"], None).unwrap().status, 0);
+    assert_eq!(c.request(&["delete", "a"], None).unwrap().status, 0);
+    assert_eq!(c.len().unwrap(), 0);
+}
+
+#[test]
+fn a_byte_order_mark_that_begins_the_first_key_of_several_is_kept() {
+    // The records of a request are no file: the handler took the mark off the first of them.
+    use tsvz::Record;
+    use tsvz::handler::Client;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "a\t1\n");
+    let _served = Served::start(&s, &[]);
+    let mut c = Client::connect(&s).unwrap();
+    let row = |key: &str| Record::Data {
+        key: key.into(),
+        values: vec!["v".into()],
+    };
+    c.set(&[row("\u{feff}id"), row("\u{feff}b")]).unwrap();
+    assert_eq!(c.keys().unwrap(), ["a", "\u{feff}id", "\u{feff}b"]);
+}
+
+/// `command` with at most `soft` files open, which it may raise to `hard`.
+fn few_files(command: &mut Command, soft: u64, hard: u64) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    let limit = libc::rlimit {
+        rlim_cur: soft as libc::rlim_t,
+        rlim_max: hard as libc::rlim_t,
+    };
+    // SAFETY: the closure runs in the forked child, before exec, and calls only setrlimit.
+    unsafe {
+        command.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        })
+    }
+}
+
+#[test]
+fn a_client_costs_the_handler_one_descriptor_and_it_opens_as_many_as_it_may() {
+    // Three each: at 1,024 about the 340th client was closed unread, and its `set` exited 1 after 30 s.
+    // And the limit in force is only where it starts: it may raise it to the hard one.
+    for (soft, hard, clients) in [(64, 64, 40), (32, 256, 200)] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), "a\t1\n");
+        let _served = Served::start_as(&s, |serve| {
+            few_files(serve, soft, hard);
+        });
+        let mut open: Vec<UnixStream> = (0..clients).map(|_| connect(&s).unwrap()).collect();
+        // (asked through the last one first: a handler that has no descriptor left for it keeps a command waiting for good)
+        assert_eq!(
+            send(&mut open[clients - 1], b"len\n").lines,
+            ["1"],
+            "{clients}"
+        );
+        let started = Instant::now();
+        let set = run(dir.path(), &["set", s.to_str().unwrap(), "b", "2"], b"");
+        assert!(set.status.success(), "{clients}: {}", text(&set.stderr));
+        assert!(started.elapsed() < Duration::from_secs(20), "{clients}");
+        for conn in [0, clients - 1] {
+            assert_eq!(send(&mut open[conn], b"get\tb\n").lines, ["b\t2"]);
+        }
+    }
+}
+
+#[test]
 fn many_clients_at_once_all_get_their_answers() {
     use tsvz::handler::Client;
     let dir = tempfile::tempdir().unwrap();
@@ -2144,33 +2270,23 @@ fn a_store_whose_directory_was_closed_meanwhile_is_not_called_missing() {
     assert_eq!(send(&mut conn, b"pop\ta\n").lines, ["a\t1"]);
 }
 
-/// A trusted pointer to a socket of this test, whose "handler" reads one line and hangs up;
-/// the number of connections it took.
+/// A trusted pointer to a socket of this test, whose "handler" reads one line and ends: it lets go of the
+/// pointer file, as the system does of a killed one's, and hangs up; the number of connections it took.
 fn rude_handler(store: &Path) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
     use std::io::BufRead;
-    use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let path = store.with_file_name("rude");
-    let listener = UnixListener::bind(&path).unwrap();
-    let p = pointer::path_of(store);
-    fs::write(
-        &p,
-        format!(
-            "tsvz-handler\t1\naddress\tunix:{}\nhost\t{}\npid\t1\n",
-            path.display(),
-            pointer::hostname()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    let _ = fs::remove_file(store.with_file_name("sock"));
+    let (listener, held) = stand_in_handler(store.parent().unwrap(), store);
     let count = std::sync::Arc::new(AtomicUsize::new(0));
     let seen = count.clone();
     std::thread::spawn(move || {
+        let mut held = Some(held);
         for conn in listener.incoming() {
             seen.fetch_add(1, Ordering::SeqCst);
             let mut reader = std::io::BufReader::new(conn.unwrap());
             let mut line = String::new();
             let _ = reader.read_line(&mut line);
+            held.take();
         }
     });
     count
@@ -2190,11 +2306,12 @@ fn a_handler_that_hangs_up_sends_a_read_and_a_set_to_the_files() {
         !err.contains("may or may not"),
         "a read applies nothing: {err}"
     );
+    assert_eq!(contacts.load(Ordering::SeqCst), 1);
+    let contacts = rude_handler(&s);
     let (code, _, err) = cli(d, &["set", "s.tsvz", "n", "w"], b"");
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("using the files directly"), "{err}");
-    // Once each (no process holds the pointer file, so the handler counts as gone).
-    assert_eq!(contacts.load(Ordering::SeqCst), 2);
+    assert_eq!(contacts.load(Ordering::SeqCst), 1);
     // --x-direct, verify and parts never contact a handler; neither does a loose file.
     assert_eq!(cli(d, &["--x-direct", "get", "s.tsvz", "k"], b"").0, 0);
     assert_eq!(cli(d, &["verify", "s.tsvz"], b"").0, 0);
@@ -2202,7 +2319,47 @@ fn a_handler_that_hangs_up_sends_a_read_and_a_set_to_the_files() {
     fs::write(d.join("l.tsv"), "k\tv\n").unwrap();
     fs::copy(pointer::path_of(&s), d.join("l.tsv.serve")).unwrap();
     assert_eq!(cli(d, &["get", "l.tsv", "k"], b"").0, 0);
-    assert_eq!(contacts.load(Ordering::SeqCst), 2);
+    assert_eq!(contacts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_copy_of_a_served_stores_directory_is_a_store_of_its_own() {
+    // `cp -r` copies the pointer file too, which names the original's handler: a `clear` of the copy
+    // emptied the original, a `get` gave the original's rows.
+    let dir = tempfile::tempdir().unwrap();
+    let copy = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "a\t1\n");
+    let _served = Served::start(&s, &[]);
+    for file in [s.clone(), pointer::path_of(&s)] {
+        fs::copy(&file, copy.path().join(file.file_name().unwrap())).unwrap();
+    }
+    assert_eq!(ask(&s, "set\ta\tnew").status, 0);
+    let (code, out, err) = cli(copy.path(), &["get", "s.tsvz", "a"], b"");
+    assert_eq!((code, out.as_str()), (0, "a\t1\n"), "{err}");
+    assert!(err.contains("using the files directly"), "{err}");
+    for op in [&["set", "s.tsvz", "b", "2"][..], &["clear", "s.tsvz"]] {
+        assert_eq!(cli(copy.path(), op, b"").0, 0, "{op:?}");
+        assert_eq!(ask(&s, "read").lines, ["a\tnew"], "{op:?}");
+    }
+    let at = copy.path().join("s.tsvz");
+    assert_eq!(fs::read(&at).unwrap(), b"", "the copy is cleared");
+    assert!(matches!(
+        tsvz::handler::Client::connect(&at),
+        Err(tsvz::Error::NoHandler(_))
+    ));
+    assert_eq!(cli(copy.path(), &["stop", "s.tsvz"], b"").0, 1);
+    assert_eq!(ask(&s, "len").lines, ["1"], "the original is still served");
+    // And the copy can be served beside it.
+    let _own = Served::start(&at, &[]); // (which waits for a pointer that answers: the copied one does)
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // (no pointer is there for a moment, as that handler puts its own in place)
+    while connect(&at).is_none_or(|mut to| send(&mut to, b"len\n").lines != ["0"]) {
+        assert!(
+            Instant::now() < deadline,
+            "the copy's own handler never took over"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

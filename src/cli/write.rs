@@ -55,7 +55,7 @@ pub(crate) fn delete(ctx: &mut Ctx) -> Result<i32, Error> {
             })
             .collect();
         let options = ctx.options(Scope::All, false);
-        match maint::delete_loose(&ctx.store, &options, &mut || Ok(keys.clone()))? {
+        match maint::delete_loose(&ctx.store, &options, &keys)? {
             maint::LooseDelete::Appended(n) => ctx.info(&format!("appended {n} tombstones")),
             maint::LooseDelete::Rewrote => {
                 ctx.info("rewrote the file without the lines of those keys")
@@ -177,12 +177,12 @@ fn settle(
             return Ok((done, store));
         }
         let options = ctx.options(Scope::All, false);
-        let deleted = maint::delete_loose(&ctx.store, &options, &mut || {
+        let taken = maint::take_out(&ctx.store, &options, &mut || {
             store.refresh()?;
             done = plan(&store);
             Ok(to_take_out(&done))
         })?;
-        if deleted == maint::LooseDelete::Rewrote {
+        if taken == Some(maint::LooseDelete::Rewrote) {
             return Ok((done, store));
         }
         store.reload()?; // another program was first

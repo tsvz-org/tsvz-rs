@@ -299,7 +299,7 @@ impl Batcher {
 fn sync(files: &[(PathBuf, u64, File)]) -> Result<(), Error> {
     let mut first = Ok(());
     for (part, _, file) in files {
-        if let Err(e) = file.sync_data() {
+        if let Err(e) = crate::write::sync(file, File::sync_data) {
             if first.is_ok() {
                 first = Err(Error::io(part, e));
             }
@@ -667,7 +667,9 @@ impl Engine {
     fn write(&self, req: &Request, bulk: Option<&[String]>) -> Response {
         let delete = req.op == "delete";
         let records: Vec<Record> = if req.bulk() {
-            let mut input = String::new();
+            // (an empty line first: a byte-order mark that begins the input is a file's, and is left out;
+            // one that begins the first key here is the key's own)
+            let mut input = String::from("\n");
             for line in bulk.unwrap_or_default() {
                 input.push_str(line);
                 input.push('\n');
@@ -1359,7 +1361,7 @@ mod tests {
 
     #[test]
     fn a_batch_is_written_at_the_member_size_in_force_where_it_starts() {
-        use crate::codec::{Item, encode_members, for_each_item};
+        use crate::codec::{Item, encode_members, items};
         use crate::name::Codec;
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz.gz");
@@ -1400,13 +1402,14 @@ mod tests {
         submit(&[row("y".repeat(40)), row("z".repeat(40))]);
         assert_eq!(ask(&e, "len").lines, ["204"]);
         let data = fs::read(&p).unwrap();
-        let mut members = Vec::new();
-        for_each_item(Codec::Gzip, &data[head.len()..], &mut |item| {
-            if let Item::Data(out) = item {
-                members.push(String::from_utf8_lossy(&out).lines().count());
-            }
-            true
-        });
+        let members: Vec<usize> = items(Codec::Gzip, &data[head.len()..])
+            .unwrap()
+            .iter()
+            .map(|item| match item {
+                Item::Data(out) => String::from_utf8_lossy(out).lines().count(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
         assert_eq!(members, [1, 202, 1, 1]);
     }
 

@@ -168,6 +168,9 @@ pub struct Replay {
     pub stopped: Option<Damage>,
     /// The last part in which the read met zero fill, or a member that was cut short or corrupt.
     pub damaged: Option<PathBuf>,
+    /// The last part of which a rewrite does not keep all: a damaged one, a strict one with bytes that are not
+    /// UTF-8 (read as U+FFFD), or one whose checksum did not match (its checksum lines go).
+    pub(crate) lossy: Option<PathBuf>,
     /// The read met a checksum marker of a known algorithm (§15), verified or not.
     pub checksums: bool,
     /// The highest spec version a `#_version_#` line declared (1 when none did, §6).
@@ -191,8 +194,6 @@ pub struct Replay {
     /// Where a loose file's lines go, as the file has them, for a rewrite that plans from them or
     /// writes them ([`crate::loose`]); None unless asked for. Rows are then not read.
     pub(crate) lines: Option<crate::loose::Sink>,
-    /// Stop reading a loose file at its first keyed line.
-    pub(crate) head: bool,
     first_line: bool,
     part: PathBuf,
     warn: Option<WarnFn>,
@@ -306,6 +307,7 @@ impl Replay {
             mismatches: Vec::new(),
             stopped: None,
             damaged: None,
+            lossy: None,
             checksums: false,
             newest: 1,
             header: None,
@@ -315,7 +317,6 @@ impl Replay {
             loose_defaults: Vec::new(),
             lines_read: 0,
             lines: None,
-            head: false,
             first_line: false,
             part: PathBuf::new(),
             warn,
@@ -366,7 +367,7 @@ impl Replay {
         let mut body = line.text();
         if self.format.strict && self.format.delimiter != 0 {
             if let Some(z) = memchr::memrchr(0, body) {
-                self.damaged = Some(self.part.clone());
+                self.damage();
                 let n = line.number;
                 match self.markers.on_corruption {
                     Policy::Stop => {
@@ -395,10 +396,12 @@ impl Replay {
         }
         if !self.format.strict {
             let mark = first && line.bom;
-            return self.loose(line.raw, body, mark, (line.number, line.offset), sink);
+            self.loose(line.raw, body, mark, (line.number, line.offset), sink);
+            return true;
         }
         let text = String::from_utf8_lossy(body);
         if matches!(text, Cow::Owned(_)) {
+            self.lossy = Some(self.part.clone());
             self.not_utf8(line.number, line.offset);
         }
         self.strict_line(&text, line, first, sink);
@@ -417,14 +420,7 @@ impl Replay {
     /// without its `\n` and the one `\r` before it, `mark` whether line 1 began with a byte-order
     /// mark, which is part of its key, as TSVZ.py reads it (§5.2: a loose file's data semantics
     /// are implementation-defined; the framer drops it, §4.7), and `at` its number and offset.
-    fn loose(
-        &mut self,
-        raw: &[u8],
-        body: &[u8],
-        mark: bool,
-        at: (u64, u64),
-        sink: &mut dyn Sink,
-    ) -> bool {
+    fn loose(&mut self, raw: &[u8], body: &[u8], mark: bool, at: (u64, u64), sink: &mut dyn Sink) {
         const BOM: &[u8] = b"\xef\xbb\xbf";
         let marked: Vec<u8>;
         let body = if mark {
@@ -444,14 +440,13 @@ impl Replay {
                 Cow::Borrowed(raw)
             };
             lines.lock().expect("a planner never panics").line(&raw);
-            return true;
+            return;
         }
         let text = String::from_utf8_lossy(body);
         if matches!(text, Cow::Owned(_)) {
             self.not_utf8(at.0, at.1);
         }
         self.loose_line(&text, raw.last() == Some(&b'\n'), sink);
-        !(self.head && self.one_column.is_some())
     }
 
     fn not_utf8(&self, number: u64, offset: u64) {
@@ -511,6 +506,7 @@ impl Replay {
             Some(i) => {
                 let computed = self.armed[i].1.hex();
                 if !value.is_empty() && !value.eq_ignore_ascii_case(&computed) {
+                    self.lossy = Some(self.part.clone());
                     self.mismatches.push(Mismatch {
                         part: self.part.clone(),
                         line: number,
@@ -701,9 +697,14 @@ impl Replay {
         sink.put(&cells[0], row, &binding);
     }
 
+    fn damage(&mut self) {
+        self.damaged = Some(self.part.clone());
+        self.lossy = self.damaged.clone();
+    }
+
     /// A member was cut short (§16.6): its whole lines are read.
     pub fn cut_short(&mut self, offset: usize) {
-        self.damaged = Some(self.part.clone());
+        self.damage();
         self.warn(
             Some(offset as u64),
             format!("the member at byte {offset} is cut short; its whole lines are read"),
@@ -712,7 +713,7 @@ impl Replay {
 
     /// A corrupt member (§16.6): what the policy in force says to do with its output (§4.10).
     pub fn corrupt(&mut self, offset: usize, decoded: usize) -> Policy {
-        self.damaged = Some(self.part.clone());
+        self.damage();
         let policy = self.markers.on_corruption;
         let message = match policy {
             Policy::Recover => format!(

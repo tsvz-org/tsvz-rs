@@ -7,7 +7,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: TSVZ.py 5.3 readers of a `.tsv`-family file take a shared lock while they read (byte 0 of
   an open file description lock on Linux, `flock` `LOCK_SH` on macOS), so a rewrite under the file lock is waited
   out. tsvz-rs readers take none: like TSVZ.py 5.2, they can read another process's
-  in-place rewrite part way, and a delete made in that moment can be lost. Compatibility needs nothing on Linux:
+  in-place rewrite part way, and a delete made in that moment can be lost. (Since 0.2.13 a read that a rewrite overtook
+  is made again, ten reads in all. What is left is a read that begins once a rewrite has begun to write and ends before it cuts
+  the file, or before it is done where the new content is no shorter: nothing that the read looks at changes meanwhile. That is
+  microseconds on a local disk, and longer where the write is held up.) Compatibility needs nothing on Linux:
   tsvz-rs's whole-file write lock conflicts with every 5.3 lock (its appends now also wait for Python readers,
   since byte 0 is inside its whole-file lock: slower, not wrong). On macOS tsvz-rs takes `flock` as 5.3 does (since
   0.2.0), which also excludes 5.2's `lockf` (TSVZ's macOS CI job checked it, 2026-11-04), so it holds there too.
@@ -20,6 +23,82 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     Python rewrite".
 - Revisit when: someone shares a file between tsvz-rs and another writer that rewrites it.
 - Approved: 2026-11-04, the user chose "Deferred in tsvz-rs (Recommended)".
+
+### On a full or over-quota NFS share a write can be answered and never stored
+- Kind: deferred
+- What the operator sees: `set`, `append` or `delete` exits 0 though the server refused the bytes as the file was closed; a `pop` prints a
+  row that stays in the store, or loses one whose output went to a file on such a share.
+- The way out: keep the store, and what a `pop` prints, on a local disk, or on a share with room.
+- Why: NFS can hold a refusal back until the file is closed, and that answer is not looked at. (Run with the error injected only.)
+- Revisit when: 0.2.14.
+- Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
+
+### `verify` says nothing of checksum lines that it does not check
+- Kind: deferred
+- What the operator sees: a store whose checksum lines are `md5`, `sha1` or `sha512`, which TSVZ.py writes and tsvz-rs does not know: `verify`
+  exits 0 though it is damaged; a `scrub` of one part drops the lines without a word, and one of several parts compacts them, after which
+  TSVZ.py's `verify` calls the healthy store damaged.
+- The way out: `verify` with TSVZ.py, before a scrub too.
+- Why: such a line is taken for a marker that is not known.
+- Revisit when: 0.2.14.
+- Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
+
+### Commands on a served folder that was moved change the store that is at its old name now
+- Kind: deferred
+- What the operator sees: `tsvz serve data/s.tsvz` runs, `mv data data.old`, then a new `data/`: a `set` or `clear` of `data.old/s.tsvz`
+  goes to that server, which holds the pointer file that was moved along, and the server writes `data/s.tsvz`, exit 0.
+- The way out: `tsvz stop` before the move, or stop the server with SIGTERM after it.
+- Why: the server goes by the store's path, and does not look whether its pointer file is still there.
+- Revisit when: 0.2.14.
+- Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
+
+### A signal to `tsvz serve` cuts long work off, or waits for the store to be read
+- Kind: deferred
+- What the operator sees: (1) SIGTERM or Ctrl-C during a `scrub` that a client asked for: a command whose work goes on for more than 5 s
+  exits 1 (`may or may not have been applied`), though the server finishes it, and so can the writes behind it. (2) While `serve` still
+  reads its store, both do nothing until it has read it (2 s in a small test, longer in a large store).
+- The way out: `tsvz stop`, which waits; SIGKILL while it reads.
+- Why: the signals are taken up once the store is read, and a stop has a time limit of its own.
+- Revisit when: 0.2.14.
+- Noted: 2026-12-25, found by second readings of 0.2.12; a deferral, not asked.
+
+### A server that outlives its login is no longer reached
+- Kind: deferred
+- What the operator sees: a `tsvz serve` started in a login session goes on after the logout, and its socket, in `$XDG_RUNTIME_DIR`, is
+  removed: commands warn and use the files, `tsvz stop` fails, and a new `serve` says that the store is served.
+- The way out: stop it with SIGTERM; start it with `env -u XDG_RUNTIME_DIR`, or as a system service.
+- Why: that folder is private, and goes with the last login. TSVZ.py's server uses it too.
+- Revisit when: 0.2.14, in both tools.
+- Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
+
+### With `-q` a command that could not read the whole store exits 1 without a word
+- Kind: deferred
+- What the operator sees: `tsvz -q read s.tsvz` (`get`, `has`, `len`, `keys` and `pop` too) where a part cannot be read: the rows that could
+  be, exit 1, and nothing on standard error, though `-q` leaves errors.
+- The way out: ask again without `-q`.
+- Why: what is said of it is a warning.
+- Revisit when: 0.2.14.
+- Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
+
+### A new loose file whose first write fails stays, empty
+- Kind: deferred
+- What the operator sees: `tsvz set new.tsv a 1` on a full disk or past a file-size limit exits 1, and an empty `new.tsv` is there. The next
+  `set` writes its row on line 1, which a program that reads the file with a header takes for the header.
+- The way out: remove the empty file first.
+- Why: the write is cut back, and the file it made is left, since another program may have it open by then.
+- Revisit when: 0.2.14.
+- Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
+
+### A loose `scrub` does not follow the strict library reads of TSVZ.py 5.4 and older
+- Kind: deferred
+- What the operator sees: a program that reads a loose file with such a read (`readTSV`, `readTabularFile`: strict unless told otherwise) can
+  lose a key at a `scrub`: with the lines `x<TAB>0`, `b<TAB>1`, `a<TAB>1`, `a<TAB>1<TAB>`, the key `a` is gone for it afterwards. Of
+  40,000 random files of up to 7 lines, 1,125 read otherwise for 3.39 and for 5.4 after a scrub; none did for 5.5 or 5.28, nor in a
+  read that is not strict.
+- The way out: read with TSVZ.py 5.5 or newer.
+- Why: such a read leaves out a row that is not as wide as its file; the scrub keeps the rows that the reads of 5.5 and newer take.
+- Revisit when: 0.2.14.
+- Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
 
 ### Where neither file lock exists, a multi-threaded process can lose its write lock for a moment
 - Kind: known limitation
@@ -103,35 +182,25 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1213, 2026-12-24, not the user's words. To undo, the user says: "wait longer behind a torn end, for the copy that
   stands still".
 
-### A `pop` or `popitem` through a handler can lose its row when a process is killed at the wrong moment
+### A `pop` or `popitem` can lose its row to a kill, and a row that is put back can undo a `delete`
 - Kind: known limitation
-- What the operator sees: the handler deletes the row, then writes its answer, the row's only copy. (1) The handler
-  is killed (SIGKILL, out of memory) after the deletion is written and before the answer is: the command exits 1
-  (`lost the handler`), naming no row, and the row is gone. (2) The client is killed after the answer was written and
-  before it used it: the row is gone. Where the answer cannot be written, the handler puts the row back with
-  `setdefault`; where a row written for its key since stays in its place, or the put-back cannot be written, the row
-  taken is printed on `serve`'s standard error. (3) On the files, without a handler, the command is killed, or cut by a
-  Ctrl-C, after it deleted the row and before it printed it (from 0.2.7 on it deletes first, so that no two commands are
-  given the same row).
+- What the operator sees: the row is deleted first and answered or printed then, so that no two commands are given the same
+  row. (1) A handler that is killed (SIGKILL, out of memory) between the two has lost it: the command exits 1 (`lost the
+  handler`), naming no row. So has a client that is killed before it used the answer, and on the files a command that is
+  killed, or cut by a Ctrl-C, before it printed the row. (2) A row whose answer the handler cannot write, or that the
+  command cannot print, is put back with `setdefault`. A row written for its key since stays in its place, and the row
+  taken is then printed on standard error (`serve`'s, where a handler could not write its answer), as it is where the
+  put-back cannot be written; but a `delete` or `clear` of
+  that key made in between is undone: the row comes back.
 - The way out, where one program takes the rows: `get` the row, use it, then `delete` it.
 - Why: a program killed just after its `pop` has lost the row too, so a kill can always cost one. A client's
   acknowledgement was measured (2026-12-23, prototypes for TSVZ 5.21): it needs a new exchange in both tools, helps
-  new clients only, and gives some rows twice.
-- Revisit when: someone runs a job queue on `pop` and loses a row to a kill.
-- Approved: chief's decisions C1092 and C1172 (on the files), 2026-12-23, not the user's words. To undo, the user says:
-  "a pop through tsvz serve must never lose its row to a kill".
-
-### A `delete` made while a popped row is put back is undone
-- Kind: known limitation
-- What the operator sees: a `pop` or `popitem` whose answer the handler cannot write, or whose row the command cannot
-  print (with a handler or on the files), gets its row put back. A `delete` or `clear` of that key made between the pop
-  and the put-back is not kept: the row comes back.
-- Why: the put-back is a `setdefault`, which keeps a row written since but cannot tell a key deleted since from the one
-  the pop itself deleted.
-- Revisit when: someone meets it. The plan until 0.2.5 was the client's acknowledgement (the entry above), which would
-  have left no put-back.
-- Approved: chief's decisions C1106 and C1172 (on the files), 2026-12-23, not the user's words. To undo, the user says:
-  "a delete must hold while a popped row is put back".
+  new clients only, and gives some rows twice. And the put-back cannot tell a key deleted since from the one that the pop
+  itself deleted.
+- Revisit when: someone runs a job queue on `pop` and loses a row to a kill, or misses such a `delete`.
+- Approved: chief's decisions C1092, C1106 and C1172 (on the files), 2026-12-23, not the user's words. To undo, the user
+  says: "a pop through tsvz serve must never lose its row to a kill", or "a delete must hold while a popped row is put
+  back".
 
 ### A `scrub` killed while it rewrites a part in place can leave a store whose reads miss rows
 - Kind: known limitation
@@ -142,68 +211,84 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   half rewritten; another shape could lose rows. Parts with a free number between them (10, 20, 30) are never rewritten
   in place. A `clear` cut before it was done leaves the rows there. The same whether a handler or the command scrubs.
 - The way out: the scrub's whole new content lies beside the part, in `PART.scrub-<time>-<pid>-<n>.<ext>`, a store of its
-  own that `tsvz read` shows. Stop the programs that write to the store and put that content in the part's place, with
+  own that `tsvz read` shows. Take it only where rows are missing: a `scrub` that was cut before it came to the part, by a
+  Ctrl-C too, leaves the part whole and that copy beside it, and rows written since are not in the copy.
+  Stop the programs that write to the store and put that content in the part's place, with
   the part's owner and mode. The copy is never compressed: for a compressed part compress it first (`zstd < COPY > PART`),
-  or the store reads as empty there. A `scrub` of a store of one part on a full disk warns that it writes no such copy.
+  or the store reads as empty there. A `scrub` of a store of one part on a full disk, or in a directory that takes no file from
+  its user, warns that it writes no such copy (one that has to keep a `.damaged-` copy fails there instead).
   And give `tsvz serve` time before a SIGKILL (systemd's `TimeoutStopSec`).
 - Why: a rewrite in place is not crash-atomic (§19.8), and a file put in the part's place by a rename would lose what
   other writers append to the old one. TSVZ.py has the same limit.
 - Revisit when: somebody's store is cut this way, or the specification gets a mark that says a part is being rewritten.
 - Approved: chief's decision C1131, 2026-12-23, not the user's words. To undo, the user says: "a read must fail when a
-  scrub was cut".
+  scrub was cut". Widened by a directory that takes no file, and the way out with its warning: chief's decision C1427,
+  2026-12-25; to undo: "tsvz-rs Q18 again".
 
 ### A `scrub` or `clear` beside a program whose writes no lock holds back can give up, or lose a row
 - Kind: known limitation
 - What the operator sees: no lock holds back a program that takes none (`>>`), nor, on a cifs (SMB) mount of a Linux client before 7.0,
-  any program while a `scrub` or `clear` reads. Where such a write comes during each of three reads of a one-part store or a loose file,
-  both exit 1 (`the store kept changing`) and rewrite nothing. A row that `>>` writes while the file is being rewritten is lost, and
-  nothing says so (measured: 1 of 59 rows in one of two runs, scrubs in a loop at 20 MB; 0.2.9 the same).
+  any program while a `scrub` or `clear` reads. Where such a write comes during each of three tries at a one-part store or a loose file,
+  both exit 1 (`the store kept changing`) and rewrite nothing. A row that comes while the file is rewritten stays, and counts as such a
+  write; one that comes in the instant between the look at the file's size and the cut is still lost, and on macOS one that comes
+  while a rewrite makes the file longer can be. (Up to 0.2.12 every row that `>>`
+  wrote during the rewrite was: 1 of 59 in one of two runs, scrubs in a loop at 20 MB.)
 - The way out: write with `tsvz set` or `append`; on such a mount, or with `>>`, stop the writers for the scrub.
-- Why: a rewrite in place cannot see an append that takes no lock.
+- Why: a rewrite in place cannot hold back an append that takes no lock.
 - Revisit when: somebody's nightly `scrub` fails this way, or loses a row.
 - Approved: chief's decision C1252, 2026-12-24, not the user's words. To undo, the user says: "no entry for it".
+  Narrowed in what is lost, widened in what counts as a try: chief's decision C1427, 2026-12-25; to undo: "tsvz-rs Q18 again".
 
-### An append that makes a loose compressed file and finds no memory to compress leaves it empty
-- Kind: deferred
-- What the operator sees: `tsvz set new.csv.xz a 1` under a tight `ulimit -v` ends with `out of memory`, exit 1, and an empty `new.csv.xz` stays. The next `set`
-  then writes its row on the first line, where a new file gets an empty line first: a program that takes the first line for the header (TSVZ.py, given a
-  header) takes that row for it. 0.2.11 and before do the same.
-- The way out: remove the empty file, then try again with more memory.
-- Why: the file is made before the row is compressed.
-- Revisit when: 0.2.13.
-- Noted: 2026-12-24, found by the review of 0.2.12 (read, not run); a deferral, not asked.
-
-### On a 32-bit system a `.zst` store with a window over 128 MiB is still taken for damaged
-- Kind: deferred
-- What the operator sees: with a tsvz built for 32 bits, `len` of a healthy store made by `zstd --long=28` or more says 0, and a `scrub` leaves it
-  without its rows, both with exit 0; the scrub keeps the old bytes in a `.damaged-` copy. 0.2.11 and before do the same. TSVZ.py reads windows up to
-  1 GiB there.
-- The way out: compress it again without `--long`, or read it on a 64-bit system.
-- Why: the limit that tsvz asks zstd for, 2 GiB, is more than zstd takes on 32 bits, so zstd's own stays.
-- Revisit when: 0.2.13.
-- Noted: 2026-12-24, found by the review of 0.2.12 (read, not run); a deferral, not asked.
-
-### A loose scrub does not follow a TSVZ.py reader given a one-column header for a multi-column file
+### A `.zst` part whose damaged header asks for a large window ends a read where there is not that much memory
 - Kind: known limitation
-- What the operator sees: a TSVZ.py program that reads a multi-column loose file through a header of one cell (or
-  through a header line 1 does not hold, when the first keyed line after line 1 is a key alone) can, after a scrub,
-  lose the keys the command line reads as deleted. Measured on random files: 3,112 of 4,129 such files read
-  otherwise given line 1's header, and 10,274 of 13,494 given another; 0.2.3 changed 3,206 and 10,294, and TSVZ.py's
-  own scrub changes them too.
-- Why: that reader reads every key ever written as a row, so following it would let the scrub remove nothing (a
-  399,981-line queue file stayed 399,981 lines). Only the line that sets its column count stays.
+- What the operator sees: only under `ulimit -v`, strict overcommit, or on a machine whose memory and swap together are smaller
+  than what the damaged header asks for (128 MiB to 2 GiB; on a 32-bit system to 1 GiB): a read stops there with `out of memory`
+  and exit 1, and does not print the rest of that part; `scrub` exits 1 until it runs on a larger machine. The store is untouched.
+  0.2.11 read on past such a part.
+- Why: what the header asks for cannot be told from what a healthy store needs, and 0.2.11, which refused both, emptied healthy
+  stores at a `scrub`. TSVZ.py 5.27 takes it for no memory too.
+- Revisit when: somebody meets it.
+- Approved: chief's decision C1304, 2026-12-25, not the user's words; the user is told. To undo, the user says: "read on past a part that
+  asks for more memory than there is".
+
+### A TSVZ.py reader given arguments of its own can read a scrubbed loose file otherwise
+- Kind: known limitation
+- What the operator sees: a TSVZ.py program that reads a loose file in one of these ways can, after a `scrub`, read other rows
+  than before it. Measured on random files; TSVZ.py's own scrub changes such files too:
+  - A header of one cell for a file of several columns, or one that line 1 does not hold where the first keyed line after
+    line 1 is a key alone, loses the keys that the command line reads as deleted: 3,112 of 4,129 such files read otherwise
+    given line 1's header, 10,274 of 13,494 given another.
+  - A strict reader with its own column count reads 12.7% of the files otherwise (TSVZ.py's scrub: 11.9%), one with its own
+    defaults 5.2% (6.1%), and a `lastLineOnly` read 20.8% (25.1%).
+  - One that reads a file in its own encoding (`encoding='cp1252'`) can get a key's old value, a deleted key back, or lose a key: where
+    two keys differ only in a no-break space at the end (`bob`, `bob<0xA0>`; in latin-1 also 0x85), and in a `.psv` file in cp932, GBK or
+    Big5, some of whose characters hold the byte of `|`. Scrub such a file from Python: `TSVZ.scrubTabularFile('f.csv', encoding='cp1252')`;
+    TSVZ.py's command has no option for it.
+- Why: the first reads every key ever written as a row, so following it would let the scrub remove nothing (a 399,981-line
+  queue file stayed 399,981 lines); only the line that sets its column count stays. Each column count would be a reader of
+  its own to follow, and a last-line read goes by position.
 - Revisit when: someone reads a loose file that way.
-- Approved: chief's decision C250, 2026-11-25 (not the user's words; the user may reverse it: "leave the
-  one-column-header reader an open finding").
+- Approved: chief's decisions C250 and C251, 2026-11-25 (not the user's words; the user may reverse them: "leave the
+  one-column-header reader an open finding", "leave the strict-reader scrub cases open findings"). The one with an encoding of its own:
+  chief's decision C1427, 2026-12-25; to undo: "tsvz-rs Q18 again".
 
-### A loose scrub does not follow a strict TSVZ.py reader told its own column count or defaults, or a last-line read
+### tsvz-rs cannot use a store whose path is not UTF-8
 - Kind: known limitation
-- What the operator sees: a strict TSVZ.py reader given its own column count or its own defaults, or a
-  `lastLineOnly` read, can read a scrubbed loose file otherwise. Measured on random files: with its own column count
-  12.7% (0.2.3 15.6%, TSVZ.py's own scrub 11.9%), with its own defaults 5.2% (0.2.3 10.3%, TSVZ.py 6.1%), a
-  `lastLineOnly` read 20.8% (0.2.3 23.4%, TSVZ.py 25.1%).
-- Why: each column count would be a reader of its own for the scrub to follow, and a last-line read is positional,
-  so following them leaves little to remove.
-- Revisit when: a user of such a reader appears.
-- Approved: chief's decision C251, 2026-11-25 (not the user's words; the user may reverse it: "leave the
-  strict-reader scrub cases open findings").
+- What the operator sees: where the name of a file or folder in the path of a store, as it is given, is not UTF-8, every `tsvz` command
+  exits 2 (`an argument is not valid UTF-8`) and writes nothing, and the library returns `Error::BadPath`. TSVZ.py opens such a store.
+- The way out: use TSVZ.py, or rename. Where only the name of a folder is not UTF-8, run `tsvz` from inside it, with a path that does
+  not name it.
+- Why: paths are text throughout.
+- Revisit when: someone has such a path.
+- Approved: chief's decision C1361, 2026-12-25, not the user's words. To undo, the user says: "tsvz-rs must open a store whatever
+  bytes its path has".
+
+### A `scrub` does not bring the access control lists of a store's parts together
+- Kind: deferred
+- What the operator sees: a `scrub` of a store of several parts goes by their modes, owners and groups. Access control lists
+  (`setfacl`) hold through it where every part has the same one and the folder has it as its default. Where they differ, or
+  only some parts have one, look at who may read the parts afterwards (`getfacl`), and set the lists again.
+- The way out: before the `scrub`, give all parts the same list, and the folder that list as its default (`setfacl -d`).
+- Why: lists are not copied or compared yet.
+- Revisit when: 0.2.14.
+- Noted: 2026-12-25, found by the reviews of 0.2.13; a deferral, not asked.

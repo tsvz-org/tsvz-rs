@@ -57,12 +57,9 @@ pub struct Options {
     /// (§19.10.3): a rewrite reads all it compacts. [`Options::verify`] reads every part too
     /// (§19.10.4).
     pub(crate) every_part: bool,
-    /// Read a loose file only as far as its first keyed line, which sets its column count
-    /// ([`Store::one_column`]), and no further than its first `head` bytes as stored: a decision
-    /// made from that line then never rests on a line appended since ([`crate::write::Seen`]). A
-    /// compressed file's member is still decoded to its check before its lines are used (§16.6), a
-    /// few MiB at a time when it passes the check.
-    pub(crate) head: Option<u64>,
+    /// The caller tells by the parts' stamps whether another program wrote to them meanwhile, and reads
+    /// again itself (a rewrite; its planner is given each line once): this read does not look.
+    pub(crate) stamped: bool,
     /// The store is read once: what a [`Store::refresh`] compares ([`Follow::known`]) is not taken
     /// (of 100 MB in 5 to 13 ms, where a `get` takes 60).
     pub(crate) once: bool,
@@ -276,6 +273,26 @@ impl Known {
         }
     }
 
+    /// Of the first `len` bytes of `file`; None where it is shorter.
+    fn of(file: &File, len: u64) -> std::io::Result<Option<Known>> {
+        let mut known = Known::default();
+        let mut buf = vec![0u8; len.min(1 << 20) as usize];
+        let mut at = 0;
+        while at < len {
+            let want = buf.len().min((len - at) as usize);
+            match file.read_at(&mut buf[..want], at) {
+                Ok(0) => return Ok(None),
+                Ok(n) => {
+                    known.update(&buf[..n]);
+                    at += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Some(known))
+    }
+
     fn value(&self) -> (u32, u32) {
         (self.crc32.clone().finalize(), self.crc32c)
     }
@@ -286,7 +303,7 @@ impl Known {
 pub(crate) struct Follow {
     /// The directory as it was just before the parts were last listed, where its timestamp is
     /// kept and was old enough to show a change ([`parts::DirTrust`]), and part 0 was no symbolic
-    /// link in that listing ([`parts::list_linked`]); else None, and the next check lists.
+    /// link in that listing ([`parts::Listing`]); else None, and the next check lists.
     pub dir: Option<parts::DirStamp>,
     pub stamps: Vec<Option<Stamp>>,
     /// Offset just after the last committed line of the last part (plain parts only).
@@ -355,8 +372,11 @@ impl Hold {
     }
 }
 
-/// How many times a store is read when an earlier part changes under the read.
-const READS: usize = 3;
+/// How many times a store is read where another program rewrites a part under the read, or takes one away.
+/// Each time costs a read only where that was so again. So many that a `len` beside programs that rewrite a
+/// small file all the time (`popitem` in a file of one column) gives up in none of a million, where one read
+/// in ten of theirs meets a rewrite and three gave up in one of a thousand (reckoned, not measured).
+pub(crate) const READS: usize = 10;
 
 /// How much of what was appended is held, and replayed, at a time: a handler that was only written to
 /// has gigabytes to take in at its first read. Little beside those, and so much that nearly every
@@ -369,7 +389,7 @@ thread_local! {
     static PIECES: std::cell::Cell<u64> = const { std::cell::Cell::new(PIECE) };
     static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many more reads this thread takes as torn: for tests.
-    static TORN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TORN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many times this thread compared what was read of a part ([`begins_with`]): for tests.
     pub(crate) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -454,24 +474,29 @@ impl SnapshotLines {
 /// false, the part ends or a data error stops it; a compressed one's decoded member after member (a
 /// line can span members; gzip's zero padding between them is skipped). What a page decodes before an
 /// error is dropped with it. The output is used before its member's check, so what it says is only a
-/// first look. The framer, for a last line that no newline ends. An error where a read fails, or a
-/// decoder gets no memory.
+/// first look. The framer, for a last line that no newline ends, and whether a whole read of the part
+/// gives these lines too. It need not where a member does not decode, or does not end before the next
+/// one begins: the bytes of such a one, cut short, stop there (§16.6), and what a decoder makes of those
+/// after them is no line of the part. An error where a read fails, or a decoder gets no memory.
 fn first_lines(
     codec: Option<Codec>,
     reader: &mut impl Read,
     first: usize,
     on_line: &mut dyn FnMut(&Line<'_>) -> bool,
-) -> std::io::Result<Framer> {
+) -> std::io::Result<(Framer, bool)> {
     // (one is made where a member begins)
     let mut decoder = codec::Decoder::Unsupported;
     let mut between = true;
+    // The bytes read of the member, where in them another begins, and how many the decoder took.
+    let (mut member, mut next_one, mut taken) = (Vec::new(), None, 0);
+    let mut sure = true;
     let mut framer = Framer::new();
     let (mut page, mut out) = (Vec::new(), Vec::new());
     let mut next = first;
     loop {
         page.resize(next, 0);
         let n = match reader.read(&mut page) {
-            Ok(0) => return Ok(framer),
+            Ok(0) => return Ok((framer, sure && between)),
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -480,10 +505,13 @@ fn first_lines(
         let mut input = &page[..n];
         let Some(codec) = codec else {
             if !framer.push(input, on_line) {
-                return Ok(framer);
+                return Ok((framer, true));
             }
             continue;
         };
+        if !between {
+            next_one = next_one.or(codec::next_start(&mut member, input, codec)?);
+        }
         // The last step filled its room: the decoder may have output still to give.
         let mut pending = false;
         while !input.is_empty() || pending {
@@ -497,16 +525,21 @@ fn first_lines(
                 }
                 decoder = codec::Decoder::new(codec)?;
                 between = false;
+                member.clear();
+                taken = 0;
+                next_one = codec::next_start(&mut member, input, codec)?;
             }
             out.clear();
             // No more output at a time than a member of the default size, however well a page
             // compresses.
             let room = DEFAULT_MEMBER_SIZE as usize;
             let Some((used, ended)) = decoder.feed_upto(input, &mut out, room)? else {
-                return Ok(framer);
+                return Ok((framer, false));
             };
+            taken += used;
+            sure &= next_one.is_none_or(|at| ended && taken <= at);
             if !framer.push(&out, on_line) {
-                return Ok(framer);
+                return Ok((framer, sure));
             }
             pending = !ended && out.len() >= room;
             if ended {
@@ -515,6 +548,8 @@ fn first_lines(
                 input = &input[used.max(1).min(input.len())..];
             } else if pending {
                 input = &input[used..]; // on with the rest of the page, or what it still gives
+            } else if used < input.len() {
+                return Ok((framer, false)); // the decoder takes no more
             } else {
                 break;
             }
@@ -531,8 +566,9 @@ const COUNT_HINT: usize = 1 << 8;
 /// How many cells the first keyed line has, its key's included, of the loose file `file`, open to be
 /// read: what a reader counts its columns by. None where its first `size` bytes hold no keyed line.
 /// It reads them no further than that line, a compressed file's as they decode ([`first_lines`]): an
-/// append asks this under its lock, and does not wait until a member of 100 MB has passed its
-/// check. It opens nothing, so a classic lock stays (docs/limitations.md).
+/// append and a delete ask this under their lock, and do not wait until a member of 100 MB has passed
+/// its check. Only a file whose first members are damaged is read as a whole read reads it, up to
+/// that line. It opens nothing, so a classic lock stays (docs/limitations.md).
 pub(crate) fn first_count(
     mut file: &File,
     size: u64,
@@ -549,10 +585,27 @@ pub(crate) fn first_count(
     }
     let mut cells = None;
     file.seek(SeekFrom::Start(0))?;
-    let framer = first_lines(codec, &mut file.take(size), COUNT_HINT, &mut |l| {
+    let (mut framer, sure) = first_lines(codec, &mut file.take(size), COUNT_HINT, &mut |l| {
         cells = count(l.raw, l.bom);
         cells.is_none()
     })?;
+    if let (Some(codec), false) = (codec, sure) {
+        (framer, cells) = (Framer::new(), None);
+        let mut on_line = |l: &Line<'_>| {
+            cells = count(l.raw, l.bom);
+            cells.is_none()
+        };
+        codec::read_items(codec, file, &mut |item| match item {
+            // (no marker counts in a loose file, so what a corrupt member gave is used, §4.10)
+            Item::Data(out) | Item::CutShort { out, .. } | Item::Corrupt { out, .. } => {
+                framer.push(&out, &mut on_line)
+            }
+            Item::Break => {
+                framer.brk();
+                true
+            }
+        })?;
+    }
     Ok(cells.or_else(|| count(framer.tail(), framer.tail_after_bom())))
 }
 
@@ -616,26 +669,18 @@ impl Feed<'_> {
     }
 }
 
+/// Whether `e` says that a part that was listed is gone since: another program renamed or removed it. (A
+/// link that leads nowhere is still there.)
+fn gone(e: &Error) -> bool {
+    matches!(e, Error::Io { path, source } if source.kind() == std::io::ErrorKind::NotFound
+        && std::fs::symlink_metadata(path).is_err())
+}
+
 /// Whether `file` begins with the `len` bytes that `known` was taken of.
 fn begins_with(file: &File, len: u64, known: &Known) -> std::io::Result<bool> {
     #[cfg(test)]
     COMPARED.with(|n| n.set(n.get() + 1));
-    let mut now = Known::default();
-    let mut buf = vec![0u8; len.min(1 << 20) as usize];
-    let mut at = 0;
-    while at < len {
-        let want = buf.len().min((len - at) as usize);
-        match file.read_at(&mut buf[..want], at) {
-            Ok(0) => return Ok(false),
-            Ok(n) => {
-                now.update(&buf[..n]);
-                at += n as u64;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(now.value() == known.value())
+    Ok(Known::of(file, len)?.is_some_and(|now| now.value() == known.value()))
 }
 
 /// A store read from its files. It keeps its last part open, to follow what is appended to it
@@ -652,10 +697,18 @@ pub struct Store {
     /// Read only the first this many parts (a prefix to snapshot, §19.2).
     limit: Option<usize>,
     pub(crate) follow: Follow,
-    /// An earlier part kept changing while the store was read (an in-place rewrite, §19.8), so the
+    /// A part kept changing while the store was read (an in-place rewrite, §19.8: an earlier one in any way, the
+    /// last by more than appends), so the
     /// read may be torn; or a part could not be read for a reason that may pass ([`Store::skip`]).
     /// The next look reads the store again.
     torn: bool,
+    /// This read is made since the one before it was overtaken: it looks closer ([`Store::read_part`]).
+    again: bool,
+    /// A part that was listed was gone when it was to be read: the store is read again.
+    vanished: bool,
+    /// Another program changed the last part under the read, and not by an append alone: a rewrite in place
+    /// (a scrub, a clear), after which the read went on in the new bytes. The store is read again.
+    overtaken: bool,
     /// The last part (plain), kept open to follow what is appended to it: no other file takes its
     /// inode meanwhile.
     last: Option<File>,
@@ -713,7 +766,9 @@ impl Store {
     }
 
     /// Readers take no lock, and an earlier part may be rewritten in place while it is read (a
-    /// scrub, §19.8): a read that finds one changed afterwards reads the store again, up to
+    /// scrub, §19.8), or a listed one be renamed or removed before it is opened (a rotation, §19.5): a
+    /// read that finds one changed so reads the store again, the last one too, where more than an append
+    /// came to it meanwhile, up to
     /// [`READS`] times, then is taken as torn ([`Store::incomplete`]).
     /// What was learnt of the directory (`dirs`) is kept from one read to the next.
     fn open_limited(
@@ -722,43 +777,66 @@ impl Store {
         limit: Option<usize>,
         dirs: parts::DirTrust,
     ) -> Result<Store, Error> {
-        let mut store = Store::open_once(path, options.clone(), limit, dirs)?;
-        for _ in 1..READS {
-            if store.earlier_parts_kept() {
+        // What one read said, the next does not say again.
+        let said = options.warnings.clone();
+        let options = Options {
+            warnings: crate::error::once(said.clone()),
+            ..options
+        };
+        let (mut dirs, mut again) = (dirs, false);
+        for left in (0..READS).rev() {
+            let mut store = match Store::open_once(path, options.clone(), limit, dirs, again) {
+                Err(e) if left > 0 && gone(&e) => continue,
+                store => store?,
+            };
+            let kept = store.parts_kept();
+            if kept || left == 0 {
+                store.torn |= !kept;
+                if let (false, Some(w)) = (kept, &options.warnings) {
+                    w(&Warning {
+                        part: store.path.clone(),
+                        offset: None,
+                        message: format!(
+                            "its parts kept changing, not by appends alone, while they were read ({READS} reads); the read may be torn"
+                        ),
+                    });
+                }
+                store.replay.set_warn(said.clone());
+                store.options.warnings = said;
                 return Ok(store);
             }
-            store = Store::open_once(path, options.clone(), limit, store.dirs)?;
+            (dirs, again) = (store.dirs, again || store.overtaken);
         }
-        if !store.earlier_parts_kept() {
-            store.torn = true;
-            if let Some(w) = &store.options.warnings {
-                w(&Warning {
-                    part: store.path.clone(),
-                    offset: None,
-                    message: format!(
-                        "the parts before the last kept changing while they were read ({READS} reads); the read may be torn"
-                    ),
-                });
-            }
-        }
-        Ok(store)
+        unreachable!("the last read is returned")
     }
 
-    /// Whether every part but the last is as it was when it was opened.
-    fn earlier_parts_kept(&self) -> bool {
+    /// Whether every part but the last is as it was when it was opened, and none was gone by then.
+    fn parts_kept(&self) -> bool {
         #[cfg(test)]
         if TORN.with(|t| t.replace(t.get().saturating_sub(1))) > 0 {
             return false;
         }
         let earlier = self.parts.len().saturating_sub(1);
-        self.parts[..earlier].iter().enumerate().all(|(i, p)| {
-            let then = self.follow.stamps.get(i).copied().flatten();
-            match std::fs::metadata(&p.path) {
-                Ok(meta) => then == Some(Stamp::of(&meta)),
-                // One that could not be looked at then either was skipped, not changed.
-                Err(e) => then.is_none() && e.kind() != std::io::ErrorKind::NotFound,
+        !self.vanished && !self.overtaken && (0..earlier).all(|i| self.look(i).1)
+    }
+
+    /// Part `i` as it is now, None where it cannot be looked at (a link that leads nowhere, a directory
+    /// that may not be entered), and whether it is as it was at the last look: one that could not be
+    /// looked at then either is, but not one whose name is gone.
+    fn look(&self, i: usize) -> (Option<Stamp>, bool) {
+        let path = &self.parts[i].path;
+        let then = self.follow.stamps.get(i).copied().flatten();
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                let now = Some(Stamp::of(&meta));
+                (now, now == then)
             }
-        })
+            Err(e) => {
+                let gone = e.kind() == std::io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(path).is_err();
+                (None, then.is_none() && !gone)
+            }
+        }
     }
 
     /// Read the store once: from the last part whose first lines look like a snapshot part's
@@ -770,6 +848,7 @@ impl Store {
         options: Options,
         limit: Option<usize>,
         mut dirs: parts::DirTrust,
+        again: bool,
     ) -> Result<Store, Error> {
         let path = path.to_path_buf();
         let mut format = name::format_of(&path).ok_or_else(|| Error::BadPath(path.clone()))?;
@@ -793,7 +872,6 @@ impl Store {
             if !format.strict {
                 replay.lines = options.lines.clone();
             }
-            replay.head = options.head.is_some() && !format.strict;
             // A loose rewrite works on the lines it keeps and reads no row: no key is wanted.
             let no_rows = Scope::Keys(Vec::new());
             let scope = if options.lines.is_some() && !format.strict {
@@ -812,6 +890,9 @@ impl Store {
                 limit,
                 follow: Follow::default(),
                 torn: false,
+                vanished: false,
+                overtaken: false,
+                again,
                 last: None,
                 dirs,
                 start: 0,
@@ -835,12 +916,25 @@ impl Store {
     fn load(&mut self, below: usize, hold: &Hold) -> Result<(), Error> {
         // Sampled before the listing, so that a name made meanwhile shows as a change.
         let dir = self.dirs.stamp(&self.path);
-        let (mut list, linked) = parts::list_linked(&self.path)?;
+        let parts::Listing {
+            parts: mut list,
+            linked,
+            notes,
+        } = parts::listing(&self.path)?;
         if let Some(n) = self.limit {
             list.truncate(n);
         }
         if list.is_empty() {
             return Err(Error::Missing(self.path.clone()));
+        }
+        if let Some(w) = &self.options.warnings {
+            for message in notes {
+                w(&Warning {
+                    part: self.path.clone(),
+                    offset: None,
+                    message,
+                });
+            }
         }
         let skips = self.format.strict && !self.options.verify && !self.options.every_part;
         self.start = if skips {
@@ -917,9 +1011,6 @@ impl Store {
         judge: Option<&mut SnapshotLines>,
     ) -> Result<(), Error> {
         let file = File::open(&part.path).map_err(|e| Error::io(&part.path, e))?;
-        // A head read takes the file's first bytes only; any other read, all of it.
-        let within = self.options.head.filter(|_| self.replay.head);
-        let mut reader = Read::take(&file, within.unwrap_or(u64::MAX));
         let meta = file.metadata().map_err(|e| Error::io(&part.path, e))?;
         if meta.is_dir() {
             return Err(Error::io(
@@ -933,14 +1024,6 @@ impl Store {
         if part.codec.is_some_and(|c| !c.supported()) {
             return Err(unsupported(part));
         }
-        // A read that stops at a file's first keyed line holds about as much of a compressed member
-        // as a member of the default size ([`codec::read_items`] says what more): a larger one is
-        // decoded again once it passed its check. A whole read holds each member's output once.
-        let keep = if self.replay.head {
-            DEFAULT_MEMBER_SIZE as usize
-        } else {
-            usize::MAX
-        };
         let mut feed = Feed {
             replay: &mut self.replay,
             table: &mut self.table,
@@ -948,14 +1031,23 @@ impl Store {
         };
         let mut framer = Framer::new();
         let mut got = 0; // where the part ended as it was read
-        let mut known = (last && !self.options.once).then(Known::default);
+        // Whether another program rewrites the last part under this read, which then goes on in new bytes, its
+        // stamp says, but not whether it was an append. That takes a compare of all that was read, which has
+        // to be made ready as it is read, for a tenth of a read more: so only where the part was written to
+        // lately, as a program that goes on writing leaves it, and by a read that follows one overtaken. (A
+        // compressed part is not read from one end to the other: its bytes are taken before it.)
+        let looks = last && !self.options.stamped;
+        let closer = looks && (self.again || stamp.lately());
+        let mut known = (last && (!self.options.once || closer)).then(Known::default);
+        let before = match part.codec {
+            Some(_) if closer => {
+                Known::of(&file, stamp.size).map_err(|e| Error::io(&part.path, e))?
+            }
+            _ => None,
+        };
         match part.codec {
             Some(codec) => {
-                let src = codec::Prefix {
-                    src: &file,
-                    len: within.unwrap_or(u64::MAX),
-                };
-                got = codec::read_items(codec, &src, keep, &mut |item| match item {
+                got = codec::read_items(codec, &file, &mut |item| match item {
                     Item::Data(out) => framer.push(&out, &mut |l| feed.line(l)),
                     Item::CutShort { offset, out } => {
                         feed.damage();
@@ -981,7 +1073,7 @@ impl Store {
             None => {
                 let mut buf = vec![0u8; 1 << 20];
                 loop {
-                    let n = match reader.read(&mut buf) {
+                    let n = match (&file).read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => n,
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -997,19 +1089,29 @@ impl Store {
                 }
             }
         }
+        if looks {
+            let io = |e: std::io::Error| Error::io(&part.path, e);
+            let was = match part.codec {
+                Some(_) => before.as_ref().map(|known| (stamp.size, known)),
+                None => known.as_ref().map(|known| (got, known)),
+            };
+            self.overtaken = Stamp::of(&file.metadata().map_err(io)?) != stamp
+                && match was {
+                    Some((len, known)) => !begins_with(&file, len, known).map_err(io)?,
+                    None => true,
+                };
+        }
         if self.replay.stopped.is_some() {
             return Ok(());
         }
-        if last && within.is_none() {
+        if last {
             // As far as it was read, as in [`Store::follow_append`].
             let size = stamp.size.min(got);
             *self.follow.stamps.last_mut().expect("pushed above") = Some(Stamp { size, ..stamp });
         }
         if self.format.strict {
             self.replay.tail(framer.tail().len());
-        } else if (!framer.tail().is_empty() || framer.tail_after_bom())
-            && !(self.replay.head && self.replay.one_column.is_some())
-        {
+        } else if !framer.tail().is_empty() || framer.tail_after_bom() {
             // TSVZ.py reads a loose file's unterminated last line as a line (a file of only a
             // byte-order mark holds one: the mark).
             let at = (framer.number() + 1, framer.committed());
@@ -1021,6 +1123,7 @@ impl Store {
             self.follow.offset = framer.committed();
             self.follow.line = framer.number();
             self.follow.tail = framer.tail().to_vec();
+            let known = known.filter(|_| !self.options.once);
             self.follow.racy = racy && known.is_some();
             self.follow.known = known;
             self.last = Some(file);
@@ -1031,16 +1134,24 @@ impl Store {
     /// Record part `i` as skipped: it could not be read (§21.8.5). The replay goes on with the
     /// next part from the state it had reached.
     fn skip(&mut self, i: usize, part: &parts::Part, e: &Error) {
+        self.unreadable.push(part.path.clone());
         if self.follow.stamps.len() == i {
             let meta = std::fs::metadata(&part.path).ok();
             self.follow.stamps.push(meta.map(|m| Stamp::of(&m)));
         }
+        if gone(e) {
+            self.vanished = true;
+            return;
+        }
         let reason = match e {
             Error::Io { source, .. } => {
                 use std::io::ErrorKind::{IsADirectory, NotFound, PermissionDenied};
-                if !matches!(source.kind(), IsADirectory | NotFound | PermissionDenied) {
+                if self.follow.stamps[i].is_some()
+                    && !matches!(source.kind(), IsADirectory | NotFound | PermissionDenied)
+                {
                     // It may pass (no free descriptor, a failed read), which the file does not
-                    // show: the next look reads the store again.
+                    // show: the next look reads the store again. (Of a part that cannot be looked at
+                    // the next look shows it.)
                     self.torn = true;
                 }
                 source.to_string()
@@ -1056,7 +1167,6 @@ impl Store {
                 ),
             });
         }
-        self.unreadable.push(part.path.clone());
     }
 
     pub fn path(&self) -> &Path {
@@ -1158,6 +1268,16 @@ impl Store {
         self.marked
     }
 
+    /// Whether this read began at a snapshot part and left out the parts before it (§19.10.3).
+    pub(crate) fn skipped_parts(&self) -> bool {
+        self.start > 0
+    }
+
+    /// Whether another program rewrote the last part under every one of the reads that were made.
+    pub(crate) fn overtaken(&self) -> bool {
+        self.overtaken
+    }
+
     /// The highest spec version a `#_version_#` line of the read declared (1 when none did).
     pub(crate) fn newest_version(&self) -> u64 {
         self.replay.newest
@@ -1175,7 +1295,11 @@ impl Store {
         if now.is_some() && now == self.follow.dir {
             return Ok(true);
         }
-        let (mut listed, linked) = parts::list_linked(&self.path)?;
+        let parts::Listing {
+            parts: mut listed,
+            linked,
+            ..
+        } = parts::listing(&self.path)?;
         if let Some(n) = self.limit {
             listed.truncate(n);
         }
@@ -1200,19 +1324,20 @@ impl Store {
         &self.unreadable
     }
 
-    /// Whether the read missed something: a part was skipped, or a `stop` policy ended it
-    /// (§4.10). Such a read has failed, and nothing should be changed on its strength.
+    /// Whether the read missed something: a part was skipped, a `stop` policy ended it (§4.10), or other
+    /// programs rewrote the store under every one of ten reads. Such a read has failed, and nothing should be
+    /// changed on its strength.
     pub fn incomplete(&self) -> bool {
         self.replay.stopped.is_some() || !self.unreadable.is_empty() || self.torn
     }
 
     pub fn damaged(&self) -> bool {
-        self.last_damaged().is_some()
+        self.replay.damaged.is_some()
     }
 
-    /// The last part in which the read met damage.
-    pub(crate) fn last_damaged(&self) -> Option<&Path> {
-        self.replay.damaged.as_deref()
+    /// The last part that a rewrite keeps a copy of ([`Replay::lossy`]).
+    pub(crate) fn lossy(&self) -> Option<&Path> {
+        self.replay.lossy.as_deref()
     }
 
     pub fn mismatches(&self) -> &[Mismatch] {
@@ -1254,13 +1379,9 @@ impl Store {
             return Ok(None);
         }
         for i in 0..self.parts.len() {
-            let stamp = match std::fs::metadata(&self.parts[i].path) {
-                Ok(meta) => Stamp::of(&meta),
-                Err(_) => return Ok(None),
-            };
+            let (now, same) = self.look(i);
             let last = i + 1 == self.parts.len();
-            let same = self.follow.stamps.get(i).copied().flatten() == Some(stamp);
-            if last && (!same || self.follow.racy) {
+            if let (true, Some(stamp)) = (last && (!same || self.follow.racy), now) {
                 // (an append of its own moved the stamp: one that stands still is another program's)
                 let mut own = !same && own == Some(stamp);
                 let mut done = Refreshed::Unchanged;
@@ -1841,14 +1962,190 @@ mod tests {
 
     #[test]
     fn the_parts_before_a_snapshot_part_are_not_read() {
-        // Part 1 cannot be read (a link to itself): the read never opens it.
+        // Part 1 cannot be read (a link to itself, or one that leads nowhere, which was taken for a part
+        // that changed under the read): the read never opens it, nor do the looks after it read the
+        // store again for it.
+        for to in ["s.tsvz.1", "gone"] {
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "s.tsvz", b"x\t0\n");
+            std::os::unix::fs::symlink(to, dir.path().join("s.tsvz.1")).unwrap();
+            write(dir.path(), "s.tsvz.2", b"#_snapshot_#\nb\t2\n");
+            let mut s = Store::open(dir.path().join("s.tsvz"), Options::default()).unwrap();
+            assert_eq!(keys(&s), ["b"]);
+            assert!(!s.incomplete(), "{to}");
+            for _ in 0..2 {
+                assert_eq!(s.refresh().unwrap(), Refreshed::Unchanged, "{to}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_last_part_rewritten_under_the_read_is_read_again() {
+        // A scrub or a clear rewrites the file in place while a read is within it. The read went on in the
+        // new bytes: an old value, a key that was deleted, and not one that was new, and nothing said so.
+        // (Line 1 warns as it is read, a page before the rest: the other program comes in then.)
+        let noise = noise("", 50_000); // over 1 MiB, what a read takes at a time
+        let old = format!("k\told\ngone\t1\n{noise}k\tnew\ngone\nadded\t1\n");
+        let short = String::from("k\tnew\nadded\t1\n");
+        let long = format!("k\tnew\nadded\t1\n{noise}{noise}");
+        let same = {
+            let start = format!("{short}{noise}#");
+            let pad = " ".repeat(old.len() - start.len() - 1);
+            format!("{start}{pad}\n")
+        };
+        for codec in [None, Some(Codec::Gzip)] {
+            let bytes = |text: &str| match codec {
+                None => [&b"a\t\xff\n"[..], text.as_bytes()].concat(),
+                Some(codec) => [&b"a\t\xff\n"[..], text.as_bytes()]
+                    .map(|t| codec::encode_members(codec, t, 1 << 20).unwrap())
+                    .concat(),
+            };
+            for (what, new) in [("short", &short), ("same", &same), ("long", &long)] {
+                // (written to lately, or, by this clock, long ago)
+                for (once, ahead) in [(true, 0), (true, 10), (false, 0), (false, 10)] {
+                    let _clock = parts::RunAhead::by(ahead);
+                    let dir = tempfile::tempdir().unwrap();
+                    let name = codec.map_or("s.tsvz", |_| "s.tsvz.gz");
+                    let p = write(dir.path(), name, &bytes(&old));
+                    // (half a second ago: a coarse clock can give the rewrite the time of this write)
+                    let then = std::time::SystemTime::now() - std::time::Duration::from_millis(500);
+                    fs::File::open(&p).unwrap().set_modified(then).unwrap();
+                    let (at, new) = (p.clone(), bytes(new));
+                    let options = Options {
+                        once,
+                        warnings: Some(Arc::new(move |_| {
+                            let mut part = fs::OpenOptions::new().write(true).open(&at).unwrap();
+                            part.write_all(&new).unwrap();
+                            part.set_len(new.len() as u64).unwrap();
+                        })),
+                        ..Options::default()
+                    };
+                    let s = Store::open(&p, options).unwrap();
+                    let now = Store::open(&p, Options::default()).unwrap();
+                    assert!(rows(&s) == rows(&now), "{what}, {codec:?}, once: {once}");
+                    assert!(s.get("gone").is_none() && s.get("added").is_some());
+                    assert!(!s.incomplete());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_append_under_the_read_is_no_rewrite() {
+        // What was read stands: the store is not said to be torn, however often one comes.
+        for name in ["s.tsvz", "s.tsvz.gz", "s.tsv"] {
+            let more = |text: &str| match name.ends_with("gz") {
+                true => codec::encode_member(Codec::Gzip, text.as_bytes()).unwrap(),
+                false => text.into(),
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let p = write(dir.path(), name, &more(&noise("", 20_000)));
+            // (written to lately, or, by this clock, long ago)
+            for (once, ahead) in [(true, 0), (true, 10), (false, 0), (false, 10)] {
+                let _clock = parts::RunAhead::by(ahead);
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let appending = {
+                    let (p, stop, row) = (p.clone(), stop.clone(), more("z\t1\n"));
+                    std::thread::spawn(move || {
+                        // (A bounded number: a test build reads a `.gz` of one member a row more slowly than the rows
+                        // come, and a read of a file that grows without end does not end.)
+                        for _ in 0..1000 {
+                            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                            append(&p, &row);
+                            std::thread::sleep(std::time::Duration::from_micros(300));
+                        }
+                    })
+                };
+                let options = Options {
+                    once,
+                    ..Options::default()
+                };
+                for _ in 0..3 {
+                    let s = Store::open(&p, options.clone()).unwrap();
+                    assert!(!s.incomplete(), "{name}, once: {once}");
+                    assert!(s.len() >= 20_000, "{name}, once: {once}: {}", s.len());
+                }
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                appending.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_pop_from_a_store_that_was_rewritten_under_every_read_is_decided_under_the_lock() {
+        // Workers that take rows from a file of one column rewrite it each time. A pop whose reads they
+        // overtook must not say that it found nothing.
         let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), "s.tsvz", b"x\t0\n");
-        std::os::unix::fs::symlink("s.tsvz.1", dir.path().join("s.tsvz.1")).unwrap();
-        write(dir.path(), "s.tsvz.2", b"#_snapshot_#\nb\t2\n");
-        let s = Store::open(dir.path().join("s.tsvz"), Options::default()).unwrap();
-        assert_eq!(keys(&s), ["b"]);
-        assert!(!s.incomplete());
+        let p = write(dir.path(), "s.tsvz", b"a\t1\n");
+        let mut s = Store::open(&p, Options::default()).unwrap();
+        (s.torn, s.overtaken) = (true, true);
+        let mut w = Writer::open(&p).unwrap();
+        let last = |s: &Store| crate::ops::popitem(s, false);
+        assert!(matches!(last(&s), crate::ops::Plan::Exit(1)));
+        let (plan, _) = crate::ops::settle(&mut s, &mut w, false, &last).unwrap();
+        assert!(matches!(plan, crate::ops::Plan::Take { key, .. } if key == "a"));
+        assert_eq!(fs::read(&p).unwrap(), b"a\t1\na\n");
+    }
+
+    #[test]
+    fn a_part_that_a_rotation_takes_away_once_it_was_listed_has_the_store_read_again() {
+        // Another program's scrub renames or removes a part between the listing and the read of it: a
+        // library's read failed (`No such file or directory`), and the command's said that it was
+        // incomplete on the way. (The read of part 0 warns, and that program comes in then.)
+        for (gone, left) in [("s.tsvz.1", &["a", "c"][..]), ("s.tsvz.2", &["a", "b"])] {
+            for skip_unreadable in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let p = write(dir.path(), "s.tsvz", b"a\t\xff\n");
+                write(dir.path(), "s.tsvz.1", b"b\t2\n");
+                write(dir.path(), "s.tsvz.2", b"c\t3\n");
+                let gone = dir.path().join(gone);
+                let said = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let log = said.clone();
+                let options = Options {
+                    skip_unreadable,
+                    warnings: Some(Arc::new(move |w: &crate::Warning| {
+                        log.lock().unwrap().push(w.message.clone());
+                        let _ = fs::rename(&gone, gone.with_extension("x"));
+                    })),
+                    ..Options::default()
+                };
+                let s = Store::open(&p, options).unwrap();
+                assert_eq!(keys(&s), left);
+                assert!(!s.incomplete());
+                let said = said.lock().unwrap();
+                assert!(!said.iter().any(|m| m.contains("incomplete")), "{said:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_that_cannot_be_looked_at_is_read_again_only_once_that_changes() {
+        // It is no change that it cannot, where it could not at the last look: a server read the whole
+        // store again at every request that reads.
+        for (to, at) in [("s.tsvz.2", 2), ("gone", 2), ("gone", 1), ("s.tsvz.1", 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = write(dir.path(), "s.tsvz", b"a\t1\n");
+            write(dir.path(), "s.tsvz.1", b"b\t2\n");
+            write(dir.path(), "s.tsvz.2", b"c\t3\n");
+            let hole = dir.path().join(format!("s.tsvz.{at}"));
+            fs::remove_file(&hole).unwrap();
+            std::os::unix::fs::symlink(to, &hole).unwrap();
+            let warned = warned_none();
+            let mut s = Store::open(&p, skipping(&warned)).unwrap();
+            assert!(s.incomplete(), "{to}");
+            assert_eq!(keys(&s).len(), 2, "{to}");
+            for _ in 0..2 {
+                assert_eq!(s.refresh().unwrap(), Refreshed::Unchanged, "{to} at {at}");
+            }
+            assert_eq!(warned.lock().unwrap().len(), 1, "{to} at {at}: one read");
+            if to == "gone" {
+                write(dir.path(), "gone", b"d\t4\n");
+                assert_eq!(s.refresh().unwrap(), Refreshed::Reloaded);
+                assert!(!s.incomplete() && keys(&s).contains(&"d".to_string()));
+            }
+        }
     }
 
     #[test]
@@ -2228,6 +2525,47 @@ mod tests {
                     read * 2 < whole,
                     "{codec:?} {head:?}: {read} of {whole} bytes"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_loose_files_width_behind_a_damaged_member_is_what_a_whole_read_finds() {
+        // An append that was killed leaves its member cut short, and others follow. The look at the first
+        // lines gave the cut member's decoder the next one's bytes, and took what came out, or the cut
+        // row, for the file's first keyed line: a short row was then padded to another count than the
+        // file's, and a strict reader left it out.
+        let line = |start: &str, l: &str| format!("{start}{l}\tb\tc\n");
+        let lines =
+            |start: &str, n| -> String { noise("", n).lines().map(|l| line(start, l)).collect() };
+        let dir = tempfile::tempdir().unwrap();
+        for codec in [Codec::Gzip, Codec::Bzip2, Codec::Xz, Codec::Zstd] {
+            if !codec.supported() {
+                continue;
+            }
+            let gz = |t: &str| codec::encode_member(codec, t.as_bytes()).unwrap();
+            let p = dir.path().join(format!("s.tsv.{}", codec.name()));
+            let rows = gz(&lines("", 200));
+            for first in [
+                lines("#", 600),
+                line("", &noise("", 200).replace('\n', " ")),
+            ] {
+                let first = gz(&first);
+                // (a deflate stream's garbage was a keyed line at some 5 of the 63 places of the cut)
+                let points = if codec == Codec::Gzip { 64 } else { 9 };
+                for i in 1..points {
+                    let at = first.len() * i / points;
+                    let mut bad = first.clone();
+                    bad[at] ^= 0xff;
+                    for (what, start) in [("cut", &first[..at]), ("corrupt", &bad[..])] {
+                        fs::write(&p, [start, &rows].concat()).unwrap();
+                        let whole = Store::open(&p, Options::default()).unwrap();
+                        let file = File::open(&p).unwrap();
+                        let size = file.metadata().unwrap().len();
+                        let got = first_count(&file, size, Some(codec), b'\t').unwrap();
+                        assert_eq!(got, Some(whole.width() + 1), "{codec:?}, {what} at {at}");
+                    }
+                }
             }
         }
     }
@@ -2755,7 +3093,7 @@ mod tests {
             assert!(s.incomplete());
             // No change of the file: a read of the store is not made three times for it, nor does a
             // handler's `set` read the store (each took a second for a part that stayed unreadable).
-            assert!(s.earlier_parts_kept(), "{errno}");
+            assert!(s.parts_kept(), "{errno}");
             assert_eq!(s.refresh().unwrap(), then, "{errno}");
             assert_eq!(s.incomplete(), then == Refreshed::Unchanged, "{errno}");
         }
@@ -2933,7 +3271,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let p = write(dir.path(), "s.tsvz", b"a\t1\n");
             let _late = parts::RunAhead::by(5); // (no look comes right after a write)
-            let at = p.clone();
+            let (at, calls) = (p.clone(), std::sync::atomic::AtomicU64::new(0));
             let options = Options {
                 // (called as the second piece is replayed)
                 warnings: Some(Arc::new(move |_| {
@@ -2941,9 +3279,11 @@ mod tests {
                         return append(&at, b"z\t1\n");
                     }
                     change(&at, 2, b"2");
-                    // (a coarse clock can give it the time of the write before)
+                    // (a time of its own at each call: a coarse clock can give it that of the write before)
+                    let n = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(n);
                     let f = fs::File::open(&at).unwrap();
-                    f.set_modified(std::time::UNIX_EPOCH).unwrap();
+                    f.set_modified(time).unwrap();
                 })),
                 ..Options::default()
             };
@@ -2957,7 +3297,7 @@ mod tests {
             let did = s.refresh().unwrap();
             let compared = COMPARED.with(|n| n.get()) - compared;
             PIECES.with(|p| p.set(PIECE));
-            assert_eq!(compared, 2, "{rewrite}");
+            assert_eq!(compared, 2 + usize::from(rewrite), "{rewrite}"); // (the read that follows looks for itself)
             let then = [Refreshed::Followed, Refreshed::Reloaded][usize::from(rewrite)];
             assert_eq!(did, then);
             s.refresh().unwrap();
@@ -3229,5 +3569,50 @@ mod tests {
         assert!(!one.has_checksums());
         let all = Store::open(&p, Options::default()).unwrap();
         assert_eq!(keys(&all), vec!["b"]);
+    }
+
+    #[test]
+    fn a_part_0_that_is_left_out_and_parts_of_one_ordinal_are_said() {
+        // `gzip s.tsvz` in a store of parts took part 0's rows out of every read without a word.
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(dir.path(), "s.tsvz.1", b"c\t3\n").with_file_name("s.tsvz");
+        write(dir.path(), "s.tsvz.gz", b"");
+        write(dir.path(), "s.tsvz.01", b"d\t4\n");
+        let said = |p: &Path| {
+            let warned = warned_none();
+            let s = Store::open(p, skipping(&warned)).unwrap();
+            let warned = warned.lock().unwrap();
+            assert!(warned.iter().all(|w| w.part == p));
+            (
+                keys(&s).len(),
+                warned.iter().map(|w| w.message.clone()).collect::<Vec<_>>(),
+            )
+        };
+        let tie = "parts s.tsvz.01 and s.tsvz.1 share an ordinal; ordered by name";
+        let left_out =
+            |f: &str, own: &str| format!("ignored {f} beside {own}: only the named file is part 0");
+        assert_eq!(
+            said(&p),
+            (2, vec![left_out("s.tsvz.gz", "s.tsvz"), tie.to_string()])
+        );
+        // The other way round too, and once a new store is begun beside such a file.
+        write(dir.path(), "s.tsvz", b"a\t1\n");
+        let gz = p.with_file_name("s.tsvz.gz");
+        assert_eq!(
+            said(&gz),
+            (2, vec![left_out("s.tsvz", "s.tsvz.gz"), tie.to_string()])
+        );
+        write(dir.path(), "t.tsvz.gz", b"");
+        let warned = warned_none();
+        let mut w = Writer::open(dir.path().join("t.tsvz"))
+            .unwrap()
+            .warnings(skipping(&warned).warnings);
+        for _ in 0..2 {
+            w.append(&[crate::Record::from_args("a", &["1".into()])])
+                .unwrap();
+        }
+        let warned = warned.lock().unwrap();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert_eq!(warned[0].message, left_out("t.tsvz.gz", "t.tsvz"));
     }
 }

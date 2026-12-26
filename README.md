@@ -31,12 +31,15 @@ one-part store in place. In a multi-part store it writes the parts before the ac
 new snapshot part, linked in whole (with no ordinal free, it compacts them in place), then
 applies the store's `#_rotate_#`; writers keep appending throughout. A read begins at the last
 snapshot part (§19.10.3) and does not open the parts before it; `verify` reads every part.
-`scrub` and `clear` refuse parts that declare a spec version newer than tsvz implements (§6.3).
+`scrub` and `clear` refuse parts that declare a spec version newer than tsvz implements (§6.3). A
+store's path must be valid UTF-8 ([docs/limitations.md](docs/limitations.md)).
 
 Loose files (`.tsv .csv .nsv .psv`, §20.2.4) are read as TSVZ.py's command line reads them
 (`_processLine`): keys and cells without the whitespace at their end and decoded (`<sep>`, `<LF>`),
 `#_defaults_#` lines that fill the empty cells after them, the last line read also without its
-newline, and no row for a missing key. A key you name is the cell a reader reads from it as written:
+newline, and no row for a missing key. (One that is compressed and damaged is read by the rules for a
+store, which give more of it than TSVZ.py's for a loose file:
+[docs/silent-choices.md](docs/silent-choices.md).) A key you name is the cell a reader reads from it as written:
 in a tab file `$'a\n'` and `$'a\t'` name only the row whose cell holds them, `a<LF>` and `a<sep>`, so
 with only `a` in the file they name no row (TSVZ.py's `get` reaches `a`:
 [docs/silent-choices.md](docs/silent-choices.md)); a blank at its end goes. Writes encode cells as
@@ -48,9 +51,10 @@ many, as from TSVZ.py 5.24. An append ends an unterminated last line first, in a
 three things: the key a one-column `delete` puts where the line that set the column count went, and the empty line 1 and blank `#_defaults_#` line a `clear`
 may write before the defaults it keeps. `scrub` keeps the lines a read of the whole file depends on, for both
 command lines and for TSVZ.py's library reads that take their column count and defaults from the file, strict
-or not, given no header or one, but one that counts one column where the command line counts more (a key's
-last line may take the place of its first where each of them reads the key from those two lines), and `clear`
-the `#_defaults_#` lines in force ([docs/silent-choices.md](docs/silent-choices.md)).
+(as TSVZ.py 5.5 or newer reads: [docs/limitations.md](docs/limitations.md)) or not, given no header or one, but
+one that counts one column where the command line counts more (a key's last line may take the place of its first
+where each of them reads the key from those two lines), and `clear` the `#_defaults_#` lines in force
+([docs/silent-choices.md](docs/silent-choices.md)).
 
 ## Handler
 
@@ -124,7 +128,9 @@ Appends take the same kind of file lock as TSVZ.py (an open-file-description loc
 3.15, or a file system without it), it is a classic POSIX lock, which a program that reads in one
 thread while it appends in another loses for a moment when it closes another descriptor of the file:
 a record it or a TSVZ.py writer appends then could be lost
-([docs/limitations.md](docs/limitations.md)).
+([docs/limitations.md](docs/limitations.md)). A program that may run under a file-size limit
+(`ulimit -f`) should ignore SIGXFSZ, as the command does: a write past the limit then fails and is cut
+back, where the signal ends the program half way.
 
 Build without the command line and C libraries with
 `default-features = false, features = ["bzip2"]` (gzip and all digests are always in).
@@ -138,6 +144,43 @@ share a store: their file locks exclude each other. Where the specification leav
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
 
+## Upgrading to 0.2.13 from 0.2.12
+
+Upgrade if you `scrub` stores, copy or snapshot the folder of a served one, or have stores that are closed to some
+users of the machine.
+
+Stores, the handler protocol and the library's documented API need nothing. Restart a running `tsvz serve`
+after upgrading.
+
+- **A `scrub` of a store of several parts no longer brings deleted keys back.** If you scrubbed one after an old
+  part was removed or damaged, look for such keys: that `scrub` could bring them back, with exit 0.
+- **A copy of a served store's directory (`cp -r`, a snapshot) is now a store of its own.** Commands on the copy went
+  to the original's server: a `clear` of the copy emptied the original. TSVZ.py's up to 5.28 still do: remove the
+  copied `STORE.serve`.
+- **A read that a `scrub` or `clear` overtakes is made again** (ten reads, then exit 1); it could give old or
+  missing rows with exit 0, and one that begins and ends while the file is being written over still can
+  ([docs/limitations.md](docs/limitations.md)). Beside a program that appends directly, a read takes up to 40%
+  longer.
+- **Before a `scrub` rewrites a store part with a wrong `crc32`, `crc32c`, `sha256` or `blake3` checksum (now warned
+  of; other kinds are not checked) or bytes that are not UTF-8, it copies it to `PART.damaged-<time>`** (the whole
+  part, at every scrub that meets such bytes; nothing removes the copies), and fails where it cannot.
+- **A `scrub` no longer deletes old parts once `#_rotate_#` says `keep` or `rename`.**
+- **Ctrl-C, SIGTERM and SIGHUP wait until the part being rewritten is whole;** cut there, a store of several parts
+  could read without some rows.
+- **A row that `>>` appends during a `scrub` is kept,** but for the rare cases in
+  [docs/limitations.md](docs/limitations.md).
+- **An append to a compressed store no longer joins a last line that lacks its newline** (TSVZ.py still does).
+- **A write past a file-size limit fails** (exit 1, store as before), where it ended the command half way.
+- New warnings: a part 0 that is left out (`gzip s.tsvz` in a store of several parts), two parts of one number,
+  and, in `-` input, bytes that are not UTF-8 and empty keys.
+- Also: a one-part store is scrubbed where you may not write its directory (with no recovery copy; not where it
+  needs a `.damaged-` one); a `rename` rotation needs no hard links, and stops, with a warning, at a taken name; a
+  file system that cannot sync takes writes; `tsvz serve` uses one descriptor a client; `setdefault` prints a
+  final tab as `get` does; `Client::delete(&["-"])` returns; a rotation, or a dead link before a snapshot part,
+  no longer fails a read; a loose `scrub` keeps every line of two keys that read alike because they are not UTF-8
+  (two cases are left: [docs/limitations.md](docs/limitations.md));
+  32-bit builds read `.zst` windows up to 1 GiB.
+
 ## Upgrading to 0.2.12 from 0.2.11
 
 Stores, the handler protocol and the library's documented API need nothing. Restart a running `tsvz serve`
@@ -149,6 +192,8 @@ after upgrading.
   whole store. 0.2.11 ended the program (`Aborted`, exit 134) or took a healthy `.bz2` or `.zst` store for damaged:
   `len` counted too few rows, and a `scrub` could leave a `.zst` one without them, with exit 0. Where there is no memory
   for the rows themselves, or for the codec of a `.gz` store, the program still ends, and the store reads as before.
+  A `.zst` part whose header is damaged can ask for as much as 2 GiB: on a machine that has less, a read stops there
+  ([docs/limitations.md](docs/limitations.md)).
 - **A `.zst` store with a window over 128 MiB (`zstd --long=28` and up, of a large file or a pipe) is read, as by TSVZ.py
   from 5.21 on,** and an `.xz` one with a dictionary of 1 GiB or more. They counted as damaged, however much memory
   there was: `len` said 0, and a `scrub` left them without their rows, with exit 0. (On a 32-bit system such a `.zst`

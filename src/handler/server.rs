@@ -41,13 +41,14 @@ fn io(path: &Path) -> impl Fn(std::io::Error) -> Error + '_ {
     move |e| Error::io(path, e)
 }
 
-/// An open connection: a handle on it, to end it when the handler stops, and whether a `pop` or
+/// An open connection: its stream, which its thread reads and writes too (one descriptor), to end it when
+/// the handler stops, and whether a `pop` or
 /// `popitem` is in it, whose row is deleted once its answer is made: a stop does not cut it off
 /// before that answer is written, until [`FINISH`] has passed after the queue was written (a
 /// client that still reads nothing then is cut off, as it is at the first window, and its row is
 /// put back).
 struct Conn {
-    stream: UnixStream,
+    stream: Arc<UnixStream>,
     owes: bool,
 }
 
@@ -261,7 +262,34 @@ pub fn serve(store: &Path, config: Config) -> Result<(), Error> {
 /// access to it hangs), stay blocked to the exit, where a pending one is dropped, as in 0.2.1.
 #[cfg(any(feature = "cli", test))] // the command line's, and a lib test's
 pub(crate) fn serve_to_exit(store: &Path, config: Config) -> Result<(), Error> {
+    open_many_files();
     run(store, config, false)
+}
+
+/// Let this process open as many files as it may (its hard limit): each client takes one, and the soft
+/// limit, 1,024 on most Linux systems and 256 on macOS, is there for programs that use `select`.
+#[cfg(any(feature = "cli", test))]
+fn open_many_files() {
+    // SAFETY: an all-zero rlimit is valid; the calls read and write only it and this process's limit.
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return;
+        }
+        // (macOS says "no limit", and takes no more than OPEN_MAX for it)
+        for most in [limit.rlim_max, limit.rlim_max.min(10_240)] {
+            if most <= limit.rlim_cur {
+                return;
+            }
+            let raised = libc::rlimit {
+                rlim_cur: most,
+                ..limit
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 {
+                return;
+            }
+        }
+    }
 }
 
 fn run(store: &Path, config: Config, restore: bool) -> Result<(), Error> {
@@ -581,8 +609,8 @@ fn watch_idle(idle: Duration, shared: Arc<Shared>) {
 
 /// Serve `stream` on a thread of its own, made by `builder`. The connection is counted and
 /// registered here, as it is accepted: the idle timeout never sees an accepted connection as
-/// none, and a stop always ends it; one accepted once the handler is stopping, or that cannot be
-/// registered (no descriptor for its handle), is closed unread, as a client finds a handler
+/// none, and a stop always ends it; one accepted once the handler is stopping is closed unread, as a
+/// client finds a handler
 /// gone. When no thread can be made (a task limit, no memory), the connection is closed, the
 /// fact is reported, and the handler keeps serving: `std::thread::spawn` would panic, and the
 /// release build aborts on panic. The thread, for the caller to join ([`reap`]).
@@ -602,19 +630,12 @@ fn start_connection(
         activity.0 += 1;
     }
     let id = shared.next.fetch_add(1, Ordering::SeqCst);
-    match stream.try_clone() {
-        Ok(handle) => {
-            let conn = Conn {
-                stream: handle,
-                owes: false,
-            };
-            lock(&shared.open).insert(id, conn);
-        }
-        Err(_) => {
-            end_connection(&shared, id);
-            return None;
-        }
-    }
+    let stream = Arc::new(stream);
+    let conn = Conn {
+        stream: stream.clone(),
+        owes: false,
+    };
+    lock(&shared.open).insert(id, conn);
     let report = info.clone();
     let mine = shared.clone();
     match builder.spawn(move || serve_connection(id, stream, &engine, &shared, &info, verbose)) {
@@ -639,35 +660,26 @@ fn end_connection(shared: &Shared, id: u64) {
 /// Answer the requests of connection `id`, one at a time (§21.3.2), until it ends.
 fn serve_connection(
     id: u64,
-    stream: UnixStream,
+    stream: Arc<UnixStream>,
     engine: &Engine,
     shared: &Shared,
     info: &InfoFn,
     verbose: bool,
 ) {
-    if let Ok(reader) = stream.try_clone() {
-        answer(
-            id,
-            BufReader::new(reader),
-            stream,
-            engine,
-            shared,
-            info,
-            verbose,
-        );
-    }
+    answer(id, &stream, engine, shared, info, verbose);
+    drop(stream); // (its last handle goes as the connection ends)
     end_connection(shared, id);
 }
 
 fn answer(
     id: u64,
-    mut reader: BufReader<UnixStream>,
-    mut writer: UnixStream,
+    mut stream: &UnixStream,
     engine: &Engine,
     shared: &Shared,
     info: &InfoFn,
     verbose: bool,
 ) {
+    let mut reader = BufReader::new(stream);
     // A read error, a line over the limit or the end of the connection ends it (§21.10.2).
     while let Ok(Some(line)) = read_line(&mut reader, LINE_LIMIT) {
         let request = protocol::parse(&line);
@@ -695,7 +707,7 @@ fn answer(
                     Ok(()) => Response::status(0),
                     Err(e) => Response::failed(1, e.to_string()),
                 };
-                let _ = writer.write_all(&response.encode());
+                let _ = stream.write_all(&response.encode());
                 shared.stop();
                 return;
             }
@@ -710,7 +722,7 @@ fn answer(
                 response.status
             ));
         }
-        if writer.write_all(&response.encode()).is_err() {
+        if stream.write_all(&response.encode()).is_err() {
             if owes && response.status == 0 {
                 give_back(engine, &response, info);
             }

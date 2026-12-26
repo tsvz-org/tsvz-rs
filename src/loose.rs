@@ -353,7 +353,6 @@ fn text_of(raw: &[u8]) -> (Cow<'_, str>, bool) {
 /// A line's first cell as the file has it, the bytes [`parse`] would decode into the key: after the
 /// NULs at the line's start (and at its end, for an unterminated last line) and before the
 /// delimiter or the CRs and newlines at its end.
-#[cfg(feature = "cli")]
 fn first_cell(raw: &[u8], d: u8) -> &[u8] {
     let terminated = raw.last() == Some(&b'\n');
     let mut line = raw;
@@ -369,6 +368,16 @@ fn first_cell(raw: &[u8], d: u8) -> &[u8] {
         line = rest;
     }
     line.split(|&b| b == d).next().unwrap_or(line)
+}
+
+/// The bytes by which keys that read alike are told apart, as TSVZ.py 5.29 does: a line's
+/// [`first_cell`] without the ASCII whitespace at its end.
+fn key_bytes(raw: &[u8], d: u8) -> &[u8] {
+    let mut cell = first_cell(raw, d);
+    while let [rest @ .., b'\t'..=b'\r' | b' '] = cell {
+        cell = rest;
+    }
+    cell
 }
 
 /// `raw` ending with its `\n`, which an unterminated last line put before other lines needs.
@@ -752,7 +761,10 @@ struct Pin {
 /// file that the command line reads at more is not followed (it reads as a row every key ever
 /// written, so nothing could go): only the line that sets its column count stays. The second read
 /// writes the lines kept as it reads them, so memory follows the keys, not the lines: a key that
-/// every reader read once, as a row, is its line's number.
+/// every reader read once, as a row, is its line's number. Bytes that are not UTF-8 are read as
+/// U+FFFD, so that two keys can read as one name: where the lines of a name differ in the key's
+/// bytes ([`key_bytes`]), every one of them stays, in its place (a deletion written with U+FFFD
+/// itself too). Lines with the same bytes are one key's, as any other's.
 pub(crate) struct ScrubPlan {
     d: u8,
     readers: [Reader; N],
@@ -762,6 +774,9 @@ pub(crate) struct ScrubPlan {
     /// The `#_defaults_#` lines, in order.
     defaults: Vec<usize>,
     keys: HashMap<Box<str>, Key>,
+    /// The names that hold U+FFFD, each with the key bytes of its first line; None once a line
+    /// of the name has others.
+    unsure: HashMap<Box<str>, Option<Box<[u8]>>>,
 }
 
 impl ScrubPlan {
@@ -773,6 +788,7 @@ impl ScrubPlan {
             pins: Vec::new(),
             defaults: Vec::new(),
             keys: HashMap::new(),
+            unsure: HashMap::new(),
         }
     }
 
@@ -780,7 +796,14 @@ impl ScrubPlan {
     pub(crate) fn finish(&mut self) -> Kept {
         let mut keep = std::mem::take(&mut self.keep);
         let mut put = HashMap::new();
+        let several: hashbrown::HashSet<Box<str>> = std::mem::take(&mut self.unsure)
+            .into_iter()
+            .filter_map(|(name, bytes)| bytes.is_none().then_some(name))
+            .collect();
         for (name, mut key) in std::mem::take(&mut self.keys) {
+            if several.contains(&name) {
+                continue; // every line of it stays ([`Kept::keeps`]), and none moves
+            }
             let (lives, last_raw) = match &mut key {
                 Key::Row(i) => {
                     keep[*i] = true;
@@ -825,7 +848,12 @@ impl ScrubPlan {
                 keep[l] = false;
             }
         }
-        Kept { keep, put }
+        Kept {
+            d: self.d,
+            keep,
+            put,
+            several,
+        }
     }
 }
 
@@ -871,6 +899,20 @@ impl Planner for ScrubPlan {
             self.defaults.push(i);
         }
         self.keep.push(pinned || s.defaults);
+        if line.key.contains(char::REPLACEMENT_CHARACTER) {
+            let bytes = key_bytes(raw, d);
+            match self.unsure.get_mut(&*line.key) {
+                Some(first) => {
+                    if first.as_deref().is_some_and(|f| f != bytes) {
+                        *first = None;
+                    }
+                }
+                None => {
+                    let name = line.key.as_ref().into();
+                    self.unsure.insert(name, Some(bytes.into()));
+                }
+            }
+        }
         match self.keys.get_mut(&*line.key) {
             Some(key) => *key = std::mem::replace(key, Key::Row(0)).apply(&applied, i, raw),
             None => {
@@ -883,8 +925,25 @@ impl Planner for ScrubPlan {
 
 /// What a rewrite planned for each line: whether it stays, and the bytes it takes instead.
 pub(crate) struct Kept {
+    d: u8,
     keep: Vec<bool>,
     put: HashMap<usize, Box<[u8]>>,
+    /// The names that stand for several keys ([`ScrubPlan`]).
+    several: hashbrown::HashSet<Box<str>>,
+}
+
+impl Kept {
+    /// Whether line `i`, `raw`, stays.
+    fn keeps(&self, i: usize, raw: &[u8]) -> bool {
+        if self.keep.get(i) == Some(&true) {
+            return true;
+        }
+        if self.several.is_empty() {
+            return false;
+        }
+        let (text, terminated) = text_of(raw);
+        split(&text, self.d, terminated).is_some_and(|line| self.several.contains(&*line.key))
+    }
 }
 
 /// The second read of a rewrite: the lines a plan keeps, as the file has them or as the plan puts
@@ -914,7 +973,7 @@ impl Planner for Writer {
     fn line(&mut self, raw: &[u8]) {
         let i = self.n;
         self.n += 1;
-        if self.kept.keep.get(i) == Some(&true) {
+        if self.kept.keeps(i, raw) {
             let line = self.kept.put.get(&i).map_or(raw, |p| &p[..]);
             // An unterminated last line stays one; a line after it is no longer last.
             if self.out.last().is_some_and(|&b| b != b'\n') {
@@ -1077,7 +1136,12 @@ impl WithoutPlan {
                 put.insert(w, ended(stand_in));
             }
         }
-        Some(Some(Kept { keep, put }))
+        Some(Some(Kept {
+            d: self.d,
+            keep,
+            put,
+            several: Default::default(),
+        }))
     }
 }
 

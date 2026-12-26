@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::handler::pointer;
-use crate::handler::protocol::{Response, decode, decode_fields, field, read_response};
+use crate::handler::protocol::{Response, decode, decode_fields, field, needs_bulk, read_response};
 use crate::ops::protocol_record;
 use crate::{Error, Record, WarnFn, Warning};
 
@@ -63,7 +63,7 @@ impl Client {
             Ok(None) => return Err(Error::NoHandler("no handler is running".into())),
             Err(why) => return Err(Error::NoHandler(why)),
         };
-        let stream = pointer::connect(&info, None).map_err(|e| Error::NoHandler(e.message))?;
+        let stream = pointer::reach(store, &info).map_err(|e| Error::NoHandler(e.message))?;
         Client::over(stream, store)
     }
 
@@ -105,9 +105,13 @@ impl Client {
     }
 
     /// Send one request line (fields already encoded), then `bulk` record lines ended by `#`,
-    /// and read the whole response.
+    /// and read the whole response. Without `bulk`, a `-` alone is the key `-`, which the protocol has no
+    /// other form for than a record line: it takes `delete<TAB>-` for one whose keys follow, and waits for
+    /// them.
     #[doc(hidden)]
     pub fn send(&mut self, line: &str, bulk: Option<&[String]>) -> Result<Response, Error> {
+        let key = ["-".to_string()];
+        let bulk = bulk.or(needs_bulk(line).then_some(&key[..]));
         let mut text = String::with_capacity(line.len() + 1);
         text.push_str(line);
         text.push('\n');
