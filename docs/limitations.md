@@ -211,7 +211,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   half rewritten; another shape could lose rows. Parts with a free number between them (10, 20, 30) are never rewritten
   in place. A `clear` cut before it was done leaves the rows there. The same whether a handler or the command scrubs.
 - The way out: the scrub's whole new content lies beside the part, in `PART.scrub-<time>-<pid>-<n>.<ext>`, a store of its
-  own that `tsvz read` shows. Stop the programs that write to the store and put that content in the part's place, with
+  own that `tsvz read` shows. Take it only where rows are missing: a `scrub` that was cut before it came to the part, by a
+  Ctrl-C too, leaves the part whole and that copy beside it, and rows written since are not in the copy.
+  Stop the programs that write to the store and put that content in the part's place, with
   the part's owner and mode. The copy is never compressed: for a compressed part compress it first (`zstd < COPY > PART`),
   or the store reads as empty there. A `scrub` of a store of one part on a full disk, or in a directory that takes no file from
   its user, warns that it writes no such copy (one that has to keep a `.damaged-` copy fails there instead).
@@ -220,7 +222,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   other writers append to the old one. TSVZ.py has the same limit.
 - Revisit when: somebody's store is cut this way, or the specification gets a mark that says a part is being rewritten.
 - Approved: chief's decision C1131, 2026-12-23, not the user's words. To undo, the user says: "a read must fail when a
-  scrub was cut". Widened: chief is asked (2026-12-25).
+  scrub was cut". Widened by a directory that takes no file, and the way out with its warning: chief's decision C1427,
+  2026-12-25; to undo: "tsvz-rs Q18 again".
 
 ### A `scrub` or `clear` beside a program whose writes no lock holds back can give up, or lose a row
 - Kind: known limitation
@@ -233,8 +236,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - The way out: write with `tsvz set` or `append`; on such a mount, or with `>>`, stop the writers for the scrub.
 - Why: a rewrite in place cannot hold back an append that takes no lock.
 - Revisit when: somebody's nightly `scrub` fails this way, or loses a row.
-- Approved: chief's decision C1252, 2026-12-24, not the user's words. To undo, the user says: "no entry for it". Widened:
-  chief is asked (2026-12-25).
+- Approved: chief's decision C1252, 2026-12-24, not the user's words. To undo, the user says: "no entry for it".
+  Narrowed in what is lost, widened in what counts as a try: chief's decision C1427, 2026-12-25; to undo: "tsvz-rs Q18 again".
 
 ### A `.zst` part whose damaged header asks for a large window ends a read where there is not that much memory
 - Kind: known limitation
@@ -257,12 +260,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     given line 1's header, 10,274 of 13,494 given another.
   - A strict reader with its own column count reads 12.7% of the files otherwise (TSVZ.py's scrub: 11.9%), one with its own
     defaults 5.2% (6.1%), and a `lastLineOnly` read 20.8% (25.1%).
+  - One that reads a file in its own encoding (`encoding='cp1252'`) can get a key's old value, a deleted key back, or lose a key: where
+    two keys differ only in a no-break space at the end (`bob`, `bob<0xA0>`; in latin-1 also 0x85), and in a `.psv` file in cp932, GBK or
+    Big5, some of whose characters hold the byte of `|`. Scrub such a file from Python: `TSVZ.scrubTabularFile('f.csv', encoding='cp1252')`;
+    TSVZ.py's command has no option for it.
 - Why: the first reads every key ever written as a row, so following it would let the scrub remove nothing (a 399,981-line
   queue file stayed 399,981 lines); only the line that sets its column count stays. Each column count would be a reader of
   its own to follow, and a last-line read goes by position.
 - Revisit when: someone reads a loose file that way.
 - Approved: chief's decisions C250 and C251, 2026-11-25 (not the user's words; the user may reverse them: "leave the
-  one-column-header reader an open finding", "leave the strict-reader scrub cases open findings").
+  one-column-header reader an open finding", "leave the strict-reader scrub cases open findings"). The one with an encoding of its own:
+  chief's decision C1427, 2026-12-25; to undo: "tsvz-rs Q18 again".
 
 ### tsvz-rs cannot use a store whose path is not UTF-8
 - Kind: known limitation
