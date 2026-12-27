@@ -148,35 +148,37 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 ## Upgrading to 0.2.15 from 0.2.14
 
 Upgrade if you `scrub` stores where a job can be killed or the power can fail, or `clear` a store of several parts that programs
-write to (0.2.14 could delete a value set meanwhile). The store format, the handler protocol and the library's documented API are
+write to. The store format, the handler protocol and the library's documented API are
 as before. Restart a running `tsvz serve` after upgrading.
 
 - **Before you delete a `PART.scrub-<time>-...` copy that an older version left** (`find DIR -name '*.scrub-*'`): it may hold the
-  only copy of rows that a killed `scrub` lost. Compare `tsvz keys` of it and of the store, and set again what only the copy has
-  and nobody deleted. None is written any more, nor the warnings about them.
-- **A `scrub`, or a `delete` or `pop` in a file of one column, that is killed no longer leaves other rows missing.** The new
-  content goes behind the old one first, then over it, then the file is cut. After a kill the file is longer until its next
+  only copy of rows that a killed `scrub` lost. Compare `tsvz read` of it and of the store: where the store lacks a row of
+  the copy, or reads an older value, and nobody wrote or deleted it since that `scrub`, set the copy's. None is written any more, nor the
+  warnings about them.
+- **A `scrub`, or a `delete` or `pop` in a file of one column, that is killed no longer leaves other rows missing,** with room
+  for the new content twice. The new content goes behind the old one first, then over it, then the file is cut. After a kill the file is longer until its next
   `scrub`, holds rows twice, and can list its keys in another order; a compressed part then reads as damaged (a warning, `verify`
-  exits 1) with every row in it, and the next `scrub` keeps a `.damaged-` copy. TSVZ.py up to 5.30 stops at such a place in a
+  exits 1, under `#_on_corruption_# stop` reads too) with every row in it, and the next `scrub` keeps a `.damaged-` copy. TSVZ.py up to 5.30 stops at such a place in a
   compressed `.tsv`-family file: read that with 5.31 or newer. In rare shapes a kill or a power cut can still leave a row too many
   or a deleted one back, an older value or a changed cell, a power cut in a compressed part also a missing row
   ([docs/limitations.md](docs/limitations.md)). A killed `pop` can still lose the row that it took, and a killed `clear` can leave rows.
 - **It needs room for the new content a second time** (up to twice that where rows are 2 KiB or longer). Without it (a full disk,
-  a quota, `ulimit -f`) a store of one part on ext2/3/4, XFS, F2FS or tmpfs is written over at once, as before, and a kill can then
-  leave it half written. One of several parts, and any store on another file system (btrfs, ZFS, NFS, a Mac), is left as it was,
-  exit 1; a `pop` or `delete` in a file of one column too. A write that fails is undone.
+  a quota) a store of one part on ext2/3/4, XFS, F2FS or tmpfs is written over at once, without a warning, and a kill can then leave it
+  half written; under `ulimit -f` so on any file system where the new content itself fits. One of several parts, and on a full disk any
+  store on another file system (btrfs, ZFS, NFS, overlayfs, a Mac), is left as it was, exit 1. A write that fails before the cut is undone.
 - **A `scrub` gets through beside a program that appends whole lines with `>>`** if that leaves a gap now and then (some 30 µs);
-  else it exits 1 and changes nothing, as before. If such a stream begins meanwhile, the file stays longer until the next `scrub`.
+  else it exits 1 and changes nothing, as before. If such a stream begins meanwhile, the file stays longer until the next `scrub`
+  (until then a `.bz2`, `.xz` or `.zst` part reads as damaged, with every row in it, and `zcat` stops at that place in a `.gz` one).
   A row written in the instant of the cut is lost, as before ([docs/limitations.md](docs/limitations.md)).
 - **A `clear` of a store of several parts keeps a row that is written after it has read the newest part,** a new value of an old
   key too: 0.2.14 deleted that one.
 - **A script that reads the file itself, without `tsvz`,** can meet empty lines, `#_rewriting_#` lines and each row twice while a
-  `scrub`, or a `delete` or `pop` in a file of one column, runs, or after a killed one: a job list read so can run a job twice.
+  `scrub` or `clear`, or a `delete` or `pop` in a file of one column, runs, after a killed one, or until the next `scrub` where a stream of `>>` began meanwhile: a job list read so can run a job twice.
 - A `scrub` takes up to a sixth longer (100 MB: 2.9 s for 2.5), and no more memory where rows are short. Other writers wait longer
   for it (100 MB: 0.57 s for 0.42; a `.tsv` 0.22 s for 0.10). A `pop` from a file of one column syncs two or three times, not once:
   keep a queue in two columns. Reading a compressed store of many one-row appends takes about a tenth longer, until it is scrubbed.
 - For scripts: `verify -q` names the checksum lines that it does not check (`md5`, `sha1`, `sha512`) on stderr, so cron mails it;
-  the exit code stays 0. `setdefault STORE ' ' v` on a `.tsvz` store that strips blanks (the default) exits 3 and writes nothing: it
+  the exit code stays 0. `setdefault STORE ' ' v` on a `.tsvz`, `.csvz` or `.psvz` store that strips blanks (the default) exits 3 and writes nothing: it
   printed a row that no read shows. Bulk input to a `.tsv` takes `#_defaults_# ` as the line of defaults, which changes how rows
   read, and `#_defaults_#x` as a row: both were left out without a word. A `pop` from a job list whose rewrite fails names the row
   where it can be out of the list. In a rootless container a `scrub` of several parts can exit 1 over an access control list, and

@@ -180,9 +180,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: nothing holds back a program that takes no lock (`>>`). What it appends while a `scrub` or `clear` reads
   a store of one part, or while a file is rewritten, stays (not what comes while a `clear` of a loose file reads, below). A
   row that comes in the instant between the last look at the file's size and the cut is lost, some 4 µs: beside 1,000 rows a
-  second 12 rows in 8,408 scrubs (0.2.14: 4 in 2,323); beside 100 a second one row in some 1,600 scrubs. Beside one that appends without a
-  pause (300,000 rows a second and more) a `scrub` gives up before it writes, unless it meets a gap of some 30 µs: 24 of 259, and 2 rows
-  lost (0.2.14: 30 of 231, and none).
+  second 12 rows in 8,408 scrubs (0.2.14: 4 in 2,323); beside 100 a second one row in some 1,600 scrubs (before the last change of 0.2.15). Beside one that appends
+  without a pause (300,000 rows a second and more) a `scrub` gives up before it writes, unless it meets a gap of some 30 µs. Beside such a
+  one 24 of 259 scrubs gave up and 2 rows were lost (0.2.14: 30 of 231 gave up, none was lost).
   In a loose file a `clear`, and a `delete` where it has one column, are tried again for a row that comes while they read, on a
   cifs (SMB) mount of a Linux client before 7.0 also for one of `tsvz set`. A `scrub` or `clear` is also tried again for a line that is not
   whole. After three tries they exit 1 (`the store kept changing`; a `delete` says `the file`) and rewrite nothing. A deletion (a key alone)
@@ -194,8 +194,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   Narrowed in what is lost, widened in what counts as a try: chief's decision C1427, 2026-12-25; to undo: "tsvz-rs Q18 again".
   The figures since 0.2.14 and that a `scrub` meets the instant more often: chief's decision C1602, 2026-12-27, not the user's
   words; to undo, the user says: "a scrub gives up as soon as it sees a writer without the lock". Narrowed in 0.2.15: a row that
-  comes while the file is rewritten no longer counts as a try, and none of those is lost on macOS either. The figures of 0.2.15 and the
-  deletion beside a `clear`: @Q27@
+  comes while the file is rewritten no longer counts as a try, and none of those is lost on macOS either (read, not run). Widened in 0.2.15: beside a program that
+  never pauses a row can be lost where 0.2.14 gave up, and the deletion beside a `clear`: @Q27@
 
 ### A `scrub` beside a program that appends in blocks can drop half a line
 - Kind: deferred
@@ -209,9 +209,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A rewrite that is killed, or cut by a power failure, can in rare shapes leave a row too many or an old one
 - Kind: known limitation
-- What the operator sees: after a kill or a power cut in a `scrub`, or in a `delete` or `pop` in a file of one column, no other row is missing,
-  but in rare shapes the file can hold a row too many (a `.tsv.gz` job list whose last line has no end: `job1job1`), a deleted row again, an older
-  value or a changed cell; after a power cut in a compressed part also lack a row. TSVZ.py since 5.31 does the same.
+- What the operator sees: with room for the new content twice, a kill in a `scrub`, or in a `delete` or `pop` in a file of one column, leaves no
+  other row missing. In rare shapes a kill or a power cut can leave a row too many (a `.tsv.gz` job list whose last line has no end: `job1job1`), a
+  deleted row again, an older value or a changed cell, and a power cut in a compressed part can lose a row. TSVZ.py since 5.31 does the same.
 - The way out: `scrub` again, and look at the rows that were written around that time.
 - Why: a kill ends a write between two pages, and a disk that loses its power may keep any of the pages that were not synced.
 - Revisit when: somebody meets it.
@@ -220,8 +220,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### Without room for the new content twice, a kill can leave a store of one part half written
 - Kind: known limitation
 - What the operator sees: on a full disk, over a quota or under `ulimit -f`, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column writes
-  over the old content at once, on ext2/3/4, XFS, F2FS and tmpfs; killed there, or cut by a power failure, it leaves the file half written: rows are missing or
-  old. A write that fails is undone. TSVZ.py does the same.
+  over the old content at once, on ext2/3/4, XFS, F2FS and tmpfs, and under `ulimit -f` on any file system; killed there, or cut by a power failure, it leaves the file half written: rows are missing or
+  old. A write that fails before the cut is undone; TSVZ.py 5.31 to 5.33 do not undo it.
 - The way out: make room first; the disk needs the size of the store once more.
 - Why: a disk that cannot hold both has a moment with neither, and to refuse would take away the `scrub` that makes room.
 - Revisit when: somebody loses rows so.
@@ -238,8 +238,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### On btrfs, ZFS, a Mac and network file systems nothing is rewritten without room for the new content twice
 - Kind: known limitation
-- What the operator sees: on a full disk or over a quota a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column over 4 KiB exits 1 (`No space left on
-  device`) and changes nothing; so on every file system that is not ext2/3/4, XFS, F2FS or tmpfs. 0.2.14 refused a `scrub` there, not the others.
+- What the operator sees: on a full disk or over a quota a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column exits 1 (`No space left on
+  device`) and changes nothing, unless all that changes lies in the file's last 4 KiB; so on every file system that is not ext2/3/4, XFS, F2FS or tmpfs. 0.2.14 refused a `scrub` there, not the others.
 - The way out: make room first.
 - Why: such a file system writes each block anew, so that writing over the old content needs room too, and so does putting it back: on a nearly full
   btrfs TSVZ.py 5.33 lost 3,493 to 10,000 of 20,000 rows.
