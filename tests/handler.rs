@@ -1513,6 +1513,75 @@ fn a_pop_whose_deletion_cannot_be_synced_gives_its_row() {
     assert_eq!(left, format!("{rows}a\nb\n"));
 }
 
+/// A shim for `LD_PRELOAD`: what was written to a file that `REFUSED` names (a path, or the end of one) is refused as
+/// the file is closed, as on a full NFS share.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const REFUSED_AT_CLOSE: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int close(int fd) {
+    static int (*real)(int);
+    if (!real) real = (int (*)(int))dlsym(RTLD_NEXT, "close");
+    char link[64], at[4096];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, at, sizeof at - 1);
+    at[n > 0 ? n : 0] = 0;
+    int done = real(fd);
+    const char *refused = getenv("REFUSED");
+    size_t end = refused ? strlen(refused) : 0;
+    if (done || !end || strlen(at) < end || strcmp(at + strlen(at) - end, refused)) return done;
+    errno = ENOSPC;
+    return -1;
+}
+"#;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_write_that_is_refused_as_its_file_is_closed_fails() {
+    // On a full or over-quota NFS share: `set` exited 0, and the row was in no file.
+    let dir = tempfile::tempdir().unwrap();
+    let so = shim(dir.path(), REFUSED_AT_CLOSE);
+    let s = store(dir.path(), "a\t1\n");
+    let run = |refused: &str, args: &[&str], out: Stdio| {
+        let mut command = tsvz();
+        command.current_dir(dir.path()).stdout(out).args(args);
+        command.env("LD_PRELOAD", &so).env("REFUSED", refused);
+        let done = command.output().unwrap();
+        (done.status.code(), text(&done.stderr))
+    };
+    for args in [
+        &["set", "s.tsvz", "b", "2"][..],
+        &["pop", "s.tsvz", "a"],
+        &["set", "new.tsvz", "b", "2"],
+    ] {
+        let (code, said) = run(args[1], args, Stdio::piped());
+        assert_eq!(code, Some(1), "{args:?}: {said}");
+        assert!(said.contains("No space left on device"), "{said}");
+    }
+    assert_eq!(fs::read(&s).unwrap(), b"a\t1\n");
+    assert_eq!(fs::read(dir.path().join("new.tsvz")).unwrap(), b"");
+    // Nor is a row lost, or a whole output taken for one, that goes to a file there.
+    let out = || Stdio::from(fs::File::create(dir.path().join("out")).unwrap());
+    let (code, said) = run("/out", &["pop", "s.tsvz", "a"], out());
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("it was put back"), "{said}");
+    assert_eq!(cli(dir.path(), &["get", "s.tsvz", "a"], b"").1, "a\t1\n");
+    let (code, said) = run("/out", &["read", "s.tsvz"], out());
+    assert_eq!(code, Some(1), "{said}");
+    // Through a handler.
+    let env = [("LD_PRELOAD", so.as_path()), ("REFUSED", Path::new(&s))];
+    let served = Served::start_with(&s, &["-q"], &env);
+    let (code, _, said) = cli(dir.path(), &["set", "s.tsvz", "b", "2"], b"");
+    assert_eq!(code, 1, "{said}");
+    assert!(served.stderr().contains("No space left on device"));
+    assert_eq!(ask(&s, "keys").lines, ["a"]);
+}
+
 /// A shim for `LD_PRELOAD`: an open of a path that ends in `.serve` creates the file `HANG_MARK`
 /// names, then waits for a signal, as an open on a hard-mounted file system whose server is down
 /// waits (a signal whose default action ends the process ends it; a blocked one does not).

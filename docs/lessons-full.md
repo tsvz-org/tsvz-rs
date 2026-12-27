@@ -797,3 +797,29 @@ entries go last, in the same commit as the change:
   the specification says so.
 - Original design was wrong because: "only the named file is part 0" keeps two copies of one part apart; where there is one, it hid it.
 - Lesson: look for a file under the name that a common tool gives it too (`gzip FILE`), before its rows are said to be nowhere.
+
+## 2026-12-27 A scrub keeps the line that took the defaults off
+- Changed: where the last `#_defaults_#` line of a store holds no value, a `scrub` and a `clear` write one without a value. They wrote none.
+- Why we had to change: a `TSVZed` with `defaults=` writes them into a file that has no line for them. After a scrub by tsvz-rs the
+  defaults that a program had taken off were back, and filled the cells of the rows set since. TSVZ.py keeps the line since 5.29.
+- Original design was wrong because: the state "no defaults" was written as nothing, like the state of a file that says nothing of them; to
+  another program the two differ.
+- Lesson: that something was taken off is a statement like the one that set it: a compaction keeps the last of either.
+
+## 2026-12-27 A checksum that is not checked is named
+- Changed: a `verify` that meets a checksum marker of an algorithm that tsvz-rs does not know (`md5`, `sha1`, `sha512`, which TSVZ.py
+  checks) warns that it is not verified, once for each. A `scrub` of one part keeps a copy of the part then, and one of several parts refuses, as for
+  the kinds it knows. The status of `verify` stays 0, as in TSVZ.py for an algorithm that its Python lacks (§15.3 has such a line inert).
+- Why we had to change: `verify` of a store with a wrong `md5` said nothing and exited 0, and a scrub dropped the lines, the only sign of the
+  damage; one of several parts compacted the lines away between two of them, and TSVZ.py's `verify` then called the healthy store damaged.
+- Original design was wrong because: the line was taken for a marker that means nothing to anybody, when it only means nothing here.
+- Lesson: what your program does not know can be known to another that shares the file: name it, and keep what it says or a copy of it.
+
+## 2026-12-27 A write asks what its close would answer
+- Changed: after a write that is not synced, and after the last of standard output, a copy of the descriptor is closed, and an error of that is
+  the write's: it is cut back and fails.
+- Why we had to change: NFS can hold back until the close that a share is full or over its quota. `set` exited 0, and the row was in no file; a
+  `pop` printed to such a file lost its row.
+- Original design was wrong because: a file closes itself in Rust, and an error of that goes nowhere.
+- What it costs: nothing to speak of on a local disk (two system calls); on a network one what the close would cost right after.
+- Lesson: ask for the last answer that a write can get while you can still undo the write.

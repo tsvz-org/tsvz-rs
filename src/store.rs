@@ -568,12 +568,14 @@ const COUNT_HINT: usize = 1 << 8;
 /// It reads them no further than that line, a compressed file's as they decode ([`first_lines`]): an
 /// append and a delete ask this under their lock, and do not wait until a member of 100 MB has passed
 /// its check. Only a file whose first members are damaged is read as a whole read reads it, up to
-/// that line. It opens nothing, so a classic lock stays (docs/limitations.md).
+/// that line. It opens nothing, so a classic lock stays (docs/limitations.md). `ended`: a newline is about to be
+/// appended, so that a last line without one is read with it from then on, and the NULs at its end are its own.
 pub(crate) fn first_count(
     mut file: &File,
     size: u64,
     codec: Option<Codec>,
     d: u8,
+    ended: bool,
 ) -> std::io::Result<Option<usize>> {
     // (a byte-order mark, which the framer takes off, is part of line 1 to a reader of a loose file)
     let count = |raw: &[u8], mark: bool| match mark {
@@ -606,7 +608,8 @@ pub(crate) fn first_count(
             }
         })?;
     }
-    Ok(cells.or_else(|| count(framer.tail(), framer.tail_after_bom())))
+    let last = [framer.tail(), if ended { b"\n" } else { b"" }].concat();
+    Ok(cells.or_else(|| count(&last, framer.tail_after_bom())))
 }
 
 /// Whether the first lines of `part` look like a snapshot part's (§19.10.1): its first committed
@@ -1278,6 +1281,11 @@ impl Store {
         self.overtaken
     }
 
+    /// Whether the last `#_defaults_#` line of a strict store took the defaults off.
+    pub(crate) fn defaults_reset(&self) -> bool {
+        self.replay.defaults_reset
+    }
+
     /// The highest spec version a `#_version_#` line of the read declared (1 when none did).
     pub(crate) fn newest_version(&self) -> u64 {
         self.replay.newest
@@ -1314,7 +1322,7 @@ impl Store {
         Ok(true)
     }
 
-    /// Whether the read met a checksum marker of a known algorithm (§15).
+    /// Whether the read met a checksum marker (§15).
     pub(crate) fn has_checksums(&self) -> bool {
         self.replay.checksums
     }
@@ -2567,7 +2575,7 @@ mod tests {
                         let whole = Store::open(&p, Options::default()).unwrap();
                         let file = File::open(&p).unwrap();
                         let size = file.metadata().unwrap().len();
-                        let got = first_count(&file, size, Some(codec), b'\t').unwrap();
+                        let got = first_count(&file, size, Some(codec), b'\t', false).unwrap();
                         assert_eq!(got, Some(whole.width() + 1), "{codec:?}, {what} at {at}");
                     }
                 }

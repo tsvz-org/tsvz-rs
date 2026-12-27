@@ -24,25 +24,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: someone shares a file between tsvz-rs and another writer that rewrites it.
 - Approved: 2026-11-04, the user chose "Deferred in tsvz-rs (Recommended)".
 
-### On a full or over-quota NFS share a write can be answered and never stored
-- Kind: deferred
-- What the operator sees: `set`, `append` or `delete` exits 0 though the server refused the bytes as the file was closed; a `pop` prints a
-  row that stays in the store, or loses one whose output went to a file on such a share.
-- The way out: keep the store, and what a `pop` prints, on a local disk, or on a share with room.
-- Why: NFS can hold a refusal back until the file is closed, and that answer is not looked at. (Run with the error injected only.)
-- Revisit when: 0.2.14.
-- Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
-
-### `verify` says nothing of checksum lines that it does not check
-- Kind: deferred
-- What the operator sees: a store whose checksum lines are `md5`, `sha1` or `sha512`, which TSVZ.py writes and tsvz-rs does not know: `verify`
-  exits 0 though it is damaged; a `scrub` of one part drops the lines without a word, and one of several parts compacts them, after which
-  TSVZ.py's `verify` calls the healthy store damaged.
-- The way out: `verify` with TSVZ.py, before a scrub too.
-- Why: such a line is taken for a marker that is not known.
-- Revisit when: 0.2.14.
-- Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
-
 ### A signal to `tsvz serve` cuts long work off, or waits for the store to be read
 - Kind: deferred
 - What the operator sees: (1) SIGTERM or Ctrl-C during a `scrub` that a client asked for: a command whose work goes on for more than 5 s
@@ -53,22 +34,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: 0.2.14.
 - Noted: 2026-12-25, found by second readings of 0.2.12; a deferral, not asked.
 
-### With `-q` a command that could not read the whole store exits 1 without a word
-- Kind: deferred
-- What the operator sees: `tsvz -q read s.tsvz` (`get`, `has`, `len`, `keys` and `pop` too) where a part cannot be read: the rows that could
-  be, exit 1, and nothing on standard error, though `-q` leaves errors.
-- The way out: ask again without `-q`.
-- Why: what is said of it is a warning.
-- Revisit when: 0.2.14.
-- Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
-
 ### A new loose file whose first write fails stays, empty
 - Kind: deferred
 - What the operator sees: `tsvz set new.tsv a 1` on a full disk or past a file-size limit exits 1, and an empty `new.tsv` is there. The next
   `set` writes its row on line 1, which a program that reads the file with a header takes for the header.
 - The way out: remove the empty file first.
-- Why: the write is cut back, and the file it made is left, since another program may have it open by then.
-- Revisit when: 0.2.14.
+- Why: TSVZ.py leaves one too (run, 2026-12-27). To remove it can cost another program a row: one that opened the file meanwhile and waits for
+  its lock writes into a file that has no name any more, and TSVZ.py's append does not look at that. An empty file that is there gets its
+  first row on line 1 from TSVZ.py as well.
+- Revisit when: TSVZ.py's append looks, once it has the lock, whether the name still leads to its file; or somebody's row was taken for a
+  header.
 - Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
 
 ### A loose `scrub` does not follow the strict library reads of TSVZ.py 5.4 and older
@@ -78,8 +53,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   40,000 random files of up to 7 lines, 1,125 read otherwise for 3.39 and for 5.4 after a scrub; none did for 5.5 or 5.28, nor in a
   read that is not strict.
 - The way out: read with TSVZ.py 5.5 or newer.
-- Why: such a read leaves out a row that is not as wide as its file; the scrub keeps the rows that the reads of 5.5 and newer take.
-- Revisit when: 0.2.14.
+- Why: such a read leaves out a row that is not as wide as its file; the scrub keeps the rows that the reads of 5.5 and newer take. It would be
+  two readers more for each scrub to follow, for versions that get no fixes any more.
+- Revisit when: someone reads loose files with TSVZ.py 5.4 or older that tsvz-rs scrubs.
 - Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
 
 ### Where neither file lock exists, a multi-threaded process can lose its write lock for a moment

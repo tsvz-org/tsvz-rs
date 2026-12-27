@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::name::{self, Format};
-use crate::{Error, Options, Scope, Store, WarnFn, Warning};
+use crate::{Error, Options, Scope, Store, WarnFn, Warning, ops};
 use args::{Args, OutputFormat, Parsed};
 
 pub const USAGE: &str = "\
@@ -236,7 +236,7 @@ impl Ctx {
 
     /// Run the operation on the files (§20.2).
     fn on_files(&mut self) -> Result<i32, Error> {
-        match self.args.op.as_str() {
+        let done = match self.args.op.as_str() {
             "read" => read::read(self),
             "get" => read::get(self),
             "has" => read::has(self),
@@ -257,7 +257,15 @@ impl Ctx {
                 diag!("tsvz: unknown operation {other}");
                 Ok(2)
             }
+        };
+        // Status 1 with no error of its own is a read that missed something ([`ops::status`]): said as a handler
+        // says it, an error, since what a read warns of is hidden by `-q`.
+        if let (Ok(1), "read" | "get" | "has" | "len" | "keys" | "pop" | "popitem" | "setdefault") =
+            (&done, self.args.op.as_str())
+        {
+            diag!("tsvz: {}: {}", self.store.display(), ops::INCOMPLETE);
         }
+        done
     }
 
     /// Report an error once and flush what was printed: the exit status.
@@ -269,12 +277,21 @@ impl Ctx {
                 return 1;
             }
         };
-        if let Err(e) = self.out.flush() {
-            if e.kind() != std::io::ErrorKind::BrokenPipe {
-                diag!("tsvz: stdout: {e}");
+        if let Err(e) = self.flush() {
+            if !matches!(&e, Error::Io { source, .. } if source.kind() == std::io::ErrorKind::BrokenPipe)
+            {
+                diag!("tsvz: {e}");
             }
             return 1;
         }
         code
+    }
+
+    /// Have standard output take what was printed; an error where a file on a network file system refuses it as
+    /// it is closed, too.
+    pub(crate) fn flush(&mut self) -> Result<(), Error> {
+        let flushed = self.out.flush();
+        let taken = flushed.and_then(|()| crate::write::taken(&std::io::stdout()));
+        taken.map_err(output::stdout_error)
     }
 }

@@ -43,9 +43,12 @@ fn marker_line(out: &mut String, d: u8, key: &str, value: &str) {
     out.push('\n');
 }
 
-/// Marker lines that re-create `m` (§19.2.3a), in TSVZ.py's order. `compensate` writes stripping
-/// and fill-empty off for the rows that follow (§19.4); `version` adds the `#_version_#` line.
-fn preamble(out: &mut String, m: &Markers, d: u8, compensate: bool, version: bool) {
+/// Marker lines that re-create the markers of `s` (§19.2.3a), in TSVZ.py's order. `compensate` writes stripping
+/// and fill-empty off for the rows that follow (§19.4); `version` adds the `#_version_#` line. The line that
+/// takes the defaults off is one of them: a `TSVZed` with defaults of its own writes them into a file that
+/// has no line for them, and they were back.
+fn preamble(out: &mut String, s: &Store, compensate: bool, version: bool) {
+    let (m, d) = (s.markers(), s.format().delimiter);
     if version {
         marker_line(out, d, "#_version_#", "1");
     }
@@ -82,6 +85,8 @@ fn preamble(out: &mut String, m: &Markers, d: u8, compensate: bool, version: boo
             escape::encode_into(out, v, d, false);
         }
         out.push('\n');
+    } else if s.defaults_reset() {
+        out.push_str("#_defaults_#\n");
     }
 }
 
@@ -129,7 +134,7 @@ pub(crate) fn snapshot(s: &Store) -> String {
         out.push('\n');
     }
     let compensate = !s.iter().all(|(k, row)| round_trips(k, row, m));
-    preamble(&mut out, m, d, compensate, true);
+    preamble(&mut out, s, compensate, true);
     for (k, row) in s.iter() {
         row_line(&mut out, k, row, m, d);
     }
@@ -634,7 +639,7 @@ fn tell_kept(path: &Path, copy: &Path, options: &Options) {
             part: path.to_path_buf(),
             offset: None,
             message: format!(
-                "kept the bytes of this damaged part, whose damage is not rewritten, in {}",
+                "kept the bytes of this part, whose damage (or unchecked checksum lines) is not rewritten, in {}",
                 copy.display()
             ),
         });
@@ -1920,8 +1925,7 @@ pub fn clear(store: &Path, options: &Options) -> Result<Outcome, Error> {
                     content.push_str(h);
                     content.push('\n');
                 }
-                let d = s.format().delimiter;
-                preamble(&mut content, s.markers(), d, false, false);
+                preamble(&mut content, &s, false, false);
                 content.into_bytes()
             }
         };
@@ -2002,7 +2006,7 @@ pub(crate) fn delete_loose(
         let done = writer.append_decided(&mut |lock| {
             let io = |e: io::Error| Error::io(store, e);
             let size = lock.file().metadata().map_err(io)?.len();
-            cells = crate::store::first_count(lock.file(), size, codec, d).map_err(io)?;
+            cells = crate::store::first_count(lock.file(), size, codec, d, false).map_err(io)?;
             Ok(cells.filter(|&n| n > 1).map(|_| crate::write::Batch {
                 payload: payload.as_bytes().into(),
                 member_size: DEFAULT_MEMBER_SIZE,
@@ -2229,10 +2233,16 @@ mod tests {
         // a word; bytes that are not UTF-8, which can be all that two keys differ in, went for good.
         let failed = b"#_checksum_crc32_#\na\t1\n#_checksum_crc32_#\tdeadbeef\n";
         let latin = b"caf\xe9\t1\ncaf\xe8\t2\n";
+        // (TSVZ.py checks these too: whether the digest matches is not known here)
+        let unknown = b"#_checksum_md5_#\na\t1\n#_CHECKSUM_md5_#\tdead\n";
         let whole = b"#_checksum_crc32_#\na\t1\na\t2\n#_checksum_crc32_#\t04c5e7f2\n";
         for (text, says) in [
             (&failed[..], "mismatch: expected deadbeef, computed "),
             (&latin[..], "line 1 is not valid UTF-8"),
+            (
+                &unknown[..],
+                "#_checksum_md5_# not verified: this tsvz does not know",
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join("s.tsvz");
@@ -2240,7 +2250,8 @@ mod tests {
             let (options, told) = telling();
             assert_eq!(scrub(&p, &options).unwrap(), Outcome::Written);
             let told = told.lock().unwrap();
-            assert!(told.iter().any(|m| m.contains(says)), "{told:?}");
+            let said = told.iter().filter(|m| m.contains(says)).count();
+            assert_eq!(said, 1, "{told:?}");
             let copy = |n: &String| n.starts_with("s.tsvz.damaged-");
             let copies: Vec<String> = files(dir.path()).into_iter().filter(copy).collect();
             assert_eq!(copies.len(), 1, "{copies:?}");
@@ -2265,6 +2276,37 @@ mod tests {
         fs::write(dir.path().join("s.tsvz.8"), "b\t2\n").unwrap();
         assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
         assert!(files(dir.path()).contains(&"s.tsvz.0.rotated".to_string()));
+    }
+
+    #[test]
+    fn a_scrub_and_a_clear_keep_the_line_that_took_the_defaults_off() {
+        // A `TSVZed` with defaults of its own writes them into a file that has no line for them: they were back,
+        // and filled the cells of every row set since.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        // (a row is as wide as the last defaults line, blank cells or not)
+        for (reset, pad) in [("#_defaults_#", ""), ("#_defaults_#\t\t", "\t"), ("#_DEFAULTS_#", "")] {
+            let text = format!("#_defaults_#\td\na\t1\na\t2\n{reset}\nb\t3\n");
+            fs::write(&p, &text).unwrap();
+            assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+            let left = fs::read_to_string(&p).unwrap();
+            let rows = format!("a\t2{pad}\nb\t3{pad}\n");
+            assert_eq!(left, format!("#_version_#\t1\n#_defaults_#\n{rows}"));
+            assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Unchanged);
+            assert_eq!(clear(&p, &opts()).unwrap(), Outcome::Written);
+            assert_eq!(fs::read_to_string(&p).unwrap(), "#_defaults_#\n");
+        }
+        // Defaults set again since, or never: no such line. A snapshot of several parts has it too.
+        fs::write(&p, "#_defaults_#\n#_defaults_#\td\na\t1\na\t2\n").unwrap();
+        scrub(&p, &opts()).unwrap();
+        let left = fs::read_to_string(&p).unwrap();
+        assert_eq!(left, "#_version_#\t1\n#_defaults_#\td\na\t2\n");
+        let old = "a\t1\n".repeat(100);
+        fs::write(&p, format!("#_defaults_#\td\n{old}#_defaults_#\n")).unwrap();
+        fs::write(dir.path().join("s.tsvz.8"), "b\t2\n").unwrap();
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        let part = fs::read_to_string(dir.path().join("s.tsvz.4")).unwrap();
+        assert!(part.contains("\n#_defaults_#\n"), "{part}");
     }
 
     #[test]
@@ -3531,6 +3573,7 @@ mod tests {
         for (prefix, why) in [
             ("#_on_corruption_#\tstop\na\t1\n\0\0c\t3\n", "read whole"),
             ("#_checksum_crc32_#\na\t1\n", "checksum"),
+            ("#_checksum_sha512_#\na\t1\n", "checksum"), // (which TSVZ.py checks)
         ] {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join("s.tsvz");
@@ -3740,7 +3783,7 @@ mod tests {
                     assert_eq!(copy, part, "{what}");
                 }
                 let said = said.lock().unwrap();
-                let kept = said.iter().filter(|m| m.contains("this damaged")).count();
+                let kept = said.iter().filter(|m| m.starts_with("kept the bytes")).count();
                 assert_eq!(kept, usize::from(last), "{what}: {said:?}");
                 let stays = match action {
                     "keep" => "s.tsvz",

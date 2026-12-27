@@ -164,6 +164,15 @@ after upgrading.
 - **A `pop` or `popitem` whose deletion the disk could not sync** (`--sync`, or `#_write_ack_#` `disk`) prints its row
   and exits 0, with the error, as the row is out of the store. It exited 1, and the row could be gone. `tsvz stop` and
   `serve` exit 1 then.
+- **`scrub` and `clear` keep the line that took a store's defaults off** (`#_defaults_#` alone). A `TSVZed` with
+  `defaults=` found none, and wrote its own in again.
+- **Checksum lines that tsvz-rs does not check** (`md5`, `sha1`, `sha512`, which TSVZ.py does) are named: `verify` warns that
+  they are not verified, a `scrub` of one part keeps the part as it was in `PART.damaged-<time>`, and one of several parts
+  refuses them, as it does the others.
+- With `-q`, a command that could not read the whole store says so (exit 1 as before).
+- On a full or over-quota NFS share a write whose refusal comes as the file is closed fails; it was answered with exit 0.
+- A write says once where the rows go to a part whose number looks like a backup's (`cp s.tsvz s.tsvz.1`): such a copy is
+  a part of the store and takes every later row. Name copies `s.tsvz.bak`.
 
 ## Upgrading to 0.2.13 from 0.2.12
 

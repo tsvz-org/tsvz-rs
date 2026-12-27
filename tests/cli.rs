@@ -201,6 +201,22 @@ fn a_part_that_cannot_be_read_is_skipped_and_the_read_fails() {
         assert_eq!((code, out.as_str()), (1, ""), "{change:?}");
         assert_eq!(fs::read_to_string(&last).unwrap(), "b\t2\n", "{change:?}");
     }
+    // `-q` leaves errors: one line says why it is 1, as through a handler.
+    for op in [
+        &["read"][..],
+        &["get", "b"],
+        &["has", "b"],
+        &["len"],
+        &["keys"],
+        &["pop", "b"],
+        &["popitem"],
+        &["setdefault", "c", "3"],
+    ] {
+        let args = [&["-q", op[0], "s.tsvz"], &op[1..]].concat();
+        let (code, _, err) = records(d.path(), &args);
+        let why = "tsvz: s.tsvz: could not read every part of the store\n";
+        assert_eq!((code, err.as_str()), (1, why), "{op:?}");
+    }
 }
 
 #[test]

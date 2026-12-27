@@ -621,6 +621,15 @@ fn ordinal_value(ordinal: &str) -> Option<u128> {
     u128::from_str_radix(digits, 16).ok()
 }
 
+/// Whether `ordinal` is one that a person or a script gives a copy (`cp s.tsvz s.tsvz.1`, `.20261224`, `date +%s`)
+/// and not a time, as a program that begins a part gives it (§17.6): the seconds since 1970 in hexadecimal, 8 digits,
+/// from 2020 on, or a UUIDv7 of 32. TSVZ.py's rule.
+pub(crate) fn given_by_hand(ordinal: &str) -> bool {
+    let digits = ordinal.trim_start_matches('0');
+    ordinal_value(ordinal).is_some_and(|n| n < 0x5e0b_e100)
+        || (9..=14).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// An ordinal strictly between the last part of a prefix (None: the unnumbered part 0) and the
 /// active part, for a snapshot part (§19.2.3): the midpoint, spelled with the active ordinal's
 /// width and letter case; None when none is free. After part 0 alone, 0 is never taken: §17.1

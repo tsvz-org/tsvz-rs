@@ -1,10 +1,10 @@
 //! The writing operations: set, append, delete (with bulk input), pop, popitem, setdefault
 //! (§20.2, §20.3), through `ops`.
 
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read};
 use std::path::Path;
 
-use crate::cli::output::{Printer, stdout_error};
+use crate::cli::output::Printer;
 use crate::cli::{Ctx, NoSigpipe};
 use crate::escape::is_marker_key;
 use crate::maint;
@@ -118,7 +118,7 @@ fn print(ctx: &mut Ctx, key: &str, cells: &[String]) -> Result<i32, Error> {
     let mut out = Printer::rows(ctx);
     out.row(key, cells.iter().map(String::as_str))?;
     out.finish()?;
-    ctx.out.flush().map_err(stdout_error).map(|()| 0)
+    ctx.flush().map(|()| 0)
 }
 
 /// Print with `print` a row that is deleted already: a closed pipe fails it, and does not end this
@@ -128,8 +128,7 @@ pub(crate) fn print_taken(
     ctx: &mut Ctx,
     print: impl FnOnce(&mut Ctx) -> Result<i32, Error>,
 ) -> Result<i32, Error> {
-    let printed =
-        print(ctx).and_then(|status| ctx.out.flush().map_err(stdout_error).map(|()| status));
+    let printed = print(ctx).and_then(|status| ctx.flush().map(|()| status));
     if printed.is_err() {
         let unwritten = std::mem::replace(&mut ctx.out, BufWriter::new(std::io::stdout().lock()));
         let _ = unwritten.into_parts();

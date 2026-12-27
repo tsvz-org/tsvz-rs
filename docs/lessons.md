@@ -61,3 +61,6 @@ Claude Code read returns, measured 2026-11-15), ask the user.
 - **2026-12-27 The socket goes to the temporary directory**: what has to live as long as a process does not go into a folder that lives as long as a login.
 - **2026-12-27 A row whose deletion cannot be synced is answered**: where an answer is the only copy of a thing, hand it over and say the failure beside it.
 - **2026-12-27 A first part that was compressed beside numbered parts is part 0**: look for a file under the name that a common tool gives it too (`gzip FILE`), before its rows are said to be nowhere.
+- **2026-12-27 A scrub keeps the line that took the defaults off**: that something was taken off is a statement like the one that set it: a compaction keeps the last of either.
+- **2026-12-27 A checksum that is not checked is named**: what your program does not know can be known to another that shares the file: name it, and keep what it says or a copy of it.
+- **2026-12-27 A write asks what its close would answer**: ask for the last answer that a write can get while you can still undo the write.
