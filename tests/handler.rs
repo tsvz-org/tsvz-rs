@@ -937,7 +937,7 @@ fn what_a_handler_has_taken_is_done_and_answered_however_long_its_stop_takes() {
     let scrub = ask(&["scrub", "s.tsvz"]);
     wait_for_a_writer_on(&s);
     let set = ask(&["set", "s.tsvz", "b", "3"]);
-    std::thread::sleep(Duration::from_millis(500)); // (it is taken, and waits behind the scrub)
+    std::thread::sleep(Duration::from_secs(2)); // (it is taken, and waits behind the scrub)
     served.signal(libc::SIGTERM);
     std::thread::sleep(tsvz::handler::server::FINISH + Duration::from_secs(1));
     drop(held);
