@@ -1182,13 +1182,16 @@ fn a_connection_a_stopping_handler_closes_sends_reads_to_the_files() {
     let (code, out, err) = cli(dir.path(), &["get", "s.tsvz", "k"], b"");
     assert_eq!((code, out.as_str()), (0, direct.as_str()), "{err}");
     assert!(err.contains("using the files directly"), "{err}");
-    let out = run(dir.path(), &["set", "s.tsvz", "-"], b"k\tw\n");
+    // (more than a socket takes at once: the client is still sending as the stand-in drops the connection)
+    let row = format!("k\t{}\n", "w".repeat(4 << 20));
+    let out = run(dir.path(), &["set", "s.tsvz", "-"], row.as_bytes());
     handler.join().unwrap();
     let said = text(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{said}");
     assert!(said.contains("lost the handler"), "{said}");
     assert!(said.contains("using the files directly"), "{said}");
-    assert_eq!(fs::read_to_string(&s).unwrap(), "k\tv\nk\t9\nk\tw\n");
+    let left = fs::read_to_string(&s).unwrap();
+    assert!(left == format!("k\tv\nk\t9\n{row}"), "{} bytes", left.len());
 }
 
 #[test]
