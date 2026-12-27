@@ -180,9 +180,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: nothing holds back a program that takes no lock (`>>`). What it appends while a `scrub` or `clear` reads
   a store of one part, or while a file is rewritten, stays (not what comes while a `clear` of a loose file reads, below). A
   row that comes in the instant between the last look at the file's size and the cut is lost, some 4 µs: beside 1,000 rows a
-  second 12 rows in 8,408 scrubs (0.2.14: 4 in 2,323); beside 100 a second one row in some 1,600 scrubs (before the last change of 0.2.15). Beside one that appends
+  second 52 rows in 32,284 scrubs (0.2.14: 44 in 31,829); beside 100 a second none in 8,618. Beside one that appends
   without a pause (300,000 rows a second and more) a `scrub` gives up before it writes, unless it meets a gap of some 30 µs. Beside such a
-  one 24 of 259 scrubs gave up and 2 rows were lost (0.2.14: 30 of 231 gave up, none was lost).
+  one 22 of 208 scrubs gave up and one row was lost (0.2.14: 20 of 208 gave up, none was lost).
   In a loose file a `clear`, and a `delete` where it has one column, are tried again for a row that comes while they read, on a
   cifs (SMB) mount of a Linux client before 7.0 also for one of `tsvz set`. A `scrub` or `clear` is also tried again for a line that is not
   whole. After three tries they exit 1 (`the store kept changing`; a `delete` says `the file`) and rewrite nothing. A deletion (a key alone)
@@ -222,7 +222,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: on a full disk, over a quota or under `ulimit -f`, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column writes
   over the old content at once, on ext2/3/4, XFS, F2FS and tmpfs, and under `ulimit -f` on any file system; killed there, or cut by a power failure, it leaves the file half written: rows are missing or
-  old. A write that fails before the cut is undone; TSVZ.py 5.31 to 5.33 do not undo it.
+  old. A write that fails before the cut is undone; TSVZ.py 5.31 to 5.33 do not undo it. Under `ulimit -f` 0.2.14 still kept a copy beside the store.
 - The way out: make room first; the disk needs the size of the store once more.
 - Why: a disk that cannot hold both has a moment with neither, and to refuse would take away the `scrub` that makes room.
 - Revisit when: somebody loses rows so.

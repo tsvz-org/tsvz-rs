@@ -175,7 +175,7 @@ as before. Restart a running `tsvz serve` after upgrading.
 - **A script that reads the file itself, without `tsvz`,** can meet empty lines, `#_rewriting_#` lines and each row twice while a
   `scrub` or `clear`, or a `delete` or `pop` in a file of one column, runs, after a killed one, or until the next `scrub` where a stream of `>>` began meanwhile: a job list read so can run a job twice.
 - A `scrub` takes up to a sixth longer (100 MB: 2.9 s for 2.5), and no more memory where rows are short. Other writers wait longer
-  for it (100 MB: 0.57 s for 0.42; a `.tsv` 0.22 s for 0.10). A `pop` from a file of one column syncs two or three times, not once:
+  for it (100 MB: 0.43 s for 0.32; a `.tsv` 0.21 s for 0.09). A `pop` from a file of one column syncs two or three times, not once:
   keep a queue in two columns. Reading a compressed store of many one-row appends takes about a tenth longer, until it is scrubbed.
 - For scripts: `verify -q` names the checksum lines that it does not check (`md5`, `sha1`, `sha512`) on stderr, so cron mails it;
   the exit code stays 0. `setdefault STORE ' ' v` on a `.tsvz`, `.csvz` or `.psvz` store that strips blanks (the default) exits 3 and writes nothing: it
