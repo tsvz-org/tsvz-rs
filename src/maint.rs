@@ -2170,6 +2170,7 @@ pub(crate) fn take_out(
             file => file?,
         };
         let held = lock_to_read(&file, store)?;
+        let before = stamp(store)?;
         let names = keys()?.into_iter().collect();
         let plan = Arc::new(Mutex::new(loose::WithoutPlan::new(d, names)));
         let s = Store::open(store, planned(options, &plan))?;
@@ -2179,7 +2180,9 @@ pub(crate) fn take_out(
                 store.display()
             )));
         }
-        let Some(took) = s.took() else { continue };
+        let Some(took) = s.took().filter(|took| took.stamp == before) else {
+            continue; // (another program wrote to it, or it was cut)
+        };
         let decided = plan.lock().expect("a planner never panics").finish();
         let kept = match decided {
             None => return Ok(None),
@@ -3260,6 +3263,29 @@ mod tests {
         fs::remove_file(&p).unwrap();
         assert_eq!(take_out(&p, &opts(), &mut keys).unwrap(), None);
         assert!(!p.exists());
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn a_pop_does_not_take_a_row_that_came_once_it_had_read_its_own() {
+        // Between the read that gives a `pop` its row and the one that its rewrite is planned from another program
+        // appended a line of the same key: it went with the row, and was printed by nobody.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsv");
+        fs::write(&p, "k\nm\n").unwrap();
+        let mut reads = Vec::new();
+        let mut keys = || {
+            reads.push(rows(&p));
+            if reads.len() == 1 {
+                unlocked(&p, "k\t2\n")();
+            }
+            Ok(vec!["k".to_string()])
+        };
+        let done = take_out(&p, &opts(), &mut keys).unwrap();
+        assert_eq!(done, Some(LooseDelete::Rewrote));
+        assert_eq!(reads.len(), 2);
+        assert_eq!(reads[1][0], ["k", "2"], "the row that is taken is read");
+        assert_eq!(rows(&p), [["m"]]);
     }
 
     #[test]
