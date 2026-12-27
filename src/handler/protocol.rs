@@ -9,6 +9,10 @@ use crate::ops::check_args;
 /// limit).
 pub const LINE_LIMIT: usize = 64 << 20;
 
+/// What a handler up to 0.2.13 answers, with status 1, to a request that came as it stopped: not applied. (A later one ends
+/// the connection.)
+pub const STOPPING: &str = "the handler is stopping";
+
 /// The operations a handler answers: those of §20.2 except `serve`, and `stop` (§21.7.1).
 pub const OPERATIONS: &[&str] = &[
     "read",

@@ -26,8 +26,6 @@ use crate::{Error, Options, Scope, Store, WarnFn, Warning, escape, parts};
 
 /// The message of a read operation on a store that does not exist (§20.2.2).
 pub const NO_STORE: &str = "no such store";
-/// The message of a request that came once a stop had the engine refuse requests.
-pub const STOPPING: &str = "the handler is stopping";
 
 /// A mutex's guard, though a thread panicked holding it.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -306,23 +304,10 @@ fn sync(files: &[(PathBuf, u64, File)]) -> Result<(), Error> {
     first
 }
 
-/// Which requests the engine takes.
-#[derive(Clone, Copy, PartialEq)]
-enum Door {
-    /// Every one.
-    Open,
-    /// Only put-backs ([`Engine::put_back`]): a stop has cut off the connections no pop is in
-    /// ([`Engine::refuse_requests`]); the writer goes on.
-    PutBacks,
-    /// None: the writer is ending, or has ended ([`Engine::close`]).
-    Closed,
-}
-
 struct State {
     store: Option<Store>,
     /// Warnings raised while handling the current request: its `#!` lines.
     said: Arc<Mutex<Vec<String>>>,
-    door: Door,
     /// The sequence number of the last `#_write_ack_#` queued that the store has not followed yet:
     /// until it has, later writes are made durable, whatever it says (its batch may fail).
     queued_ack: Option<u64>,
@@ -424,9 +409,9 @@ impl Engine {
             errors,
         });
         let runner = batcher.clone();
-        let thread = std::thread::Builder::new()
-            .name("tsvz-writer".into())
-            .spawn(move || runner.run())
+        // (It takes no signal: `serve` blocks them only once the store is read, for the threads it starts then.)
+        let writer = std::thread::Builder::new().name("tsvz-writer".into());
+        let thread = maint::uninterrupted(|| writer.spawn(move || runner.run()))
             .map_err(|e| Error::io(path, e))?;
         Ok(Engine {
             path: path.to_path_buf(),
@@ -434,7 +419,6 @@ impl Engine {
             state: Mutex::new(State {
                 store: Some(store),
                 said,
-                door: Door::Open,
                 queued_ack: None,
                 queued_member_size: None,
             }),
@@ -477,25 +461,13 @@ impl Engine {
         }
     }
 
-    /// Run `f` on the state under the mutex, unless the door is shut to it (a `put_back` passes
-    /// it once a stop has the engine refuse requests); also return the warnings raised meanwhile.
+    /// Run `f` on the state under the mutex; also return the warnings raised meanwhile.
     fn locked<R>(
         &self,
-        put_back: bool,
         f: impl FnOnce(&mut State) -> Result<R, Error>,
     ) -> (Result<R, Error>, Vec<String>) {
         let mut st = lock(&self.state);
-        let open = match st.door {
-            Door::Open => true,
-            Door::PutBacks => put_back,
-            // The writer thread is on its way out and would not write a write made now.
-            Door::Closed => false,
-        };
-        let result = if open {
-            f(&mut st)
-        } else {
-            Err(Error::Refused(STOPPING.into()))
-        };
+        let result = f(&mut st);
         let said = std::mem::take(&mut *lock(&st.said));
         (result, said)
     }
@@ -638,7 +610,7 @@ impl Engine {
     }
 
     fn read(&self, req: &Request) -> Response {
-        let (result, said) = self.locked(false, |st| {
+        let (result, said) = self.locked(|st| {
             self.fresh(st)?;
             let Some(store) = &st.store else {
                 return Ok(Response::failed(1, NO_STORE));
@@ -686,7 +658,7 @@ impl Engine {
         } else {
             vec![record(&req.raw[0], &req.args[0], &req.args[1..])]
         };
-        let (result, said) = self.locked(false, |st| {
+        let (result, said) = self.locked(|st| {
             let d = self.format.delimiter;
             if delete && ops::delete_needs_store(&records, d) {
                 // Naming a key a reader would strip needs the store as it is now (§20.2.7),
@@ -723,7 +695,7 @@ impl Engine {
             "pop" => ops::pop(store, &req.args[0]),
             _ => ops::popitem(store, req.args.first().map(String::as_str) == Some("first")),
         };
-        let (result, said) = self.locked(put_back, |st| {
+        let (result, said) = self.locked(|st| {
             // Nothing is queued from here on: a write is queued under the state's mutex.
             self.batcher.barrier();
             let ready = |s: &Store| !s.far_behind() && !plan(s).records().is_empty();
@@ -783,7 +755,7 @@ impl Engine {
     }
 
     fn maintain(&self, clear: bool) -> Response {
-        let (result, said) = self.locked(false, |st| {
+        let (result, said) = self.locked(|st| {
             self.batcher.barrier();
             let options = Engine::options(&st.said, &self.log);
             let outcome = if clear {
@@ -810,7 +782,7 @@ impl Engine {
     }
 
     fn verify(&self) -> Response {
-        let (result, said) = self.locked(false, |st| {
+        let (result, said) = self.locked(|st| {
             self.batcher.barrier();
             let options = Engine::options(&st.said, &self.log);
             let mut out = Lines::default();
@@ -826,7 +798,7 @@ impl Engine {
     }
 
     fn parts(&self) -> Response {
-        let (result, said) = self.locked(false, |_| {
+        let (result, said) = self.locked(|_| {
             self.batcher.barrier();
             let mut out = Lines::default();
             let status = ops::parts(&self.path, &mut out)?;
@@ -841,8 +813,7 @@ impl Engine {
     /// Put back the row a `pop` or `popitem` took, whose answer could not be written: `req` is the
     /// `setdefault` of it, which keeps a row written for its key since. Made as that request is,
     /// under the engine's mutex, once every write queued before it is written, so that it reads them
-    /// and the next put-back reads it, and synced before it is answered: also once a stop has
-    /// the engine refuse requests ([`Engine::refuse_requests`]); refused once it is closed.
+    /// and the next put-back reads it, and synced before it is answered.
     pub(crate) fn put_back(&self, req: &Request) -> Response {
         self.change(req, true)
     }
@@ -861,23 +832,9 @@ impl Engine {
         self.batcher.lost()
     }
 
-    /// Refuse every request but put-backs ([`Engine::put_back`]), as a stop does once it has cut
-    /// off the connections no pop is in, and wait until every write queued is written. Put-backs are
-    /// taken until [`Engine::close`].
-    pub(crate) fn refuse_requests(&self) {
-        {
-            let mut st = lock(&self.state);
-            if st.door == Door::Open {
-                st.door = Door::PutBacks;
-            }
-        }
-        self.batcher.barrier();
-    }
-
-    /// Answer no more requests, put-backs included; write and fsync everything queued, and end the
-    /// writer thread.
+    /// Write and fsync everything queued, and end the writer thread. No request may come any more: a stop closes
+    /// the engine once every connection's thread has ended.
     pub fn close(&self) {
-        lock(&self.state).door = Door::Closed;
         lock(&self.batcher.queue).closing = true;
         self.batcher.changed.notify_all();
         let thread = lock(&self.thread).take();
@@ -1746,8 +1703,6 @@ mod tests {
         }
         e.close();
         assert_eq!(fs::read_to_string(&p).unwrap().lines().count(), 100);
-        let r = ask(&e, "len");
-        assert_eq!(r.status, 1, "a closed engine answers no more: {r:?}");
     }
 
     /// Wait (up to `secs`) until `done`, failing with `what`.
@@ -1842,13 +1797,11 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_s_refusal_takes_a_put_back_after_the_writes_answered() {
-        // A stop has the engine refuse requests while its writer still writes the queue (here the
-        // part's lock, held by the test, stalls it). A put-back made then goes through the engine,
-        // under its mutex, after them: it reads the write answered before it, the row written
-        // since stays, and nothing is appended (0.2.4 made it on the files, once the writer had
-        // ended: a read made before the queue's last batch overwrote that write, 13 of 3,000
-        // forced stops at its final review). A request is refused meanwhile.
+    fn a_put_back_is_made_after_the_writes_answered_before_it() {
+        // It goes through the engine, under its mutex, once the writer has written the queue (here the part's lock,
+        // held by the test, stalls it): it reads the write answered before it, the row written since stays, and nothing
+        // is appended (0.2.4 made one that a stop caused on the files, once the writer had ended: a read made before the
+        // queue's last batch overwrote that write, 13 of 3,000 forced stops at its final review).
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
         fs::write(&p, "b\t2\n").unwrap();
@@ -1860,22 +1813,12 @@ mod tests {
         within(10, "the writer never waited", &|| {
             crate::lock::waiters_on(&p) == 1
         });
-        let refuser = {
-            let e = e.clone();
-            std::thread::spawn(move || e.refuse_requests())
-        };
-        within(10, "requests were never refused", &|| {
-            lock(&e.state).door == Door::PutBacks
-        });
-        let r = ask(&e, "len");
-        assert_eq!((r.status, r.message.as_str()), (1, STOPPING), "{r:?}");
         let putter = {
             let e = e.clone();
             let back = parse("setdefault\tk\told").unwrap();
             std::thread::spawn(move || e.put_back(&back))
         };
         drop(held);
-        refuser.join().unwrap();
         let back = putter.join().unwrap();
         assert_eq!((back.status, back.lines), (0, lines(&["k\tnew"])));
         assert_eq!(fs::read_to_string(&p).unwrap(), "b\t2\nk\tnew\n");
@@ -1891,7 +1834,6 @@ mod tests {
         let p = dir.path().join("s.tsvz");
         fs::write(&p, "b\t2\n").unwrap();
         let e = Arc::new(engine(dir.path(), "s.tsvz"));
-        e.refuse_requests();
         let file = fs::OpenOptions::new().append(true).open(&p).unwrap();
         let held = crate::lock::lock(&file).unwrap();
         let putters: Vec<_> = ["one", "two"]
@@ -1921,7 +1863,7 @@ mod tests {
 
     #[test]
     fn a_put_back_is_synced_before_it_is_answered() {
-        // Under `#_write_ack_# memory` too, while serving and once a stop refuses requests: what
+        // Under `#_write_ack_# memory` too: what
         // is said of it ("it was put back") is said of a row on the disk.
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
@@ -1930,32 +1872,6 @@ mod tests {
         let r = e.put_back(&parse("setdefault\tk\tv").unwrap());
         assert_eq!((r.status, r.lines), (0, lines(&["k\tv"])));
         assert!(e.batcher.unsynced().is_empty(), "synced with its batch");
-        e.refuse_requests();
-        let r = e.put_back(&parse("setdefault\tm\tv").unwrap());
-        assert_eq!((r.status, r.lines), (0, lines(&["m\tv"])));
-        assert!(e.batcher.unsynced().is_empty(), "synced with its batch");
-    }
-
-    #[test]
-    fn a_closed_engine_refuses_a_put_back() {
-        // Its writer has ended: a put-back queued then would never be written, and would wait for
-        // good. It is refused, and the row is printed by the caller.
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("s.tsvz");
-        fs::write(&p, "b\t2\n").unwrap();
-        let e = Arc::new(engine(dir.path(), "s.tsvz"));
-        e.refuse_requests();
-        e.close();
-        let (done, answer) = std::sync::mpsc::channel();
-        let putter = e.clone();
-        std::thread::spawn(move || {
-            let _ = done.send(putter.put_back(&parse("setdefault\tk\tv").unwrap()));
-        });
-        let r = answer
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the put-back waited for a writer that has ended");
-        assert_eq!((r.status, r.message.as_str()), (1, STOPPING), "{r:?}");
-        assert_eq!(fs::read_to_string(&p).unwrap(), "b\t2\n");
     }
 
     #[test]

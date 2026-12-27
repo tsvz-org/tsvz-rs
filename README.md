@@ -161,6 +161,9 @@ after upgrading.
   works on the files; a `pop` or `clear` exits 1.
 - **`tsvz serve` keeps its socket in the temporary directory** (`$TMPDIR`, else `/tmp`), not under
   `$XDG_RUNTIME_DIR`, which goes as its user's last session ends: no command reached the server any more.
+- **SIGTERM or Ctrl-C to `tsvz serve` cuts off nothing that a client asked for before it:** the server makes and answers
+  it first, however long that takes, and says so after a second. A `scrub` that went on for more than 5 s exited 1 though it
+  was done, as did the writes behind it. A Ctrl-C while `serve` still reads its store ends it at once.
 - **A `pop` or `popitem` whose deletion the disk could not sync** (`--sync`, or `#_write_ack_#` `disk`) prints its row
   and exits 0, with the error, as the row is out of the store. It exited 1, and the row could be gone. `tsvz stop` and
   `serve` exit 1 then.

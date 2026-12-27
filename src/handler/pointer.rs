@@ -696,8 +696,13 @@ impl Held {
         })
     }
 
-    /// Remove the pointer file if its path still names this handler's file, and unlock it.
-    pub fn release(self) {
+    /// Let go of it, as the drop does.
+    pub fn release(self) {}
+}
+
+impl Drop for Held {
+    /// Remove the pointer file if its path still names this handler's file; closing the file unlocks it.
+    fn drop(&mut self) {
         if names(&self.path, &self.file) {
             let _ = std::fs::remove_file(&self.path);
         }

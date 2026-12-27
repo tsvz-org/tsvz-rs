@@ -905,6 +905,45 @@ fn a_pop_whose_write_outlasts_the_stop_s_window_still_gets_its_row() {
 }
 
 #[test]
+fn what_a_handler_has_taken_is_done_and_answered_however_long_its_stop_takes() {
+    // A signal cut off work of over 5 s: `tsvz scrub` exited 1, "may or may not have been applied", though the
+    // handler finished it, and so did a `set` that waited behind it. Here both wait for the part's lock.
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "a\t1\na\t2\n");
+    let mut served = Served::start(&s, &[]);
+    let part = fs::OpenOptions::new().append(true).open(&s).unwrap();
+    let held = tsvz::lock::lock(&part).unwrap();
+    let ask = |args: &[&str]| {
+        tsvz()
+            .current_dir(dir.path())
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let scrub = ask(&["scrub", "s.tsvz"]);
+    wait_for_a_writer_on(&s);
+    let set = ask(&["set", "s.tsvz", "b", "3"]);
+    std::thread::sleep(Duration::from_millis(500)); // (it is taken, and waits behind the scrub)
+    served.signal(libc::SIGTERM);
+    std::thread::sleep(tsvz::handler::server::FINISH + Duration::from_secs(1));
+    drop(held);
+    for done in [scrub, set] {
+        let out = done.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert_eq!(text(&out.stderr), "", "through the handler");
+    }
+    assert_eq!(served.wait(), 0);
+    let left = fs::read_to_string(&s).unwrap();
+    assert_eq!(left, "#_version_#\t1\na\t2\nb\t3\n");
+    let said = served.stderr();
+    let waits = "stopping once the requests under way are done";
+    assert_eq!(said.matches(waits).count(), 1, "{said}");
+}
+
+#[test]
 fn a_second_signal_during_a_stop_does_not_end_serve() {
     // The stop waits for a write (here the part's lock, held past the signals); the operator
     // presses Ctrl-C again, or sends HUP after TERM. Each is taken and changes nothing: left
@@ -1315,7 +1354,7 @@ fn a_row_taken_and_not_printed_is_put_back_on_the_files_only_once_a_stopping_han
         let mut request = String::new();
         BufReader::new(&conn).read_line(&mut request).unwrap();
         assert!(request.starts_with("setdefault\ta\t1"), "{request:?}");
-        let said = format!("#1\t{}\n", tsvz::handler::engine::STOPPING);
+        let said = format!("#1\t{}\n", tsvz::handler::protocol::STOPPING);
         (&conn).write_all(said.as_bytes()).unwrap();
         std::thread::sleep(Duration::from_millis(500));
         let untouched = fs::read_to_string(part).unwrap();
@@ -1582,11 +1621,11 @@ fn a_write_that_is_refused_as_its_file_is_closed_fails() {
     assert_eq!(ask(&s, "keys").lines, ["a"]);
 }
 
-/// A shim for `LD_PRELOAD`: an open of a path that ends in `.serve` creates the file `HANG_MARK`
+/// A shim for `LD_PRELOAD`: an open of a path that ends in `HANG_AT` creates the file `HANG_MARK`
 /// names, then waits for a signal, as an open on a hard-mounted file system whose server is down
 /// waits (a signal whose default action ends the process ends it; a blocked one does not).
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-const HANG_ON_THE_POINTER_FILE: &str = r#"
+const HANG_AT_AN_OPEN: &str = r#"
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -1595,9 +1634,10 @@ const HANG_ON_THE_POINTER_FILE: &str = r#"
 #include <string.h>
 #include <unistd.h>
 static void hang(const char *path) {
-    size_t n = strlen(path);
+    const char *end = getenv("HANG_AT");
+    size_t n = strlen(path), e = end ? strlen(end) : 0;
     const char *mark = getenv("HANG_MARK");
-    if (mark && n >= 6 && strcmp(path + n - 6, ".serve") == 0) {
+    if (mark && e && n >= e && strcmp(path + n - e, end) == 0) {
         close(creat(mark, 0600));
         for (;;) pause();
     }
@@ -1615,14 +1655,21 @@ HOOK(open64)
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
-fn a_serve_whose_first_open_of_the_pointer_file_hangs_still_ends_on_a_signal() {
-    // No signal is blocked before the pointer file is taken, on the command line's path too: a
-    // `serve` whose first access to it hangs ends on SIGTERM (0.2.2's second fix round blocked
-    // them in the command line, and the whole suite passed). std opens files through glibc's
-    // `open64`.
+fn a_serve_that_has_not_begun_to_serve_ends_on_a_signal() {
+    // No signal is blocked before the pointer file is taken, on the command line's path too: a `serve` whose
+    // first access to it hangs ends on SIGTERM (0.2.2's second fix round blocked them in the command line, and
+    // the whole suite passed). Nor while it reads its store, which took seconds for a large one, in which a Ctrl-C
+    // did nothing: it is read before. std opens files through glibc's `open64`.
+    for at in [".serve", "s.tsvz"] {
+        ends_on_a_signal_while_it_hangs(at);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn ends_on_a_signal_while_it_hangs(at: &str) {
     use std::os::unix::process::ExitStatusExt;
     let dir = tempfile::tempdir().unwrap();
-    let so = shim(dir.path(), HANG_ON_THE_POINTER_FILE);
+    let so = shim(dir.path(), HANG_AT_AN_OPEN);
     let s = store(dir.path(), "a\t1\n");
     let mark = dir.path().join("hanging");
     let stderr = dir.path().join("serve-stderr");
@@ -1631,6 +1678,7 @@ fn a_serve_whose_first_open_of_the_pointer_file_hangs_still_ends_on_a_signal() {
         .arg(&s)
         .env("LD_PRELOAD", &so)
         .env("HANG_MARK", &mark)
+        .env("HANG_AT", at)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(fs::File::create(&stderr).unwrap())
@@ -1644,7 +1692,7 @@ fn a_serve_whose_first_open_of_the_pointer_file_hangs_still_ends_on_a_signal() {
         }
         assert!(
             Instant::now() < deadline,
-            "serve never opened its pointer file through open or open64"
+            "serve never opened {at} through open or open64"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1663,7 +1711,11 @@ fn a_serve_whose_first_open_of_the_pointer_file_hangs_still_ends_on_a_signal() {
     assert_eq!(
         status.map(|s| s.signal()),
         Some(Some(libc::SIGTERM)),
-        "SIGTERM was blocked while the first open hung"
+        "SIGTERM was blocked while the open of {at} hung"
+    );
+    assert!(
+        !pointer::path_of(&s).exists(),
+        "{at}: nothing is left behind"
     );
 }
 

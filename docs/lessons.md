@@ -64,3 +64,5 @@ Claude Code read returns, measured 2026-11-15), ask the user.
 - **2026-12-27 A scrub keeps the line that took the defaults off**: that something was taken off is a statement like the one that set it: a compaction keeps the last of either.
 - **2026-12-27 A checksum that is not checked is named**: what your program does not know can be known to another that shares the file: name it, and keep what it says or a copy of it.
 - **2026-12-27 A write asks what its close would answer**: ask for the last answer that a write can get while you can still undo the write.
+- **2026-12-27 A stop waits for what was taken and takes nothing more**: when a server stops, draw the line at what it has begun, not at a time: what is begun is done and answered, and what comes later is ended before it is begun; each case between the two costs a state of its own.
+- **2026-12-27 A start that can be stopped has nothing to clean up yet**: do the long part of a start before the first thing that a stop would have to undo.

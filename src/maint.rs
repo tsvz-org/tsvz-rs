@@ -388,8 +388,8 @@ fn overwrite(
 
 /// `act`, for whose length Ctrl-C, SIGTERM and SIGHUP wait: one that came ends the program after it. A part that
 /// is rewritten holds its old bytes or its new ones by then, not a mix of them, which would read with rows
-/// missing. (A handler has them blocked all the time.)
-fn uninterrupted<T>(act: impl FnOnce() -> T) -> T {
+/// missing. (A handler has them blocked all the time.) A thread that is started in it never takes one.
+pub(crate) fn uninterrupted<T>(act: impl FnOnce() -> T) -> T {
     // SAFETY: the sets are initialized by sigemptyset and pthread_sigmask before use, and the mask is this
     // thread's own.
     let before = unsafe {
@@ -2285,7 +2285,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
         // (a row is as wide as the last defaults line, blank cells or not)
-        for (reset, pad) in [("#_defaults_#", ""), ("#_defaults_#\t\t", "\t"), ("#_DEFAULTS_#", "")] {
+        for (reset, pad) in [
+            ("#_defaults_#", ""),
+            ("#_defaults_#\t\t", "\t"),
+            ("#_DEFAULTS_#", ""),
+        ] {
             let text = format!("#_defaults_#\td\na\t1\na\t2\n{reset}\nb\t3\n");
             fs::write(&p, &text).unwrap();
             assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
@@ -3783,7 +3787,10 @@ mod tests {
                     assert_eq!(copy, part, "{what}");
                 }
                 let said = said.lock().unwrap();
-                let kept = said.iter().filter(|m| m.starts_with("kept the bytes")).count();
+                let kept = said
+                    .iter()
+                    .filter(|m| m.starts_with("kept the bytes"))
+                    .count();
                 assert_eq!(kept, usize::from(last), "{what}: {said:?}");
                 let stays = match action {
                     "keep" => "s.tsvz",

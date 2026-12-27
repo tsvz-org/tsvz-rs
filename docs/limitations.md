@@ -24,16 +24,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: someone shares a file between tsvz-rs and another writer that rewrites it.
 - Approved: 2026-11-04, the user chose "Deferred in tsvz-rs (Recommended)".
 
-### A signal to `tsvz serve` cuts long work off, or waits for the store to be read
-- Kind: deferred
-- What the operator sees: (1) SIGTERM or Ctrl-C during a `scrub` that a client asked for: a command whose work goes on for more than 5 s
-  exits 1 (`may or may not have been applied`), though the server finishes it, and so can the writes behind it. (2) While `serve` still
-  reads its store, both do nothing until it has read it (2 s in a small test, longer in a large store).
-- The way out: `tsvz stop`, which waits; SIGKILL while it reads.
-- Why: the signals are taken up once the store is read, and a stop has a time limit of its own.
-- Revisit when: 0.2.14.
-- Noted: 2026-12-25, found by second readings of 0.2.12; a deferral, not asked.
-
 ### A new loose file whose first write fails stays, empty
 - Kind: deferred
 - What the operator sees: `tsvz set new.tsv a 1` on a full disk or past a file-size limit exits 1, and an empty `new.tsv` is there. The next

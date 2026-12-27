@@ -41,15 +41,31 @@ fn io(path: &Path) -> impl Fn(std::io::Error) -> Error + '_ {
     move |e| Error::io(path, e)
 }
 
-/// An open connection: its stream, which its thread reads and writes too (one descriptor), to end it when
-/// the handler stops, and whether a `pop` or
-/// `popitem` is in it, whose row is deleted once its answer is made: a stop does not cut it off
-/// before that answer is written, until [`FINISH`] has passed after the queue was written (a
-/// client that still reads nothing then is cut off, as it is at the first window, and its row is
-/// put back).
+/// An open connection: its stream, which its thread reads and writes too (one descriptor), and what it is at,
+/// which a stop waits for ([`finish`]).
 struct Conn {
-    stream: Arc<UnixStream>,
-    owes: bool,
+    stream: UnixStream,
+    at: Mutex<At>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum At {
+    /// No request, or one that has not come whole.
+    Nothing,
+    /// A request that was taken ([`begin`]).
+    Request,
+    /// The answer to it, since then: its client may not read it.
+    Answer(Instant),
+}
+
+impl Conn {
+    /// End the connection, whatever is being read from it or written. Each side is shut on its own: macOS refuses
+    /// to shut both once the read side is shut (ENOTCONN), and then leaves an answer that waits for a client that does
+    /// not read waiting (0.2.3's stop waited there for good).
+    fn cut(&self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Read);
+        let _ = self.stream.shutdown(std::net::Shutdown::Write);
+    }
 }
 
 /// What the connections and the stoppers share.
@@ -68,8 +84,8 @@ struct Shared {
     wake: UnixStream,
     /// Open connections (for the idle timeout) and when the last one closed.
     activity: Mutex<(usize, Instant)>,
-    /// Each open connection that a stop has not cut off.
-    open: Mutex<HashMap<u64, Conn>>,
+    /// Each open connection.
+    open: Mutex<HashMap<u64, Arc<Conn>>>,
     next: AtomicU64,
 }
 
@@ -202,12 +218,12 @@ fn wait_for_signals(set: libc::sigset_t, shared: Arc<Shared>, done: Arc<AtomicBo
 
 /// A new directory for the socket, this user's alone (0700), under [`socket_base`], or under `/tmp` where none can
 /// be made there.
-fn socket_dir() -> Result<PathBuf, Error> {
+fn socket_dir() -> Result<SocketDir, Error> {
     let base = socket_base(std::env::temp_dir());
     make_dir(&base).or_else(|e| make_dir(Path::new("/tmp")).map_err(|_| e))
 }
 
-fn make_dir(base: &Path) -> Result<PathBuf, Error> {
+fn make_dir(base: &Path) -> Result<SocketDir, Error> {
     let template = base.join("tsvz-XXXXXX");
     let mut bytes = template.as_os_str().as_bytes().to_vec();
     bytes.push(0);
@@ -217,7 +233,7 @@ fn make_dir(base: &Path) -> Result<PathBuf, Error> {
         return Err(Error::io(&template, std::io::Error::last_os_error()));
     }
     bytes.pop();
-    Ok(PathBuf::from(OsString::from_vec(bytes)))
+    Ok(SocketDir(PathBuf::from(OsString::from_vec(bytes))))
 }
 
 /// Where socket directories go: the temporary directory, made absolute, as the published address must mean the
@@ -231,10 +247,14 @@ fn socket_base(temp: PathBuf) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
-/// Remove the socket in `dir`, and `dir`, which holds nothing else.
-fn remove_socket(dir: &Path) {
-    let _ = std::fs::remove_file(dir.join("s"));
-    let _ = std::fs::remove_dir(dir);
+/// The directory of a handler's socket: it goes with the socket, and holds nothing else.
+struct SocketDir(PathBuf);
+
+impl Drop for SocketDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0.join("s"));
+        let _ = std::fs::remove_dir(&self.0);
+    }
 }
 
 /// Bind the handler's socket in `dir` with the access `config` asks for (§21.11).
@@ -305,79 +325,51 @@ fn run(store: &Path, config: Config, restore: bool) -> Result<(), Error> {
             store.display()
         )));
     }
-    let mut held = match pointer::take(store) {
-        Ok(held) => held,
-        Err(Take::Busy(fields)) => {
-            let say = |name: &str| fields.get(name).cloned().unwrap_or_else(|| "?".into());
-            return Err(Error::Refused(format!(
-                "{}: already served by pid {} on host {}",
-                store.display(),
-                say("pid"),
-                say("host")
-            )));
-        }
-        Err(Take::Other(why)) => {
-            return Err(Error::Refused(format!(
-                "{}: cannot take the pointer file: {why}",
-                store.display()
-            )));
-        }
+    let served = |pid: &str, host: &str| {
+        let store = store.display();
+        Error::Refused(format!(
+            "{store}: already served by pid {pid} on host {host}"
+        ))
     };
+    // Asked first: a store that another handler serves is not read for it.
+    if let Ok(Some(info)) = pointer::lookup(store) {
+        if pointer::held(store) {
+            return Err(served(&info.pid, &info.host));
+        }
+    }
     // A handler outlives its readers: a closed log pipe or a client that hangs up must not end
     // it (the command line restores SIGPIPE's default action for its own output).
     // SAFETY: setting a signal's disposition to SIG_IGN has no other effect.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
+    // Read before the pointer file is taken and the signals are blocked: a signal ends a start that still reads its
+    // store as it does any program, at once, and nothing is there to be left behind.
+    let engine = Engine::open(store, config.log.clone(), config.errors.clone())?;
+    let engine = Arc::new(engine);
+    let mut held = pointer::take(store).map_err(|e| match e {
+        Take::Busy(fields) => {
+            let say = |name: &str| fields.get(name).map_or("?", String::as_str);
+            served(say("pid"), say("host"))
+        }
+        Take::Other(why) => Error::Refused(format!(
+            "{}: cannot take the pointer file: {why}",
+            store.display()
+        )),
+    })?;
     let mut signals = Signals::block(restore);
-    let engine = match Engine::open(store, config.log.clone(), config.errors.clone()) {
-        Ok(engine) => Arc::new(engine),
-        Err(e) => {
-            held.release();
-            return Err(e);
-        }
-    };
-    let started = socket_dir().and_then(|dir| match bind(&dir, &config) {
-        Ok((listener, path)) => Ok((dir, listener, path)),
-        Err(e) => {
-            remove_socket(&dir);
-            Err(e)
-        }
-    });
-    let (dir, listener, socket) = match started {
-        Ok(started) => started,
-        Err(e) => {
-            engine.close();
-            held.release();
-            return Err(e);
-        }
-    };
+    let dir = socket_dir()?;
+    let (listener, socket) = bind(&dir.0, &config)?;
     let address = format!("unix:{}", socket.display());
     let woken = UnixStream::pair().and_then(|pair| {
         listener.set_nonblocking(true)?;
         pair.1.set_nonblocking(true)?;
         Ok(pair)
     });
-    let (wake, wakened) = match woken {
-        Ok(pair) => pair,
-        Err(e) => {
-            engine.close();
-            remove_socket(&dir);
-            held.release();
-            return Err(Error::io(&socket, e));
-        }
-    };
-    let published = match held.publish(&address) {
-        Ok(place) => place,
-        Err(e) => {
-            engine.close();
-            remove_socket(&dir);
-            held.release();
-            return Err(Error::io(&pointer::path_of(store), e));
-        }
-    };
+    let (wake, wakened) = woken.map_err(io(&socket))?;
+    let published = held.publish(&address);
     let shared = Arc::new(Shared {
-        pointer: published,
+        pointer: published.map_err(io(&pointer::path_of(store)))?,
         stopping: AtomicBool::new(false),
         finished: AtomicBool::new(false),
         why: Mutex::new(None),
@@ -396,15 +388,12 @@ fn run(store: &Path, config: Config, restore: bool) -> Result<(), Error> {
             .spawn(move || watch_idle(idle, shared))
             .map(drop);
     }
-    if let Err(e) = helpers {
-        engine.close();
-        remove_socket(&dir);
-        held.release();
-        return Err(Error::Refused(format!(
+    helpers.map_err(|e| {
+        Error::Refused(format!(
             "{}: serve cannot start its threads ({e})",
             store.display()
-        )));
-    }
+        ))
+    })?;
     (config.info)(&format!(
         "serving {} at {address} (pid {})",
         store.display(),
@@ -427,16 +416,16 @@ fn run(store: &Path, config: Config, restore: bool) -> Result<(), Error> {
                 (config.info)(&why);
             }
             let started = {
-                let (shared, engine) = (shared.clone(), engine.clone());
+                let (shared, engine, info) = (shared.clone(), engine.clone(), config.info.clone());
                 std::thread::Builder::new()
                     .name("tsvz-stop".into())
-                    .spawn(move || finish(&shared, &engine))
+                    .spawn(move || finish(&shared, &engine, &info))
             };
             match started {
                 Ok(thread) => finisher = Some(thread),
                 // No thread to spare: finished here, with the connections that come meanwhile
                 // left in the listener's queue.
-                Err(_) => finish(&shared, &engine),
+                Err(_) => finish(&shared, &engine, &config.info),
             }
         }
         if shared.finished.load(Ordering::SeqCst) {
@@ -473,7 +462,7 @@ fn run(store: &Path, config: Config, restore: bool) -> Result<(), Error> {
     // that finds the listener closed finds no handler (`tsvz stop` waits for this).
     held.release();
     drop(listener); // the clients still in its queue find their connection closed
-    remove_socket(&dir);
+    drop(dir);
     // Their threads have ended: joined.
     for thread in threads.into_iter().chain(finisher) {
         let _ = thread.join();
@@ -512,32 +501,33 @@ fn drain(wakened: &UnixStream) {
     while matches!((&*wakened).read(&mut buf), Ok(n) if n > 0) {}
 }
 
-/// How long a stop waits for the requests already read to be answered, and then for the answers
-/// of the pops it waited for: a client that does not read its answer is cut off after this.
+/// How long a stop gives a client to read its answer: one that reads takes the longest line that there is
+/// ([`LINE_LIMIT`]) in a fraction of that, and one that does not is cut off.
 pub const FINISH: Duration = Duration::from_secs(5);
 
-/// Stop as §21.13 says, then set `finished` and wake the accept loop. No request sent from now on
-/// is read; the ones already read finish and are answered, and on Linux so do those already
-/// queued on a connection, which the shutdown leaves readable (macOS drops them). After
-/// [`FINISH`], every connection is cut off but those a `pop` or `popitem` is in: its row is
-/// deleted once its answer is made, so the answer is its only copy. Then the engine refuses
-/// requests not yet begun, and every queued write is written, as long as that takes. The pops'
-/// answers are given [`FINISH`] more to be written, then the rest is cut off: a row whose answer
-/// is cut off is put back by its connection's thread ([`give_back`]) through the engine, which takes
-/// put-backs until every connection's thread has ended; then the engine is closed, its last
-/// writes synced (§21.9.3). `finished` is set only then, so that the pointer file goes after the
-/// put-backs, and a `tsvz stop` that returns, or a new `serve` that starts, finds them written.
-/// That wait has no bound beyond the writes' own: a cut connection's thread ends at once, but for
-/// the one write of a put-back.
-fn finish(shared: &Shared, engine: &Engine) {
-    for conn in lock(&shared.open).values() {
-        let _ = conn.stream.shutdown(std::net::Shutdown::Read);
+/// How long a stop goes on before it says what it waits for: nearly every one is over by then.
+const TELL: Duration = Duration::from_secs(1);
+
+/// Stop as §21.13 says, then set `finished` and wake the accept loop. No request is taken any more ([`begin`]).
+/// Each one that was is made and answered, however long that takes (§21.9.3): a `scrub`, the writes that wait
+/// behind it, one that waits for another program's lock. A client that does not read its answer is cut off after
+/// [`FINISH`], and its connection's thread puts back the row of a `pop` ([`give_back`]). Then the connections that
+/// wait for a request are ended, and once every thread is done the engine is closed, its last writes synced.
+/// `finished` is set only then, so that the pointer file goes after all of it, and a `tsvz stop` that returns, or a
+/// new `serve` that starts, finds it written.
+fn finish(shared: &Shared, engine: &Engine, info: &InfoFn) {
+    let (began, mut told) = (Instant::now(), false);
+    while under_way(shared, began) {
+        if !told && began.elapsed() >= TELL {
+            told = true;
+            let store = engine.path().display();
+            info(&format!(
+                "{store}: stopping once the requests under way are done"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
-    settle(shared, |open| open.values().all(|c| c.owes));
-    cut(shared, true);
-    engine.refuse_requests();
-    settle(shared, HashMap::is_empty);
-    cut(shared, false);
+    lock(&shared.open).values().for_each(|conn| conn.cut());
     // Counted as each is accepted and none is accepted once stopping: this ends.
     while lock(&shared.activity).0 > 0 {
         std::thread::sleep(Duration::from_millis(5));
@@ -547,40 +537,29 @@ fn finish(shared: &Shared, engine: &Engine) {
     shared.wake();
 }
 
-/// Wait until `done` holds for the open connections, or [`FINISH`] has passed.
-fn settle(shared: &Shared, done: impl Fn(&HashMap<u64, Conn>) -> bool) {
-    let deadline = Instant::now() + FINISH;
-    while !done(&lock(&shared.open)) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
+/// Whether a connection is at a request that was taken, or at its answer; of a stop that `began` then, which cuts
+/// off the clients that have not read theirs for [`FINISH`].
+fn under_way(shared: &Shared, began: Instant) -> bool {
+    let mut any = false;
+    for conn in lock(&shared.open).values() {
+        let at = *lock(&conn.at);
+        if matches!(at, At::Answer(since) if since.max(began).elapsed() >= FINISH) {
+            conn.cut();
+        }
+        any |= at != At::Nothing;
     }
+    any
 }
 
-/// Cut off every open connection, but with `spare_owing` those a pop is in. A connection cut off
-/// begins no other request ([`begin`]). Each side is shut on its own: macOS refuses to shut both
-/// once the read side is shut, as [`finish`] shuts it (ENOTCONN), and then leaves an answer that
-/// waits for a client that does not read waiting (0.2.3's stop waited there for good).
-fn cut(shared: &Shared, spare_owing: bool) {
-    lock(&shared.open).retain(|_, conn| {
-        if spare_owing && conn.owes {
-            return true;
-        }
-        let _ = conn.stream.shutdown(std::net::Shutdown::Read);
-        let _ = conn.stream.shutdown(std::net::Shutdown::Write);
-        false
-    });
-}
-
-/// Begin a request on connection `id`: false once a stop has cut it off (a request begun then
-/// could take a row it has no way to answer). `owes` marks a `pop` or `popitem` until the next
-/// request begins, under the lock the cut takes.
-fn begin(shared: &Shared, id: u64, owes: bool) -> bool {
-    match lock(&shared.open).get_mut(&id) {
-        Some(conn) => {
-            conn.owes = owes;
-            true
-        }
-        None => false,
+/// Take the request that came on `conn`: false once the handler is stopping. Under the lock that a stop looks under
+/// ([`under_way`]), so that it waits for each one that is taken.
+fn begin(shared: &Shared, conn: &Conn) -> bool {
+    let mut at = lock(&conn.at);
+    let taken = !shared.stopping.load(Ordering::SeqCst);
+    if taken {
+        *at = At::Request;
     }
+    taken
 }
 
 /// Wait until a connection can be accepted on `listener` or the stop pair `wakened` is
@@ -639,15 +618,19 @@ fn start_connection(
         activity.0 += 1;
     }
     let id = shared.next.fetch_add(1, Ordering::SeqCst);
-    let stream = Arc::new(stream);
-    let conn = Conn {
-        stream: stream.clone(),
-        owes: false,
-    };
-    lock(&shared.open).insert(id, conn);
+    let conn = Arc::new(Conn {
+        stream,
+        at: Mutex::new(At::Nothing),
+    });
+    lock(&shared.open).insert(id, conn.clone());
     let report = info.clone();
     let mine = shared.clone();
-    match builder.spawn(move || serve_connection(id, stream, &engine, &shared, &info, verbose)) {
+    let serve = move || {
+        answer(&conn, &engine, &shared, &info, verbose);
+        drop(conn); // (the last handle of its stream goes as the connection ends)
+        end_connection(&shared, id);
+    };
+    match builder.spawn(serve) {
         Ok(thread) => Some(thread),
         Err(e) => {
             end_connection(&mine, id);
@@ -666,28 +649,9 @@ fn end_connection(shared: &Shared, id: u64) {
     activity.1 = Instant::now();
 }
 
-/// Answer the requests of connection `id`, one at a time (§21.3.2), until it ends.
-fn serve_connection(
-    id: u64,
-    stream: Arc<UnixStream>,
-    engine: &Engine,
-    shared: &Shared,
-    info: &InfoFn,
-    verbose: bool,
-) {
-    answer(id, &stream, engine, shared, info, verbose);
-    drop(stream); // (its last handle goes as the connection ends)
-    end_connection(shared, id);
-}
-
-fn answer(
-    id: u64,
-    mut stream: &UnixStream,
-    engine: &Engine,
-    shared: &Shared,
-    info: &InfoFn,
-    verbose: bool,
-) {
+/// Answer the requests of `conn`, one at a time (§21.3.2), until it ends.
+fn answer(conn: &Conn, engine: &Engine, shared: &Shared, info: &InfoFn, verbose: bool) {
+    let mut stream = &conn.stream;
     let mut reader = BufReader::new(stream);
     // A read error, a line over the limit or the end of the connection ends it (§21.10.2).
     while let Ok(Some(line)) = read_line(&mut reader, LINE_LIMIT) {
@@ -713,11 +677,8 @@ fn answer(
             }
             return;
         }
-        let owes = request
-            .as_ref()
-            .is_ok_and(|r| matches!(r.op.as_str(), "pop" | "popitem"));
-        if !begin(shared, id, owes) {
-            return; // cut off by a stop
+        if !begin(shared, conn) {
+            return;
         }
         let response = match &request {
             Ok(r) if r.op == "stop" => {
@@ -740,12 +701,16 @@ fn answer(
                 response.status
             ));
         }
-        if stream.write_all(&response.encode()).is_err() {
-            if owes && response.status == 0 {
+        let bytes = response.encode();
+        *lock(&conn.at) = At::Answer(Instant::now());
+        if stream.write_all(&bytes).is_err() {
+            let took = |r: &protocol::Request| matches!(r.op.as_str(), "pop" | "popitem");
+            if request.as_ref().is_ok_and(took) && response.status == 0 {
                 give_back(engine, &response, info);
             }
             return;
         }
+        *lock(&conn.at) = At::Nothing;
     }
 }
 
@@ -782,12 +747,10 @@ fn give_back(engine: &Engine, response: &Response, info: &InfoFn) {
 }
 
 /// How long `tsvz stop`, once the handler has answered, and a command whose handler went away
-/// before it answered wait for it to be gone. Once it has answered, a handler stops (`finish`):
-/// at most [`FINISH`] for the requests in flight (but one that holds the engine's mutex past it, a
-/// scrub or a read of a large store, is waited for to its end: a wait that ends first exits 1,
-/// and the handler stops when the request ends), their writes, and [`FINISH`] more for the pops'
-/// answers; the 20 s beyond those two windows are room for the writes and syncs of a slow disk,
-/// the put-backs' among them. Measured on a local disk, two overlapping stops a round under 24
+/// before it answered wait for it to be gone. A handler that stops waits for the requests it has taken (`finish`):
+/// one at a scrub, or at a read of a large store, can take longer than this, and a wait that ends first exits 1.
+/// Otherwise it is [`FINISH`] at most, for a client that does not read its answer; the rest is room for the writes and
+/// syncs of a slow disk, the put-backs' among them. Measured on a local disk, two overlapping stops a round under 24
 /// command lines: 300 stops took at most 0.15 s (median 0.06 s) with `#_write_ack_# memory`, and
 /// 300 at most 0.14 s (median 0.05 s) with `disk`.
 pub const STOP_WAIT: Duration = Duration::from_secs(2 * FINISH.as_secs() + 20);
@@ -919,25 +882,26 @@ mod tests {
         // Nobody else enters it, whatever the socket is to let in until it is bound.
         let base = tempfile::tempdir().unwrap();
         let dir = make_dir(base.path()).unwrap();
+        let at = dir.0.clone();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir), 0o700);
-        let (listener, socket) = bind(&dir, &quiet_config(None)).unwrap();
-        assert_eq!((mode(&dir), mode(&socket)), (0o700, 0o600));
-        drop(listener);
+        assert_eq!(mode(&at), 0o700);
+        let (_listener, socket) = bind(&at, &quiet_config(None)).unwrap();
+        assert_eq!((mode(&at), mode(&socket)), (0o700, 0o600));
         // It goes with its socket; one that holds something else stays, and so does that.
-        remove_socket(&dir);
-        assert!(!dir.exists());
+        drop(dir);
+        assert!(!at.exists());
         let dir = make_dir(base.path()).unwrap();
-        std::fs::write(dir.join("kept"), "").unwrap();
-        remove_socket(&dir);
-        assert!(dir.join("kept").exists());
+        let kept = dir.0.join("kept");
+        std::fs::write(&kept, "").unwrap();
+        drop(dir);
+        assert!(kept.exists());
         assert!(make_dir(Path::new("/nowhere")).is_err());
     }
 
     /// What the connections of a handler share, whose pointer file is in `dir`.
     fn shared(dir: &Path) -> Arc<Shared> {
         let (wake, _) = UnixStream::pair().unwrap();
-        let mut held = pointer::take(&dir.join("s.tsvz")).unwrap();
+        let mut held = std::mem::ManuallyDrop::new(pointer::take(&dir.join("s.tsvz")).unwrap());
         Arc::new(Shared {
             pointer: held.publish("unix:/nowhere/s").unwrap(),
             stopping: AtomicBool::new(false),
@@ -1246,9 +1210,7 @@ mod tests {
     fn a_pop_s_row_is_put_back_or_printed_by_what_became_of_it() {
         // The row taken is said to have been put back only when its key reads it again; else it
         // is printed as an error (which `-q` does not hide), with the row its key reads: a row
-        // written since stays. Once a stop has the engine refuse requests, it is still put back
-        // through the engine (0.2.3 put back nothing then, 0.2.4 on the files), and printed when the
-        // files cannot be written.
+        // written since stays; and it is printed when the files cannot be written.
         use crate::Warning;
         let dir = tempfile::tempdir().unwrap();
         let notices = Arc::new(Mutex::new(Vec::new()));
@@ -1288,16 +1250,7 @@ mod tests {
             "{said:?}"
         );
         assert!(said[0].ends_with("the row taken was: b\t2"), "{said:?}");
-        // A stop has the engine refuse requests: put back through it all the same.
-        let (third, fourth) = (taken("c"), taken("d"));
-        engine.refuse_requests();
-        give_back(&engine, &third, &info);
-        let notes = lock(&notices).clone();
-        assert_eq!(notes.len(), 2, "{notes:?}");
-        assert!(notes[1].ends_with("; it was put back"), "{notes:?}");
-        let left = crate::Store::open(&path, crate::Options::default()).unwrap();
-        assert_eq!(left.get("c").map(|r| r.to_vec()), Some(vec!["3".into()]));
-        assert!(left.get("d").is_none());
+        let fourth = taken("d");
         // Files that cannot be written (a directory where the store was): the row is printed.
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
@@ -1307,7 +1260,7 @@ mod tests {
         let last = said.last().unwrap();
         assert!(last.contains("it could not be put back ("), "{said:?}");
         assert!(last.ends_with("): d\t4"), "{said:?}");
-        assert_eq!(lock(&notices).len(), 2);
+        assert_eq!(lock(&notices).len(), 1);
     }
 
     #[test]

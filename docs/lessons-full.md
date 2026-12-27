@@ -823,3 +823,19 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: a file closes itself in Rust, and an error of that goes nowhere.
 - What it costs: nothing to speak of on a local disk (two system calls); on a network one what the close would cost right after.
 - Lesson: ask for the last answer that a write can get while you can still undo the write.
+
+## 2026-12-27 A stop waits for what was taken and takes nothing more
+- Changed: once it is to stop, a handler begins no request any more, and makes and answers each one that it has begun, however long that takes
+  (§21.9.3), as TSVZ.py's does. A client that does not read its answer is cut off after 5 s. After a second it says what it waits for.
+- Why we had to change: SIGTERM during a `tsvz scrub` of more than 5 s: the command exited 1 (`may or may not have been applied`), though the
+  handler finished it, and so did the writes that waited behind it, most of them never made.
+- Original design was wrong because: a time limit stood where the question is whether the work is begun. The answer to a `pop` had to be saved
+  from that limit, by a second window, a mark on each connection and an engine that took put-backs alone: about 60 lines for the limit.
+- Lesson: when a server stops, draw the line at what it has begun, not at a time: what is begun is done and answered, and what comes later is
+  ended before it is begun; each case between the two costs a state of its own.
+
+## 2026-12-27 A start that can be stopped has nothing to clean up yet
+- Changed: `tsvz serve` reads its store before it takes the pointer file and blocks the signals, and asks first whether another handler has it.
+- Why we had to change: the signals were blocked before the store was read, and looked at after it: Ctrl-C did nothing for as long as that took.
+- Original design was wrong because: the pointer file came first, so an end in the middle had something to remove, and had to be held back.
+- Lesson: do the long part of a start before the first thing that a stop would have to undo.
