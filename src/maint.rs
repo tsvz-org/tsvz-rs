@@ -1163,7 +1163,7 @@ fn attempt(
             "delete" if recovered => "rename",
             action => action,
         };
-        rotate(others, action, options)?;
+        rotate(store, others, action, options)?;
     }
     Ok(Step::Done(if stopped {
         Outcome::Partial { backup: copy }
@@ -1255,7 +1255,7 @@ fn snapshot_part(
             if others.is_empty() {
                 return Ok(Snapshotted::Done(Outcome::Unchanged));
             }
-            rotate(others, action, options)?;
+            rotate(store, others, action, options)?;
             return Ok(Snapshotted::Done(Outcome::Written));
         }
     }
@@ -1323,7 +1323,7 @@ fn snapshot_part(
     if closed {
         tell_closed(&target, options);
     }
-    rotate(prefix, action, options)?;
+    rotate(store, prefix, action, options)?;
     Ok(Snapshotted::Done(Outcome::Written))
 }
 
@@ -1874,11 +1874,22 @@ fn trimmed_rows(s: &Store) -> Vec<(String, Vec<String>)> {
 /// Apply `#_rotate_#` to parts whose rows another part now holds (§19.5): `rename` gives each
 /// the `.rotated` component, never replacing a file; `delete` removes them; `keep` leaves them, as
 /// `rename` leaves one whose new name another file has, and those before it, with a warning (§19.5 allows both).
-fn rotate(parts: &[parts::Part], action: &str, options: &Options) -> Result<(), Error> {
+/// The part 0 that has another name than the store's (§20.1.3) is renamed at most: it can be a copy that somebody keeps
+/// (`gzip -k s.tsvz`).
+fn rotate(
+    store: &Path,
+    parts: &[parts::Part],
+    action: &str,
+    options: &Options,
+) -> Result<(), Error> {
     // Newest first: cut short, it leaves the oldest parts, read from the start as written. A
     // part already gone was rotated by another scrub.
     let not_found = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
     for part in parts.iter().rev() {
+        let action = match action {
+            "delete" if part.ordinal.is_none() && part.path != store => "rename",
+            action => action,
+        };
         let done = match action {
             "rename" => {
                 let rotated = parts::rotated_path(&part.path, part.ordinal.is_none());
@@ -2686,6 +2697,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_compressed_copy_that_became_part_0_is_never_deleted() {
+        // `gzip -k s.tsvz`, a backup: once a scrub had deleted s.tsvz it was part 0, and the next scrub deleted it.
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let old = format!("#_rotate_#\tdelete\n{}", "a\t1\n".repeat(200));
+        fs::write(at("s.tsvz"), &old).unwrap();
+        fs::write(at("s.tsvz.8"), "b\t2\n").unwrap();
+        let copy = bytes_of("s.tsvz.gz", &old);
+        fs::write(at("s.tsvz.gz"), &copy).unwrap();
+        for left in [
+            ["s.tsvz.4", "s.tsvz.8", "s.tsvz.gz"],
+            ["s.tsvz.0.rotated.gz", "s.tsvz.4", "s.tsvz.8"],
+            ["s.tsvz.0.rotated.gz", "s.tsvz.4", "s.tsvz.8"],
+        ] {
+            scrub(&at("s.tsvz"), &opts()).unwrap();
+            assert_eq!(files(dir.path()), left);
+            assert_eq!(rows(&at("s.tsvz")), [["a", "1"], ["b", "2"]]);
+        }
+        assert_eq!(fs::read(at("s.tsvz.0.rotated.gz")).unwrap(), copy);
     }
 
     #[test]
@@ -3720,7 +3753,7 @@ mod tests {
                     codec: None,
                 },
             ];
-            rotate(&parts, action, &opts()).unwrap();
+            rotate(Path::new("s.tsvz"), &parts, action, &opts()).unwrap();
             assert!(!here.exists(), "{action}");
         }
     }
@@ -4428,7 +4461,8 @@ mod tests {
         fs::create_dir(dir.path().join("s.tsvz")).unwrap(); // cannot be removed as a file
         fs::write(dir.path().join("s.tsvz.1"), "a\n").unwrap();
         let earlier = [part("s.tsvz", None), part("s.tsvz.1", Some("1"))];
-        assert!(rotate(&earlier, "delete", &opts()).is_err());
+        let store = dir.path().join("s.tsvz");
+        assert!(rotate(&store, &earlier, "delete", &opts()).is_err());
         assert!(
             !dir.path().join("s.tsvz.1").exists(),
             "the newest went first"
