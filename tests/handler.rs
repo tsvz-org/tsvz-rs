@@ -1462,11 +1462,14 @@ fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
 /// A shim for `LD_PRELOAD`: of the writes and syncs of a rewrite the one numbered `SHIM_BAD` fails with `SHIM_ERRNO`, and with
 /// `SHIM_MORE` each one behind it. The file system says that it is ext4, or the one that `SHIM_FS` numbers, and with `SHIM_PAGES`
 /// that no block is free: then nothing goes into the file behind so many pages, as on a full disk where a copy shares its blocks
-/// (`cp` on XFS makes such ones).
+/// (`cp` on XFS makes such ones). With `SHIM_ROW` another program appends that just before the place of the first copy, of which only a
+/// piece goes in then. With `SHIM_ROOT` only the blocks are free that are kept back for root, which the command runs as where that is 1.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const BAD_WRITE: &str = r#"#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/statvfs.h>
@@ -1477,6 +1480,17 @@ static long set(const char *name) { char *s = getenv(name); return s ? atol(s) :
 static int bad(void) { static int n; long at = set("SHIM_BAD"); if (++n < at || at < 1 || (n > at && set("SHIM_MORE") < 0)) return 0; errno = set("SHIM_ERRNO"); return 1; }
 ssize_t writev(int fd, const struct iovec *v, int c) {
 	ssize_t (*real)(int, const struct iovec *, int) = dlsym(RTLD_NEXT, "writev");
+	static int rows;
+	char *row = getenv("SHIM_ROW"), p[64];
+	if (row && rows++) { errno = EIO; return -1; }
+	if (row) {
+		struct iovec some[2] = {v[0], {v[1].iov_base, 100}};
+		sprintf(p, "/proc/self/fd/%d", fd);
+		int other = open(p, O_WRONLY | O_APPEND);
+		if (write(other, row, strlen(row)) < 0) return -1;
+		close(other);
+		return real(fd, some, 2);
+	}
 	return bad() ? -1 : real(fd, v, c);
 }
 ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) {
@@ -1488,7 +1502,14 @@ ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) {
 }
 int fsync(int fd) { return bad() ? -1 : 0; }
 int statfs(const char *p, struct statfs *s) { memset(s, 0, sizeof *s); s->f_type = set("SHIM_FS") < 0 ? 0xEF53 : set("SHIM_FS"); return 0; }
-int fstatvfs(int fd, struct statvfs *s) { memset(s, 0, sizeof *s); s->f_blocks = s->f_frsize = 1; s->f_bavail = set("SHIM_PAGES") >= 0 ? 0 : 1 << 30; return 0; }
+uid_t geteuid(void) { uid_t (*real)(void) = dlsym(RTLD_NEXT, "geteuid"); return set("SHIM_ROOT") < 0 ? real() : !set("SHIM_ROOT"); }
+int fstatvfs(int fd, struct statvfs *s) {
+	memset(s, 0, sizeof *s);
+	s->f_blocks = s->f_frsize = 1;
+	s->f_bavail = set("SHIM_PAGES") >= 0 || set("SHIM_ROOT") >= 0 ? 0 : 1 << 30;
+	s->f_bfree = set("SHIM_ROOT") >= 0 ? 1 << 30 : s->f_bavail;
+	return 0;
+}
 "#;
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -1557,18 +1578,59 @@ fn a_rewrite_whose_write_fails_leaves_the_file_as_it_was() {
         assert!(undone > 2, "{command:?}");
         assert_eq!(failed, undone + 3, "{command:?}");
     }
-    // Where the disk takes nothing any more, the error says what that can have come to.
-    let dir = tempfile::tempdir().unwrap();
-    store(dir.path(), &twice);
-    let mut scrub = tsvz();
-    scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
-    scrub
-        .env("LD_PRELOAD", &so)
-        .env("SHIM_BAD", "1")
-        .env("SHIM_MORE", "1");
-    let out = scrub.env("SHIM_ERRNO", libc::ENOSPC.to_string()).output();
-    let said = text(&out.unwrap().stderr);
-    assert!(said.contains("the part can be damaged"), "{said}");
+    // Where the disk takes nothing any more, the error says what that can have come to: without room for a copy, with one behind the old
+    // content, and where what changes is in one page.
+    let scrub = |begun: &str, vars: &[(&str, String)]| {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), begun);
+        let mut scrub = tsvz();
+        scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
+        scrub.env("LD_PRELOAD", &so).envs(vars.iter().cloned());
+        let out = scrub.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        (fs::read_to_string(s).unwrap(), text(&out.stderr))
+    };
+    let small = "#_version_#\t1\na\t1\na\t2\n";
+    for (begun, bad, errno, damaged) in [
+        (&twice[..], 1, libc::ENOSPC, true),
+        (&twice, 1, libc::EIO, false),
+        (&twice, 9, libc::EIO, true),
+        (small, 1, libc::EIO, true),
+    ] {
+        let vars = [("SHIM_BAD", bad), ("SHIM_ERRNO", errno), ("SHIM_MORE", 1)];
+        let (_, said) = scrub(begun, &vars.map(|(name, n)| (name, n.to_string())));
+        let what = format!("{bad} {errno}: {said}");
+        assert_eq!(said.contains("the part can be damaged"), damaged, "{what}");
+    }
+    // A row that comes just before the copy's place stays, and of that place no piece: what is appended next would go on its line.
+    let (left, said) = scrub(&twice, &[("SHIM_ROW", "w\t1\n".into())]);
+    assert!(left == twice.clone() + "w\t1\n", "{said}");
+    // No room but for a piece of what the new content is longer: that goes again.
+    let long = format!("k\t{}\n{}", "v".repeat(4080), "\n".repeat(7));
+    let (left, said) = scrub(&long, &[("SHIM_PAGES", "1".into())]);
+    assert!(left == long && !said.contains("damaged"), "{said}");
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn root_scrubs_several_parts_with_the_blocks_that_are_kept_back_for_it() {
+    // ext4 keeps one block in twenty back: `df` says 100%, and the nightly scrub by root that makes room again went through in 0.2.14.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let rows: String = (0..3000).map(|i| format!("k{}\t{i}\n", i % 1000)).collect();
+    for (root, code) in [("1", 0), ("0", 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [("s.tsvz", "a\t1\n"), ("s.tsvz.1", &rows), ("s.tsvz.2", "")] {
+            fs::write(dir.path().join(name), text).unwrap();
+        }
+        let mut scrub = tsvz();
+        scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
+        let out = scrub.env("LD_PRELOAD", &so).env("SHIM_ROOT", root).output();
+        let out = out.unwrap();
+        assert_eq!(out.status.code(), Some(code), "{}", text(&out.stderr));
+        let left = fs::read_to_string(dir.path().join("s.tsvz.1")).unwrap();
+        assert_eq!(left == rows, code == 1);
+    }
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -1682,8 +1744,9 @@ fn a_pop_whose_rewrite_fails_names_the_job_where_it_can_be_out_of_the_file() {
             "{what}"
         );
         let said = text(&out.stderr);
-        let named = "error (os error 5) (job0 was not given, but can be out of the file)\n";
+        let named = " (job0 was not given, but can be out of the file)\n";
         assert_eq!(said.ends_with(named), gone, "{what}: {said}");
+        assert!(said.contains("error (os error 5)"), "{what}: {said}");
         let left = fs::read_to_string(&list).unwrap();
         assert!(gone || left == begun.join("\n") + "\n", "{what}");
         let left: Vec<&str> = left

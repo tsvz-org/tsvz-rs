@@ -2402,9 +2402,9 @@ mod tests {
 
     /// `text` as a part named `name` holds it.
     fn bytes_of(name: &str, text: &str) -> Vec<u8> {
-        match name.ends_with(".gz") {
-            true => codec::encode_member(Codec::Gzip, text.as_bytes()).unwrap(),
-            false => text.into(),
+        match crate::name::split_codec(name).1 {
+            Some(codec) => codec::encode_member(codec, text.as_bytes()).unwrap(),
+            None => text.into(),
         }
     }
 
@@ -3104,10 +3104,19 @@ mod tests {
     fn a_part_that_a_program_begins_to_append_to_without_a_gap_is_not_cut() {
         // The cut would take a row that comes between the last look and it. So what is between the new content and the rows that came is
         // passed over, and goes at the next rewrite.
-        for name in ["s.tsvz", "s.tsvz.gz", "s.tsv", "jobs.tsv"] {
+        for name in ["s.tsvz", "s.tsvz.gz", "s.tsvz.zst", "s.tsv", "jobs.tsv"] {
+            let plain = !name.contains("z.");
             // (`gap`: with one first, so that it is cut)
             let (gap, none) = (usize::MAX - 1, usize::MAX);
-            for (rows, times) in [(3, 3), (3, none), (900, 3), (900, gap), (900, none)] {
+            // (of 30000 rows what is not cut is longer than what is written at a time)
+            for (rows, times) in [
+                (3, 3),
+                (3, none),
+                (900, 3),
+                (900, gap),
+                (900, none),
+                (30000, none),
+            ] {
                 let what = format!("{name} {rows} {times}");
                 let dir = tempfile::tempdir().unwrap();
                 let p = dir.path().join(name);
@@ -3160,14 +3169,11 @@ mod tests {
                     let mut lines = text.trim_ascii_end().split(|b| *b == b'\n');
                     lines.any(|line| line.is_empty() || line.starts_with(b"#_r"))
                 };
-                assert!(
-                    long(&p) == (times == none) || name.ends_with("gz"),
-                    "{what}"
-                );
+                assert!(long(&p) == (times == none) || !plain, "{what}");
                 crate::write::another_program(|_| ());
                 scrub(&p, &opts()).unwrap();
                 kept(&p);
-                assert!(!long(&p) || name.ends_with("gz"), "{what}");
+                assert!(!long(&p) || !plain, "{what}");
             }
         }
         // One that has begun before is waited for as another writer is, and then left alone: each scrub would make the file longer.

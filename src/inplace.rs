@@ -17,6 +17,7 @@ use std::fs::File;
 use std::io::{self, IoSlice, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
+use std::time::{Duration, Instant};
 
 use hashbrown::HashSet;
 
@@ -435,16 +436,13 @@ pub(crate) fn over(
             let fits = overwrites || limited && room(file, 0, new.bytes.len()).is_ok();
             if !whole && alone && !*touched && fits && no_room(e) {
                 cuts = at_once(file, &mut new, &mut now);
-                if let Err(e) = &cuts {
-                    *touched = !now.back(file, form);
-                    if *touched {
-                        let why = format!(
-                            "{e}; putting the old content back failed too: the part can be damaged"
-                        );
-                        cuts = Err(io::Error::new(e.kind(), why));
-                    }
-                }
+                *touched = cuts.is_err() && !now.back(file, form);
             }
+        }
+        if let (Err(e), true) = (&cuts, *touched) {
+            let why =
+                format!("{e}; putting the old content back failed too: the part can be damaged");
+            cuts = Err(io::Error::new(e.kind(), why));
         }
     }
     if cuts? {
@@ -517,10 +515,10 @@ fn twice(
             write_at(file, &vec![b'\n'; old.len() - line], line as u64)?;
         } else {
             let mut came = Vec::new();
-            let put = append(file, &mut now.end, &mut [IoSlice::new(b"\n")], &mut came);
+            let put = append(file, now, &mut [IoSlice::new(b"\n")], &mut came);
             new.bytes.extend_from_slice(&came);
-            now.stays = now.end;
             put?;
+            now.stays = now.end;
         }
         synced(file)?;
     }
@@ -532,22 +530,24 @@ fn twice(
     let mut late = Vec::new();
     let start = loop {
         let mut came = behind(file, now.end)?;
-        now.end += came.len() as u64;
         let mut put = Ok(());
         if came.is_empty() {
             let (mut place, start) = first.place(now.end, new.bytes.len() as u64);
             let len = place.iter().map(|slice| slice.len()).sum();
             meanwhile("looked");
             room(file, now.end, len)?;
-            put = append(file, &mut now.end, &mut place, &mut came);
+            put = append(file, now, &mut place, &mut came);
             if came.is_empty() {
                 put?;
                 break start;
             }
+        } else {
+            now.end += came.len() as u64;
+            now.stays = now.end;
         }
         new.bytes.extend_from_slice(&came);
-        now.stays = now.end;
         put?;
+        now.stays = now.end;
         late.extend_from_slice(&came);
         let whole = match form.codec {
             Some(_) => late.len(),
@@ -664,24 +664,30 @@ fn at_once(file: &File, new: &mut New, now: &mut Ends) -> io::Result<bool> {
 const GAP: usize = 64;
 const QUIET: usize = 2048;
 
-/// How often such a gap is looked for before anything is written, and before the cut, which other writers wait for: 0.1 s at most.
+/// How often such a gap is looked for before anything is written, and before the cut; and how long, behind the first ones, as other writers wait
+/// for it: where each look asks a server (NFS without its cache, FUSE) the last ones could take a minute.
 const FIRST: usize = 32;
 const LAST: usize = 4096;
+const LONGEST: Duration = Duration::from_millis(100);
 
 /// Whether the program that appends to `file` leaves gaps between its rows, looked for so many `times`. It is right behind a row then,
 /// the best moment for the cut, as the next is a gap away; or none has come for a while.
 fn gap(file: &File, times: usize) -> io::Result<bool> {
-    for _ in 0..times {
+    let begun = Instant::now();
+    for row in 1..=times {
         let (size, mut looks) = (file.metadata()?.len(), 0);
         meanwhile("waits");
         while file.metadata()?.len() == size {
             looks += 1;
-            if looks == QUIET {
+            if looks == QUIET || looks >= GAP && begun.elapsed() > LONGEST {
                 return Ok(true);
             }
         }
         if looks >= GAP {
             return Ok(true);
+        }
+        if row >= FIRST && begun.elapsed() > LONGEST {
+            break;
         }
     }
     Ok(false)
@@ -695,11 +701,17 @@ fn cut(file: &File, form: Form, mut stop: u64, mut from: u64) -> io::Result<()> 
     // (no longer where another program has cut it)
     if stop < from.min(len) {
         if len > from && !gap(file, LAST)? {
-            let mut hides = vec![form.blank()];
-            hides.extend(form.hidden((from - stop) as usize - 1, b'#'));
-            hides.pop();
-            hides.push(form.blank());
-            return write_at(file, &hides, stop);
+            // (a chunk at a time, each a line of its own: it can be as long as the content)
+            let mut hides = [&[form.blank()], &form.hidden(CHUNK - 1, b'#')[..]].concat();
+            while stop < from {
+                let n = hides.len().min((from - stop) as usize);
+                if stop + n as u64 == from {
+                    hides[n - 1] = form.blank();
+                }
+                write_at(file, &hides[..n], stop)?;
+                stop += n as u64;
+            }
+            return Ok(());
         }
         // (where there was something to move up, which can take a while, the cut comes behind the next that comes)
         for again in [true, false] {
@@ -712,8 +724,13 @@ fn cut(file: &File, form: Form, mut stop: u64, mut from: u64) -> io::Result<()> 
                 if n == 0 {
                     break;
                 }
-                let tail = form.tail(&came);
-                came.extend_from_slice(tail);
+                // (at most as far as what came goes: past that it would be read as more that came, again and again; and line ends where it
+                // ends the file, as `#` would hide the row that is appended after a kill)
+                let (tail, left) = (form.tail(&came), (from - stop) as usize);
+                match tail.len() < left {
+                    true => came.extend_from_slice(tail),
+                    false => came.resize(came.len() + left, b'\n'),
+                }
                 write_at(file, &came, stop)?;
                 (stop, from) = (stop + n, from + n);
             }
@@ -740,11 +757,11 @@ fn fill(file: &File, at: u64, text: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Append `data` to `file`, which was found to end at `end`, behind whatever has come there since, which is put into `came`.
-/// `end` is where it ends then, also after an error.
+/// Append `data` to `file`, which was found to end at `now.end`, behind whatever has come there since, which is put into `came`.
+/// `now.end` is where it ends then, also after an error; what has come `stays` then, and not what this has written behind it.
 fn append(
     file: &File,
-    end: &mut u64,
+    now: &mut Ends,
     mut data: &mut [IoSlice<'_>],
     came: &mut Vec<u8>,
 ) -> io::Result<()> {
@@ -768,12 +785,15 @@ fn append(
                 n => n?,
             };
             let ends = (&*file).stream_position()?;
-            let at = ends.checked_sub(n as u64).filter(|at| at >= end);
+            let at = ends.checked_sub(n as u64).filter(|at| *at >= now.end);
             let at = at.ok_or_else(|| io::Error::other("another program cut the file"))?;
             #[cfg(test)]
             tests::made(tests::Made::Wrote(at, bytes_at(file, at, n)?));
-            came.extend(bytes_at(file, *end, (at - *end) as usize)?);
-            *end = ends;
+            if at > now.end {
+                came.extend(bytes_at(file, now.end, (at - now.end) as usize)?);
+                now.stays = at;
+            }
+            now.end = ends;
             IoSlice::advance_slices(&mut data, n);
         }
         Ok(())
@@ -829,8 +849,13 @@ fn room(file: &File, end: u64, len: usize) -> io::Result<()> {
     // SAFETY: an all-zero statvfs is valid, and fstatvfs only writes to it.
     let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
     let asked = unsafe { libc::fstatvfs(file.as_raw_fd(), &mut fs) };
+    // (root has the blocks too that ext4 keeps back for it: its nightly scrub is what makes room again)
+    let blocks = match unsafe { libc::geteuid() } {
+        0 => fs.f_bfree,
+        _ => fs.f_bavail,
+    };
     #[allow(clippy::unnecessary_cast)] // (narrower on some systems)
-    let free = fs.f_bavail as u64 * fs.f_frsize as u64;
+    let free = blocks as u64 * fs.f_frsize as u64;
     // (some network and FUSE file systems count nothing)
     if asked == 0 && fs.f_blocks > 0 && free < len as u64 {
         return Err(io::Error::from_raw_os_error(libc::ENOSPC));
@@ -878,9 +903,10 @@ pub(crate) mod tests {
 
     pub(super) fn made(one: Made) {
         MADE.with(|m| {
-            m.borrow_mut()
-                .iter_mut()
-                .for_each(|all| all.push(one.clone()))
+            m.borrow_mut().iter_mut().for_each(|all| {
+                assert!(all.len() < 100_000, "a rewrite without end");
+                all.push(one.clone());
+            })
         });
     }
 
@@ -1223,6 +1249,62 @@ pub(crate) mod tests {
         };
         at_once(&opened(&p), &mut new, &mut now).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"a\t2\nc\t4\nb\t3\n");
+    }
+
+    #[test]
+    fn what_comes_before_a_cut_by_a_byte_or_two_stays_and_can_go_on() {
+        // What hides the rest of the old content behind it went past the end of the file, and was read as more that had come: a rewrite without
+        // end, or a row with that in its middle. And after a kill it hid the next row.
+        for less in 1..4 {
+            for came in ["b\t", "b\t2\n"] {
+                let what = format!("{less} {came:?}");
+                let dir = tempfile::tempdir().unwrap();
+                let (p, killed) = (dir.path().join("s.tsvz"), dir.path().join("k.tsvz"));
+                let new = "a\t1\n";
+                let old = new.to_string() + &"\n".repeat(less);
+                std::fs::write(&p, &old).unwrap();
+                let append = |p: &Path, bytes: &str| {
+                    let mut file = File::options().append(true).open(p).unwrap();
+                    file.write_all(bytes.as_bytes()).unwrap();
+                };
+                let other = p.clone();
+                crate::write::another_program(move |at| {
+                    if at == "written" {
+                        append(&other, came);
+                    }
+                });
+                let begun = old.clone() + came;
+                let new = strict("s.tsvz", new);
+                let made = recorded(|| {
+                    assert!(over(&opened(&p), old.into(), new, true, true, &mut false).unwrap());
+                });
+                let whole = came.ends_with('\n');
+                kills(begun.as_bytes(), &made, &mut |state| {
+                    let read = read(&killed, &killed, &[&state[..], b"next\t1\n"].concat());
+                    assert!(!whole || read.len() == 3, "{what}: {read:?}");
+                });
+                append(&p, if whole { "" } else { "2\n" });
+                assert_eq!(std::fs::read(&p).unwrap(), b"a\t1\nb\t2\n", "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gap_is_looked_for_no_longer_than_other_writers_can_wait() {
+        // Where each look asks a server, a row a millisecond leaves no gap that is seen: 4096 such rows were waited for.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        std::fs::write(&p, "").unwrap();
+        let (other, rows) = (p.clone(), std::rc::Rc::new(std::cell::Cell::new(0)));
+        let count = rows.clone();
+        crate::write::another_program(move |_| {
+            std::thread::sleep(Duration::from_millis(1));
+            let mut file = File::options().append(true).open(&other).unwrap();
+            file.write_all(b"w\t1\n").unwrap();
+            count.set(count.get() + 1);
+        });
+        assert!(!gap(&opened(&p), LAST).unwrap());
+        assert!(rows.get() <= 102, "{}", rows.get());
     }
 
     #[test]
