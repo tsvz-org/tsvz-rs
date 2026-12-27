@@ -9,7 +9,7 @@ Open work lives here and nowhere else (RULES, "Long work: the progress file"). E
 ## Open work
 
 ### tsvz-rs 0.2.14 (released 2026-12-27; what is left of it)
-- **The Mac:** its tests on macOS. State: waits for a machine that sleeps on and off. Done: main's CI for its push (run 52123843981) is green in all seven jobs, macOS among them (two builds got no machine at first, "not acquired by Runner", and passed on the second attempt), and the release run made its four binaries. From: the release rule for a change that touches macOS.
+- **The Mac: done** 2026-12-27: `cargo test` 614 passed, none failed (the comparisons with TSVZ.py 5.32 among them), 62 uses by hand as they should. main's CI for its push (run 52123843981) is green in all seven jobs, macOS among them (two builds got no machine at first, "not acquired by Runner", and passed on the second attempt), and the release run made its four binaries. From: the release rule for a change that touches macOS.
 - **Comparisons with TSVZ.py on 5,000 random stores in each of five modes** (`difftest.py --seeds 0:5000`): some 3,580 in all were run without one that differs; the rest is owed. State: runs when a machine is free. From: the build of 0.2.14, not asked.
 
 ### tsvz-rs 0.2.15 (being built since 2026-12-27, branch feat/0215: the rows below but for the one on TSVZ 5.33)
