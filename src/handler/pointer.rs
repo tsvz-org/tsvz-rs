@@ -177,10 +177,12 @@ pub struct Info {
     pub owner: u32,
 }
 
-/// The uid owning `store` (its first part), if it has one.
+/// The uid owning `store` (its first part), if it has one. A part 0 under another name than the store's (§20.1.3) does
+/// not say whose store it is.
 fn store_owner(store: &Path) -> Option<u32> {
     let list = parts::list(store).ok()?;
     list.iter()
+        .filter(|p| p.ordinal.is_some() || p.path == store)
         .find_map(|p| std::fs::metadata(&p.path).ok().map(|m| m.uid()))
 }
 
@@ -1141,6 +1143,18 @@ mod tests {
             let refused = started.iter().filter(|ok| !**ok).count();
             assert_eq!(refused, 0);
         });
+    }
+
+    #[test]
+    fn a_part_0_under_another_name_than_the_stores_does_not_say_whose_store_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = dir.path().join("s.tsvz");
+        fs::write(dir.path().join("s.tsvz.gz"), "").unwrap();
+        // (a part that leads nowhere has no owner to ask)
+        std::os::unix::fs::symlink("nowhere", dir.path().join("s.tsvz.1")).unwrap();
+        assert_eq!(store_owner(&s), None);
+        fs::write(&s, "").unwrap();
+        assert!(store_owner(&s).is_some(), "under its own name it does");
     }
 
     #[test]
