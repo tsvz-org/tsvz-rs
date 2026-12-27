@@ -1041,8 +1041,8 @@ fn attempt(
         if let Some((part, uid)) = unreadable_to(own.uid(), others, &metas) {
             return Ok(Step::Refused(kept_from(own.uid(), &part, uid)));
         }
-        if read!(opening(0, own.gid(), prefix, &metas), Step::Again).is_none() {
-            return Ok(Step::Refused(LISTS_DIFFER.into()));
+        if let Err(why) = read!(opening(0, own.gid(), prefix, &metas), Step::Again) {
+            return Ok(Step::Refused(why));
         }
     }
     // The parts left before the one compacted into, read whole: what it must undo.
@@ -1294,18 +1294,22 @@ fn snapshot_part(
     let filled = (|| {
         use std::os::unix::fs::MetadataExt;
         if let Some((part, uid)) = unreadable_to(own.uid(), prefix, &metas) {
-            return Ok(Some(kept_from(own.uid(), &part, uid)));
+            let why = kept_from(own.uid(), &part, uid);
+            return Ok(Some(Snapshotted::Refused(why)));
         }
-        let Some(opening) = opening(0o666, own.gid(), prefix, &metas)? else {
-            return Ok(Some(LISTS_DIFFER.to_string()));
+        let Ok(opening) = opening(0o666, own.gid(), prefix, &metas)? else {
+            // (The last of the parts has a list and a group already: where they all have the same, their rows go
+            // there, and else it is refused there. A user whom the list lets write need not be in that group.)
+            let why = "a new part cannot be given the access control list and group of the parts";
+            return Ok(Some(Snapshotted::InPlace(why.into())));
         };
         fill_snapshot(file, &tmp, &bytes, &opening).map(|()| None)
     })();
     if !matches!(filled, Ok(None)) {
         let _ = std::fs::remove_file(&tmp);
     }
-    if let Some(why) = read!(filled, Snapshotted::Again) {
-        return Ok(Snapshotted::Refused(why));
+    if let Some(instead) = read!(filled, Snapshotted::Again) {
+        return Ok(instead);
     }
     // A guard before it is in the store: alone, and after every part before it, it reads as
     // those parts did.
@@ -1406,30 +1410,31 @@ enum Opening {
     List(Vec<u8>),
 }
 
-/// Why the rows of several parts are not brought together where nothing says who may read them all ([`opening`]).
-const LISTS_DIFFER: &str = "the parts do not all have the same access control list and group (getfacl), so that nothing says who may read their rows together; give them all one list, or none (setfacl -b), and one group, first";
-
-/// The [`Opening`] of a file of `mode` and group `gid` that holds the rows of `parts`, with `metas`; None where they do not
-/// all have one access control list and this group, or some have none.
+/// The [`Opening`] of a file of `mode` and group `gid` that holds the rows of `parts`, with `metas`, or why nothing says who may
+/// read them all: the parts do not all have one access control list and this group, or some have none. (A new part
+/// cannot have their group where this user is not in it: [`snapshot_part`].)
 fn opening(
     mode: u32,
     gid: u32,
     parts: &[parts::Part],
     metas: &[std::fs::Metadata],
-) -> Result<Option<Opening>, Error> {
+) -> Result<Result<Opening, String>, Error> {
     use std::os::unix::fs::MetadataExt;
     let list = |p: &parts::Part| access_list(&p.path).map_err(|e| Error::io(&p.path, e));
-    let lists: Vec<_> = parts.iter().map(list).collect::<Result<_, _>>()?;
+    let mut lists: Vec<_> = parts.iter().map(list).collect::<Result<_, _>>()?;
     if lists.iter().all(Option::is_none) {
-        return Ok(Some(Opening::Mode(closed_mode(mode, metas, gid))));
+        return Ok(Ok(Opening::Mode(closed_mode(mode, metas, gid))));
     }
-    let same = lists.iter().all(|l| *l == lists[0]) && metas.iter().all(|m| m.gid() == gid);
-    Ok(lists
-        .into_iter()
-        .next()
-        .flatten()
-        .filter(|_| same)
-        .map(Opening::List))
+    let last = parts.len() - 1;
+    let other = (0..=last).find(|&i| lists[i] != lists[last] || metas[i].gid() != gid);
+    Ok(match (other, lists.swap_remove(last)) {
+        (None, Some(list)) => Ok(Opening::List(list)),
+        (other, _) => Err(format!(
+            "{} and {} do not have the same access control list and group (getfacl), so that nothing says who may read their rows together; give all parts one list, or none (setfacl -b), and one group, first",
+            parts[other.unwrap_or(0)].path.display(),
+            parts[last].path.display()
+        )),
+    })
 }
 
 /// The access control list of the file at `path`, as the system keeps it; None where it has none, or its file system
@@ -1846,12 +1851,12 @@ fn narrow(file: &File, path: &Path, rows_of: &[parts::Part]) -> Result<Option<u3
     let own = file.metadata().map_err(io)?;
     let old = own.mode() & 0o7777;
     let mode = match opening(old, own.gid(), rows_of, &metas(rows_of)?)? {
-        Some(Opening::Mode(mode)) if mode != old => mode,
-        Some(_) => return Ok(None), // (one of them, it has the list that they all have)
-        None => {
+        Ok(Opening::Mode(mode)) if mode != old => mode,
+        Ok(_) => return Ok(None), // (one of them, it has the list that they all have)
+        Err(why) => {
             // (they were alike as the scrub began)
             return Err(Error::Refused(format!(
-                "{}: scrub skipped: {LISTS_DIFFER}; nothing was written",
+                "{}: scrub skipped: {why}; nothing was written",
                 path.display()
             )));
         }
@@ -4439,7 +4444,8 @@ mod tests {
                     continue;
                 }
                 let e = done.unwrap_err().to_string();
-                assert!(e.contains("same access control list and group"), "{e}");
+                let two = "s.tsvz.2 do not have the same access control list and group";
+                assert!(e.contains(two), "{e}");
                 assert!(e.ends_with("nothing was written"), "{e}");
                 assert_eq!(stands(), was);
             }
@@ -4462,6 +4468,70 @@ mod tests {
         scrub(&at("s.tsvz"), &opts()).unwrap();
         assert_eq!(access_list(&at("s.tsvz.4")).unwrap(), None);
         assert_eq!(mode(&at("s.tsvz.4")), 0o640);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_scrub_by_a_user_outside_the_group_of_the_parts_goes_into_the_last_of_them() {
+        // Their one access control list lets this user write them, but a new part could not have their group: the scrub
+        // was refused as if their lists differed, each night. The last of them has both, and its owner goes on reading it.
+        const NONE: u32 = u32::MAX;
+        // SAFETY: geteuid only reads the process's user id.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: only root can give files to other owners");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o777)).unwrap();
+        let rest = [(4, 4, NONE), (0x10, 6, NONE), (0x20, 0, NONE)];
+        let list = acl(&[&[(1, 6, NONE), (2, 6, 12345)][..], &rest].concat());
+        for (name, text) in [
+            ("s.tsvz", "a\t1\na\t2\n"),
+            ("s.tsvz.2", "b\t1\nb\t2\n"),
+            ("s.tsvz.8", "c\t3\n"),
+        ] {
+            fs::write(at(name), text).unwrap();
+            give(&at(name), 65534, 65534, 0o640);
+            if !listed(&at(name), &list) {
+                eprintln!("skipped: no access control lists here");
+                return;
+            }
+        }
+        // One list and two groups: refused, whoever scrubs.
+        std::os::unix::fs::chown(at("s.tsvz"), None, Some(1)).unwrap();
+        let was = files_of(dir.path());
+        let e = scrub(&at("s.tsvz"), &opts()).unwrap_err().to_string();
+        let two = "s.tsvz.2 do not have the same access control list and group";
+        assert!(e.contains(two), "{e}");
+        assert_eq!(files_of(dir.path()), was);
+        std::os::unix::fs::chown(at("s.tsvz"), None, Some(65534)).unwrap();
+        let p = at("s.tsvz");
+        let scrubbed = std::thread::spawn(move || {
+            // SAFETY: the system calls themselves, which make this one thread that user (libc's functions would make
+            // every thread it).
+            let left = unsafe {
+                let none = std::ptr::null::<libc::gid_t>();
+                [
+                    libc::syscall(libc::SYS_setgroups, 0, none),
+                    libc::syscall(libc::SYS_setresgid, 12345, 12345, 12345),
+                    libc::syscall(libc::SYS_setresuid, 12345, 12345, 12345),
+                ]
+            };
+            assert_eq!(left, [0; 3]);
+            scrub(&p, &opts())
+        });
+        assert_eq!(scrubbed.join().unwrap().unwrap(), Outcome::Written);
+        assert_eq!(files(dir.path()), ["s.tsvz", "s.tsvz.2", "s.tsvz.8"]);
+        let part = fs::metadata(at("s.tsvz.2")).unwrap();
+        assert_eq!((part.uid(), part.gid()), (65534, 65534));
+        assert_eq!(access_list(&at("s.tsvz.2")).unwrap(), Some(list));
+        let text = fs::read_to_string(at("s.tsvz.2")).unwrap();
+        assert!(
+            text.contains("a\t2\n") && !text.contains("b\t1\n"),
+            "{text}"
+        );
+        assert_eq!(rows(&at("s.tsvz")), [["a", "2"], ["b", "2"], ["c", "3"]]);
     }
 
     #[test]

@@ -847,7 +847,8 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-27 A scrub of parts whose access lists differ changes nothing
 - Changed: a part that a `scrub` writes from several parts has their access control list where all have the same one, and one group; where any has
-  one and they do not, the scrub is refused. Where a part is of another group, the others of the new part get no more than that group had. The
+  one and they do not, the scrub is refused. Where they do and only a new part could not have that group (a scrub by a user outside it), their
+  rows go into the last of them, in place. Where a part is of another group, the others of the new part get no more than that group had. The
   copy of a damaged part is its owner's alone, whatever the part's mode, as TSVZ.py's since 5.31.
 - Why we had to change: a scrub went by modes, owners and groups, which do not say who may read a file that has a list.
 - Original design was wrong because: it took mode, owner and group for all that says who may read a file.
