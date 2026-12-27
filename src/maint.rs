@@ -329,7 +329,8 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
         }
     };
     let file = held.file();
-    if inplace::streams(file).map_err(io)? {
+    // (where what has come since the read has it read again, it would be read again for what comes in this time as well)
+    if how.keep && inplace::streams(file).map_err(io)? {
         return Ok(None);
     }
     let old = match held_now(path, file, took)? {
@@ -3174,6 +3175,12 @@ mod tests {
         crate::write::another_program(|_| ());
         assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
         assert_eq!(rows(&p), [["a", "2"], ["w", "1"]]);
+        // What is read again for a row that comes after its read does not wait for one.
+        let p = dir.path().join("s.tsv");
+        fs::write(&p, "a\t1\n").unwrap();
+        crate::write::another_program(|at| assert!(at != "waits"));
+        assert_eq!(clear(&p, &opts()).unwrap(), Outcome::Written);
+        crate::write::another_program(|_| ());
     }
 
     #[test]

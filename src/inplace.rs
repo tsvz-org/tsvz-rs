@@ -682,8 +682,10 @@ fn cut(file: &File, form: Form, mut stop: u64, mut from: u64) -> io::Result<()> 
         let still = last.elapsed() > PAUSE;
         let long = begun.is_some_and(|begun| begun.elapsed() > LONGEST);
         if still || long {
-            // (a byte as it is: an append that has waited for the write before goes before this one, and is seen)
+            // (a byte as it is: an append at work, which a busy disk can hold up for milliseconds, ends before this one and is seen. The cut would wait
+            // for it, and take its row)
             let _ = bytes_at(file, 0, 1).and_then(|byte| write_at(file, &byte, 0));
+            meanwhile("settled");
         }
         meanwhile("cuts");
         let mut came = behind(file, from)?;
@@ -1336,16 +1338,20 @@ pub(crate) mod tests {
         }
     }
 
-    /// Cut a file beside a program that appends `row` at the looks before that for which `comes` is true. All of those stay; how many they are.
-    fn cut_beside(row: &str, mut comes: impl FnMut(usize) -> bool + 'static) -> usize {
+    /// Cut a file beside a program that appends `row` at each `step` of it for whose number `comes` is true. All of those stay; how many they are.
+    fn cut_beside(
+        step: &'static str,
+        row: &str,
+        mut comes: impl FnMut(usize) -> bool + 'static,
+    ) -> usize {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
         std::fs::write(&p, "a\t1\n".to_string() + &"\n".repeat(96)).unwrap();
         let count = std::rc::Rc::new(std::cell::Cell::new(0));
         let (file, line, came, mut look) = (p.clone(), row.to_string(), count.clone(), 0);
         crate::write::another_program(move |at| {
-            look += usize::from(at == "cuts");
-            if at == "cuts" && comes(look) {
+            look += usize::from(at == step);
+            if at == step && comes(look) {
                 appends(&file, line.as_bytes());
                 came.set(came.get() + 1);
             }
@@ -1366,7 +1372,7 @@ pub(crate) mod tests {
     fn a_cut_waits_for_a_pause_of_the_program_that_appends() {
         // A row at each second look: it was cut at the first look that found none, and the next row came in that instant.
         assert!(once_in_ten(|| {
-            cut_beside("w\t1\n", |look| look % 2 == 1 && look < 40) == 20
+            cut_beside("cuts", "w\t1\n", |look| look % 2 == 1 && look < 40) == 20
         }));
         // What came during the writes before can take long to move up, and that is not the time that the cut waits.
         assert!(once_in_ten(|| {
@@ -1376,8 +1382,10 @@ pub(crate) mod tests {
                 }
                 look < 4
             };
-            cut_beside("w\t1\n", slow) == 3
+            cut_beside("cuts", "w\t1\n", slow) == 3
         }));
+        // One that is at work as the pause ends is in the file once it has been waited for.
+        assert_eq!(cut_beside("settled", "w\t1\n", |wait| wait < 4), 3);
     }
 
     #[test]
@@ -1387,7 +1395,7 @@ pub(crate) mod tests {
             ("w\t1\n", 200_000),
             (&format!("w\t{}\n", "v".repeat(5000)), 60_000),
         ] {
-            let rows = cut_beside(row, move |look| look <= most);
+            let rows = cut_beside("cuts", row, move |look| look <= most);
             assert!(rows > 3 && rows < most, "{rows}");
         }
     }
