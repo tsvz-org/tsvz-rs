@@ -204,6 +204,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: somebody keeps a store on an NFS share that a Mac writes to.
 - Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
 
+### In a user namespace, a `scrub` of several parts can fail with `Invalid argument`
+- Kind: deferred
+- What the operator sees: in a rootless container, say: the parts have one access control list that names a user or group with no number
+  in the namespace; a `scrub` exits 1, `Invalid argument (os error 22)`, and writes nothing. 0.2.13, which did not look at lists, went
+  through. (Run with `unshare -U -r` in a container, 2026-12-27.)
+- The way out: `scrub` outside the namespace, or take the lists away (`setfacl -b`).
+- Why: such an entry reads back without a number, and a list with it cannot be set on the part that is written.
+- Revisit when: 0.2.15: refuse such a `scrub` in words that say this.
+- Noted: 2026-12-27, run for the review of 0.2.14; a deferral, not asked.
+
 ### A `scrub` or `clear` beside a program whose writes no lock holds back can give up, or lose a row
 - Kind: known limitation
 - What the operator sees: nothing holds back a program that takes no lock (`>>`). What it appends while a `scrub` or `clear` reads

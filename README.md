@@ -150,8 +150,9 @@ Upgrade if you `scrub` or `clear` stores that programs write to, run `verify` in
 running. Stores, the handler protocol and the library's documented API need nothing.
 
 Before: a `scrub` of a store of several parts now exits 1 and writes nothing where a part has an access control list
-(`setfacl`, on Linux) and the parts do not all have the same list and group. Give them one of each, or no list. After:
-restart a running `tsvz serve`, while no `scrub` runs through it (0.2.13's stop cuts off one of more than 5 s).
+(`setfacl`, on Linux) and the parts do not all have the same list and group. Give them one of each, or no list. (In a user
+namespace it also exits 1 where the list names a user that the namespace does not map.) After: restart a running
+`tsvz serve`, while no `scrub` runs through it (0.2.13's stop cuts off one of more than 5 s).
 
 **Exit codes and output that a script may notice:**
 
