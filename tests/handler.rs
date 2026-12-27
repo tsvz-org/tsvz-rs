@@ -1441,6 +1441,10 @@ fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
         };
         let out = scrub(tsvz().env("LD_PRELOAD", &so));
         assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        if good == 0 {
+            let left = fs::read_to_string(&s).unwrap();
+            assert!(left == rows("old") + &rows("new"), "the copy is cut off");
+        }
         let read = || {
             let out = tsvz().args(["read"]).arg(&s).output().unwrap();
             text(&out.stdout)
@@ -1455,11 +1459,203 @@ fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
     }
 }
 
+/// A shim for `LD_PRELOAD`: of the writes and syncs of a rewrite the one numbered `SHIM_BAD` fails with `SHIM_ERRNO`, and with
+/// `SHIM_MORE` each one behind it. The file system says that it is ext4, or the one that `SHIM_FS` numbers, and with `SHIM_PAGES`
+/// that no block is free: then nothing goes into the file behind so many pages, as on a full disk where a copy shares its blocks
+/// (`cp` on XFS makes such ones).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const BAD_WRITE: &str = r#"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/statvfs.h>
+#include <sys/uio.h>
+#include <sys/vfs.h>
+#include <unistd.h>
+static long set(const char *name) { char *s = getenv(name); return s ? atol(s) : -1; }
+static int bad(void) { static int n; long at = set("SHIM_BAD"); if (++n < at || at < 1 || (n > at && set("SHIM_MORE") < 0)) return 0; errno = set("SHIM_ERRNO"); return 1; }
+ssize_t writev(int fd, const struct iovec *v, int c) {
+	ssize_t (*real)(int, const struct iovec *, int) = dlsym(RTLD_NEXT, "writev");
+	return bad() ? -1 : real(fd, v, c);
+}
+ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) {
+	ssize_t (*real)(int, const void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pwrite64");
+	off64_t most = set("SHIM_PAGES") * 4096;
+	if (bad()) return -1;
+	if (most >= 0 && at >= most) { errno = ENOSPC; return -1; }
+	return real(fd, b, most >= 0 && at + (off64_t)n > most ? most - at : n, at);
+}
+int fsync(int fd) { return bad() ? -1 : 0; }
+int statfs(const char *p, struct statfs *s) { memset(s, 0, sizeof *s); s->f_type = set("SHIM_FS") < 0 ? 0xEF53 : set("SHIM_FS"); return 0; }
+int fstatvfs(int fd, struct statvfs *s) { memset(s, 0, sizeof *s); s->f_blocks = s->f_frsize = 1; s->f_bavail = set("SHIM_PAGES") >= 0 ? 0 : 1 << 30; return 0; }
+"#;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_rewrite_whose_write_fails_leaves_the_file_as_it_was() {
+    // Whichever write or sync fails, and for whatever reason: 0.2.14 put the old bytes back too. (One that is there and is only not yet
+    // cut, or not synced after that, fails as well.) A failed `popitem` names the job only where that is out of the file.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let rows = |v: &str| {
+        (0..400)
+            .map(|i| format!("key{i}\t{v}{i}\n"))
+            .collect::<String>()
+    };
+    let twice = "#h\n".to_string() + &rows("old") + &rows("new");
+    let jobs: String = (0..1500).map(|i| format!("job{i}\n")).collect();
+    for (name, begun, command) in [
+        ("s.tsvz", twice.clone(), &["scrub"][..]),
+        (
+            "s.tsvz",
+            twice[3..].to_string() + "#_defaults_#\tD\n",
+            &["clear"],
+        ),
+        ("s.tsvz", rows("v"), &["scrub"]), // (longer afterwards)
+        ("s.tsvz", "a\t1\na\t2\n".into(), &["scrub"]),
+        ("jobs.tsv", jobs.clone(), &["popitem", "first"]),
+        ("jobs.tsv", jobs[..70].into(), &["popitem", "first"]),
+    ] {
+        let run = |bad: usize, errno: i32| {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(name);
+            fs::write(&file, &begun).unwrap();
+            let mut command_ = tsvz();
+            command_.current_dir(dir.path()).arg(command[0]).arg(name);
+            command_.args(&command[1..]).env("LD_PRELOAD", &so);
+            let (bad, errno) = (bad.to_string(), errno.to_string());
+            let out = command_
+                .env("SHIM_BAD", bad)
+                .env("SHIM_ERRNO", errno)
+                .output();
+            let out = out.unwrap();
+            let left = fs::read_to_string(&file).unwrap();
+            (out.status.code(), left, text(&out.stderr))
+        };
+        let (code, done, _) = run(0, 0);
+        assert!(code == Some(0) && done != begun);
+        let (mut failed, mut undone) = (0, 0);
+        for errno in [libc::EIO, libc::ENOSPC, libc::EDQUOT] {
+            for bad in 1..40 {
+                let (code, left, said) = run(bad, errno);
+                let what = format!("{name} {command:?} {bad} {errno} {code:?} {said}");
+                assert!(left == begun || left == done, "{what}");
+                assert!(code == Some(1) || code == Some(0) && left == done, "{what}");
+                let named = said.contains("(job0 was not given, but can be out of the file)");
+                let out = code == Some(1) && left == done && command[0] == "popitem";
+                assert_eq!(named, out, "{what}");
+                failed += usize::from(code == Some(1));
+                undone += usize::from(left == begun);
+                // Without room, or past a quota, which the first write alone tells, it goes over the old content at once.
+                if bad == 1 && errno != libc::EIO && begun.len() > 4096 {
+                    assert_eq!(code, Some(0), "{what}");
+                }
+            }
+        }
+        // (of those that were not undone each is the one sync after the cut)
+        assert!(undone > 2, "{command:?}");
+        assert_eq!(failed, undone + 3, "{command:?}");
+    }
+    // Where the disk takes nothing any more, the error says what that can have come to.
+    let dir = tempfile::tempdir().unwrap();
+    store(dir.path(), &twice);
+    let mut scrub = tsvz();
+    scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
+    scrub
+        .env("LD_PRELOAD", &so)
+        .env("SHIM_BAD", "1")
+        .env("SHIM_MORE", "1");
+    let out = scrub.env("SHIM_ERRNO", libc::ENOSPC.to_string()).output();
+    let said = text(&out.unwrap().stderr);
+    assert!(said.contains("the part can be damaged"), "{said}");
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn without_room_nothing_is_written_over_where_the_old_bytes_may_not_go_back() {
+    // btrfs writes elsewhere than over a block, and so can the server of a network share: on a nearly full disk that stopped half way,
+    // the old content did not go back, and half of the rows were lost. Under a limit on the file's size alone there is room.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let rows: String = (0..3000).map(|i| format!("k{}\t{i}\n", i % 1000)).collect();
+    let jobs: String = (0..1500).map(|i| format!("job{i}\n")).collect();
+    let (btrfs, ext4) = (0x9123_683E_u32, 0xEF53);
+    // (some shells count blocks of 512 bytes: 20 or 40 KiB, for a content of 10 behind an old one of 32)
+    let limit = "ulimit -f 40; exec \"$@\"";
+    for (name, begun, sh, args, fs_, full, code) in [
+        (
+            "s.tsvz",
+            &rows,
+            "exec \"$@\"",
+            &["scrub", "s.tsvz"][..],
+            btrfs,
+            true,
+            1,
+        ),
+        (
+            "s.tsvz",
+            &rows,
+            "exec \"$@\"",
+            &["scrub", "s.tsvz"][..],
+            ext4,
+            true,
+            0,
+        ),
+        ("s.tsvz", &rows, limit, &["scrub", "s.tsvz"], btrfs, true, 1),
+        (
+            "s.tsvz",
+            &rows,
+            limit,
+            &["scrub", "s.tsvz"],
+            btrfs,
+            false,
+            0,
+        ),
+        (
+            "jobs.tsv",
+            &jobs,
+            "exec \"$@\"",
+            &["popitem", "jobs.tsv", "first"],
+            btrfs,
+            true,
+            1,
+        ),
+        (
+            "jobs.tsv",
+            &jobs,
+            "exec \"$@\"",
+            &["popitem", "jobs.tsv", "first"],
+            ext4,
+            true,
+            0,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(name);
+        fs::write(&file, begun).unwrap();
+        let mut run = Command::new("sh");
+        run.current_dir(dir.path()).args(["-c", sh, "sh"]);
+        run.arg(env!("CARGO_BIN_EXE_tsvz")).args(args);
+        run.env("LD_PRELOAD", &so).env("SHIM_FS", fs_.to_string());
+        if full {
+            run.env("SHIM_PAGES", "9999");
+        }
+        let out = run.output().unwrap();
+        let what = format!("{args:?} {fs_:x} {full} {sh}: {}", text(&out.stderr));
+        assert_eq!(out.status.code(), Some(code), "{what}");
+        assert!(!what.contains("was not given"), "{what}");
+        let same = fs::read_to_string(&file).unwrap() == *begun;
+        assert_eq!(same, code == 1, "{what}");
+    }
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn a_pop_whose_rewrite_fails_names_the_job_where_it_can_be_out_of_the_file() {
-    // The disk fails at one of the syncs. At the first of a file of two pages the new content is behind the old one, and is cut off
-    // again: the job is still there. At any later one, and in a file of one page, the old content has gone.
+    // The disk fails at one of the syncs, and at each later one. At the first of a file of two pages the new content is behind the old
+    // one, and is cut off again: the job is still there. At any later one, and in a file of one page, the old content had gone, and
+    // nothing says that it is on the disk again.
     for (jobs, good, gone) in [
         (900, 0, false),
         (900, 1, true),
@@ -1489,11 +1685,11 @@ fn a_pop_whose_rewrite_fails_names_the_job_where_it_can_be_out_of_the_file() {
         let named = "error (os error 5) (job0 was not given, but can be out of the file)\n";
         assert_eq!(said.ends_with(named), gone, "{what}: {said}");
         let left = fs::read_to_string(&list).unwrap();
+        assert!(gone || left == begun.join("\n") + "\n", "{what}");
         let left: Vec<&str> = left
             .lines()
             .filter(|job| begun.iter().any(|b| b == job))
             .collect();
-        assert_eq!(left.contains(&"job0"), !gone, "{what}");
         assert!(
             begun[1..].iter().all(|job| left.contains(&job.as_str())),
             "{what}"
@@ -1505,20 +1701,25 @@ fn a_pop_whose_rewrite_fails_names_the_job_where_it_can_be_out_of_the_file() {
 #[test]
 fn a_scrub_without_room_for_the_blocks_that_a_copy_shares_changes_nothing() {
     // `cp` on XFS lets a copy share the blocks of the file: on a full disk there is no room for a second copy of the content, nor to
-    // write over the old one, whose blocks have to be copied for that. It stopped half way through the rows. (Where the
-    // file system of the test copies on write itself, there was no such try.)
-    let dir = tempfile::tempdir().unwrap();
-    let full = "#include <errno.h>\n#include <sys/statvfs.h>\nint fstatvfs(int fd, struct statvfs *s) { statvfs(\"/\", s); s->f_bavail = 0; return 0; }\nint fallocate(int fd, int how, long at, long len) { errno = ENOSPC; return -1; }\n";
-    let so = shim(dir.path(), full);
-    let rows = "a\t1\n".repeat(9000);
-    let s = store(dir.path(), &rows);
-    let mut scrub = tsvz();
-    scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
-    let out = scrub.env("LD_PRELOAD", &so).output().unwrap();
-    let said = text(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{said}");
-    assert!(said.contains("No space left on device"), "{said}");
-    assert!(fs::read_to_string(&s).unwrap() == rows);
+    // write over the old one, whose blocks have to be copied for that. It stopped half way through the rows.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let rows: String = (0..9000).map(|i| format!("k{}\t{i}\n", i % 3000)).collect();
+    for pages in 0..4 {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), &rows);
+        let mut scrub = tsvz();
+        scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
+        scrub
+            .env("LD_PRELOAD", &so)
+            .env("SHIM_PAGES", pages.to_string());
+        let out = scrub.output().unwrap();
+        let said = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        assert!(said.contains("No space left on device"), "{said}");
+        assert!(!said.contains("damaged"), "{said}");
+        assert!(fs::read_to_string(&s).unwrap() == rows, "{pages}");
+    }
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

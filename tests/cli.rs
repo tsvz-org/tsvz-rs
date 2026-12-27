@@ -2209,12 +2209,58 @@ fn a_scrub_on_a_disk_too_full_for_a_second_copy_still_compacts() {
     assert_eq!(left, ["s.tsvz"], "no other file is left");
 }
 
+/// `tsvz scrub s.tsvz` in `dir`, which may make no file longer than `limit`.
+fn scrub_within(dir: &std::path::Path, limit: usize) -> std::process::Output {
+    use std::os::unix::process::CommandExt;
+    let limit = libc::rlimit {
+        rlim_cur: limit as libc::rlim_t,
+        rlim_max: limit as libc::rlim_t,
+    };
+    let mut scrub = tsvz();
+    scrub.current_dir(dir).args(["scrub", "s.tsvz"]);
+    // SAFETY: between fork and exec only setrlimit, which is async-signal-safe.
+    unsafe {
+        scrub.pre_exec(move || match libc::setrlimit(libc::RLIMIT_FSIZE, &limit) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        });
+    }
+    scrub.output().unwrap()
+}
+
+#[test]
+fn a_scrub_without_room_for_a_second_copy_writes_over_no_part_of_several() {
+    // A kill in that write would leave the rows of that part nowhere, and hide those of the parts before it, as reads would begin there.
+    let rows = |v: &str| (0..900).map(|i| format!("k{i}\t{v}\n")).collect::<String>();
+    let parts = [
+        ("s.tsvz", "a\t1\nb\t2\n".to_string()),
+        ("s.tsvz.1", rows("old") + &rows("new")),
+        ("s.tsvz.2", "c\t3\n".into()),
+    ];
+    let long = parts[1].1.len();
+    for (limit, done) in [(long, false), (2 * long + 9999, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in &parts {
+            fs::write(dir.path().join(name), text).unwrap();
+        }
+        let out = scrub_within(dir.path(), limit);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(i32::from(!done)), "{err}");
+        assert_eq!(err.contains("File too large"), !done, "{err}");
+        for (name, text) in &parts {
+            let same = fs::read_to_string(dir.path().join(name)).unwrap() == *text;
+            assert_eq!(same, !done || *name != "s.tsvz.1", "{name} {limit}");
+        }
+        let (code, out, _) = run_in(dir.path(), &["len", "s.tsvz"], b"");
+        assert_eq!((code, out.trim()), (0, "903"));
+    }
+}
+
 #[test]
 fn a_scrub_past_a_limit_on_the_file_s_size_is_made_without_a_second_copy() {
     // As on a full disk: `ulimit -f` leaves room for the new content, but not for it twice. The file can be longer than the limit, which
     // other programs need not have. Where there is no room for the content either, the file stays as it was: 14 bytes are
     // the line that a scrub begins a store with.
-    use std::os::unix::process::CommandExt;
     let rows = |n: usize, v: &str| (0..n).map(|i| format!("k{i}\t{v}\n")).collect::<String>();
     let version = "#_version_#\t1\n".to_string();
     let (old, once) = (rows(900, "old"), rows(900, "new"));
@@ -2239,20 +2285,7 @@ fn a_scrub_past_a_limit_on_the_file_s_size_is_made_without_a_second_copy() {
             new.len()
         );
         let dir = store(&text);
-        let limit = libc::rlimit {
-            rlim_cur: limit as libc::rlim_t,
-            rlim_max: limit as libc::rlim_t,
-        };
-        let mut scrub = tsvz();
-        scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
-        // SAFETY: between fork and exec only setrlimit, which is async-signal-safe.
-        unsafe {
-            scrub.pre_exec(move || match libc::setrlimit(libc::RLIMIT_FSIZE, &limit) {
-                0 => Ok(()),
-                _ => Err(std::io::Error::last_os_error()),
-            });
-        }
-        let out = scrub.output().unwrap();
+        let out = scrub_within(dir.path(), limit);
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
             (out.status.success(), err.is_empty()),

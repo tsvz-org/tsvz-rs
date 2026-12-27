@@ -308,15 +308,16 @@ struct How<'a> {
     /// The parts whose rows the new content holds, where there are several: the part is made no more open than any of
     /// them ([`narrow`]). It is as open as before again only where it surely holds none of those rows.
     rows_of: &'a [parts::Part],
-    /// Set once the old content begins to go ([`inplace::over`]): from then on a row that the new one does not hold can be out
-    /// of the part, also where the rewrite fails.
+    /// Set where the old content has gone, or could not be put back after an error ([`inplace::over`]): a row that the new one does
+    /// not hold can be out of the part, also where the rewrite fails.
     touched: Option<&'a mut bool>,
 }
 
 /// Make `new` a part's bytes in place, keeping the file (§18.7, §19.8: [`inplace::over`]), under the write lock, for which
 /// other writers wait no longer than this takes: the part was read without it (but for a later try's read), and `took` tells
 /// what they have done to it since.
-/// Ok(None): it is to be read again ([`held_now`]); Ok(Some(false)): it already held these bytes.
+/// Ok(None): it is to be read again ([`held_now`]), or a program appends to it without a gap; Ok(Some(false)): it already held these
+/// bytes.
 fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Option<bool>, Error> {
     let io = |e: io::Error| Error::io(path, e);
     let opened;
@@ -331,7 +332,7 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
     let old = match held_now(path, file, took)? {
         Some(now) if now.appended.is_empty() || how.keep => {
             let since = &now.bytes[took.stamp.size as usize..];
-            new.add(since);
+            new.add(since, &now.appended);
             now.bytes
         }
         _ => return Ok(None),
@@ -349,13 +350,14 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
                 let part = file.metadata().map_err(io)?;
                 *kept = Some(copy_damaged(path, &part, &old)?);
             }
+            let alone = how.rows_of.is_empty();
             let overwrites = parts::fs_at(path).in_place;
-            inplace::over(file, old, new, overwrites, touched).map_err(io)
+            inplace::over(file, old, new, alone, overwrites, touched).map_err(io)
         })();
-        if let (Some(mode), false, Err(_)) = (narrowed, *touched, &written) {
+        if let (Some(mode), false, Err(_) | Ok(false)) = (narrowed, *touched, &written) {
             let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
         }
-        written.map(|()| Some(true))
+        Ok(written?.then_some(true))
     })
 }
 
@@ -573,8 +575,8 @@ fn write_kept(
 /// so readers see the parts before or after it, never a part being rewritten), else compacted into the last of
 /// them, in place (as where that part cannot be linked in, or cannot be given their access control list's
 /// group); then `#_rotate_#` applies to the parts the snapshot holds (§19.5). The active part is
-/// never touched, so writers go on appending. A part rewritten in place says every row wherever a kill ends that, but
-/// where there is no room for its new content twice. A multi-part scrub is refused, with
+/// never touched, so writers go on appending. A part rewritten in place says every row wherever a kill ends that, but for
+/// the one part of a store where there is no room for its new content twice. A multi-part scrub is refused, with
 /// nothing written, when those parts cannot be read whole or hold checksum segments (§15),
 /// which compacting them would break for the active part.
 pub fn scrub(store: &Path, options: &Options) -> Result<Outcome, Error> {
@@ -843,7 +845,8 @@ fn attempt(
             name(&active.path)
         ),
     };
-    if multi {
+    // (one part alone keeps its list: its rows go nowhere else)
+    if !others.is_empty() {
         use std::os::unix::fs::MetadataExt;
         let metas = read!(metas(prefix), Step::Again);
         let own = &metas[metas.len() - 1];
@@ -1576,7 +1579,7 @@ fn owners_checked(tmp: &Path) {
 /// ([`opening`]), except that its owner keeps reading and writing it. Its mode before, where that changed.
 fn narrow(file: &File, path: &Path, rows_of: &[parts::Part]) -> Result<Option<u32>, Error> {
     use std::os::unix::fs::MetadataExt;
-    if rows_of.is_empty() {
+    if rows_of.len() < 2 {
         return Ok(None);
     }
     let io = |e: io::Error| Error::io(path, e);
@@ -3096,23 +3099,112 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cli")]
+    #[test]
+    fn a_part_that_a_program_begins_to_append_to_without_a_gap_is_not_cut() {
+        // The cut would take a row that comes between the last look and it. So what is between the new content and the rows that came is
+        // passed over, and goes at the next rewrite.
+        for name in ["s.tsvz", "s.tsvz.gz", "s.tsv", "jobs.tsv"] {
+            // (`gap`: with one first, so that it is cut)
+            let (gap, none) = (usize::MAX - 1, usize::MAX);
+            for (rows, times) in [(3, 3), (3, none), (900, 3), (900, gap), (900, none)] {
+                let what = format!("{name} {rows} {times}");
+                let dir = tempfile::tempdir().unwrap();
+                let p = dir.path().join(name);
+                let one = name == "jobs.tsv";
+                let line = move |k: String, v: &str| k + if one { "" } else { v } + "\n";
+                let all = |v: &'static str| (0..rows).map(move |i| line(format!("k{i}"), v));
+                let old: String = all("\told").chain(all("\tnew")).collect();
+                fs::write(&p, bytes_of(name, &old)).unwrap();
+                // (it comes as the content is written, and at each look then)
+                let (file, came) = (p.clone(), std::rc::Rc::new(std::cell::Cell::new(0)));
+                let count = came.clone();
+                let row = move |n: usize| bytes_of(name, &line(format!("w{n}"), "\t1"));
+                let mut waited = false;
+                crate::write::another_program(move |at| {
+                    let n = count.get();
+                    if times == gap && at == "waits" && !waited {
+                        waited = true;
+                    } else if n < times && ["written", "waits"].contains(&at) {
+                        unlocked(&file, row(n))();
+                        count.set(n + 1);
+                    }
+                });
+                if one {
+                    let mut keys = || Ok(vec![format!("k{}", rows - 1)]);
+                    let done = take_out(&p, &opts(), &mut false, &mut keys).unwrap();
+                    assert_eq!(done, Some(LooseDelete::Rewrote), "{what}");
+                } else {
+                    assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written, "{what}");
+                }
+                let came = came.get();
+                assert!(
+                    came > 0 && (came == times) == (times == 3),
+                    "{what}: {came}"
+                );
+                let rows = rows - usize::from(one);
+                let kept = |p: &Path| {
+                    let read = self::rows(p);
+                    assert_eq!(read.len(), rows + came, "{what}");
+                    let of = |i: usize| match i.checked_sub(rows) {
+                        None => line(format!("k{i}"), "\tnew"),
+                        Some(n) => line(format!("w{n}"), "\t1"),
+                    };
+                    let same = |(i, row): (usize, &Vec<String>)| row.join("\t") + "\n" == of(i);
+                    assert!(read.iter().enumerate().all(same), "{what}: {read:?}");
+                };
+                kept(&p);
+                // Whether lines are left that are passed over.
+                let long = |p: &Path| {
+                    let text = fs::read(p).unwrap();
+                    let mut lines = text.trim_ascii_end().split(|b| *b == b'\n');
+                    lines.any(|line| line.is_empty() || line.starts_with(b"#_r"))
+                };
+                assert!(
+                    long(&p) == (times == none) || name.ends_with("gz"),
+                    "{what}"
+                );
+                crate::write::another_program(|_| ());
+                scrub(&p, &opts()).unwrap();
+                kept(&p);
+                assert!(!long(&p) || name.ends_with("gz"), "{what}");
+            }
+        }
+        // One that has begun before is waited for as another writer is, and then left alone: each scrub would make the file longer.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, "a\t1\na\t2\n").unwrap();
+        let file = p.clone();
+        crate::write::another_program(move |at| {
+            if ["begun", "waits"].contains(&at) {
+                unlocked(&file, "w\t1\n")();
+            }
+        });
+        let e = scrub(&p, &opts()).unwrap_err().to_string();
+        assert!(e.contains("kept changing"), "{e}");
+        let left = fs::read_to_string(&p).unwrap();
+        assert_eq!(left.replace("w\t1\n", ""), "a\t1\na\t2\n");
+    }
+
     #[test]
     fn a_copy_over_a_part_that_goes_on_while_it_is_rewritten_keeps_its_rows() {
         // `cp` goes on where it was, at the old end, over the first copy of the new content: the cut would take its rows, and what is
         // left of that copy would undo them.
         use std::os::unix::fs::FileExt;
-        // (it writes whole pages)
-        let text = |n: usize, v: &str| {
-            let rows: String = (0..n).map(|i| format!("k{i}\t{v}\n")).collect();
+        // (it writes whole pages, and the last keys, which are in what it leaves of that copy)
+        let text = |keys: std::ops::Range<usize>, v: &str| {
+            let rows: String = keys.map(|i| format!("k{i}\t{v}\n")).collect();
             let end = "#".repeat(4095 - rows.len() % 4096);
             rows + &end + "\n"
         };
-        let old = text(900, "old") + &text(900, "older");
+        let old = text(0..900, "old") + &text(0..900, "older");
         for n in [3, 700, 1900] {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join("s.tsvz");
             fs::write(&p, &old).unwrap();
-            let (at, more, file) = (old.len() as u64, text(n, "new"), p.clone());
+            let new = 900usize.saturating_sub(n)..n.max(900);
+            let more = text(new.clone(), "new");
+            let (at, file) = (old.len() as u64, p.clone());
             let goes_on = move || {
                 let file = OpenOptions::new().write(true).open(file).unwrap();
                 file.write_all_at(more.as_bytes(), at).unwrap();
@@ -3122,7 +3214,7 @@ mod tests {
             let left = rows(&p);
             assert_eq!(left.len(), n.max(900), "{n}");
             for (i, row) in left.iter().enumerate() {
-                let value = if i < n { "new" } else { "older" };
+                let value = if new.contains(&i) { "new" } else { "older" };
                 assert_eq!(row[..], [format!("k{i}"), value.to_string()], "{n}");
             }
         }

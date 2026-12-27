@@ -83,7 +83,9 @@ impl Form {
 
     /// The lines of `text` that set one of [`RULES`].
     fn rules_in(self, text: &[u8]) -> impl Iterator<Item = &[u8]> {
-        let begins = |i: &usize| *i == 0 || text[i - 1] == b'\n';
+        // (a loose file's reader takes no notice of zero bytes before a line)
+        let before = move |i: usize| text[..i].iter().rfind(|b| **b != 0);
+        let begins = move |i: &usize| before(*i).is_none_or(|b| *b == b'\n');
         let starts = memchr::memmem::find_iter(text, b"#_").filter(begins);
         let lines = starts.map(|at| &text[at..end_of_line(text, at)]);
         lines.filter(move |line| {
@@ -193,8 +195,9 @@ pub(crate) struct New {
     /// old content before the rest and is not in the first copy, where line 1 would be a row to a program that is given
     /// it as the header.
     head: usize,
-    /// Of a compressed part: what its first rows are read under, where the content says it.
+    /// Of a compressed part: what its first rows are read under, and whether that changes in it or in what others have appended.
     rules: Vec<u8>,
+    change: bool,
     /// Of a compressed part, the first copy, where that is not what is behind `head`: without the deletions that
     /// [`Form::without_undone`] leaves out.
     first: Vec<u8>,
@@ -208,6 +211,7 @@ impl New {
             bytes: content,
             head: 0,
             rules: Vec::new(),
+            change: false,
             first: Vec::new(),
         };
         if let Some(codec) = form.codec {
@@ -224,15 +228,17 @@ impl New {
             if let (false, Cow::Owned(rest)) = (rules.one, form.without_undone(&content[head..])) {
                 new.first = codec::encode_members(codec, &rest, size)?;
             }
-            if !rules.one && form.rules_in(&content).next().is_some() {
+            if !rules.one {
                 new.rules = rules.said;
+                new.change = form.rules_in(&content).next().is_some();
             }
         }
         Ok(new)
     }
 
-    /// `came` too, which others have appended to the old content: members, or lines.
-    pub(crate) fn add(&mut self, came: &[u8]) {
+    /// `came` too, which others have appended to the old content: members, or lines; `text`: those lines.
+    pub(crate) fn add(&mut self, came: &[u8], text: &[u8]) {
+        self.change |= !self.rules.is_empty() && self.form.rules_in(text).next().is_some();
         self.bytes.extend_from_slice(came);
         if !self.first.is_empty() {
             self.first.extend_from_slice(came);
@@ -282,12 +288,8 @@ impl First {
             first.add(&new.bytes[at..]);
             return Ok(first);
         };
-        if open || !new.rules.is_empty() {
-            let lines = if new.rules.is_empty() {
-                b"\n"
-            } else {
-                &new.rules[..]
-            };
+        if open || new.change {
+            let lines = if new.change { &new.rules[..] } else { b"\n" };
             first.bytes = codec::encode_member(codec, lines)?;
             first.lead = first.bytes.len();
         }
@@ -380,20 +382,29 @@ impl First {
 }
 
 /// Have `file`, which the caller holds locked and which holds `old`, hold `new`, and behind it what a program that takes no
-/// lock (`>>`) appends meanwhile: only a row that comes between the last look at the file's end and the cut is lost.
-/// `touched` is set before a byte of the old content goes, and where a piece of the copy stays behind it: an error before that has
-/// changed nothing.
+/// lock (`>>`) appends meanwhile: only a row that comes between the last look at the file's end and the cut is lost ([`cut`]).
+/// False, with nothing done, beside one that leaves no [`gap`]: the file would not be cut, and be longer by the new content each time.
+///
+/// Whatever fails, the old content is put back, and the error has changed nothing ([`Ends::back`]). `touched` is set where that fails too, or
+/// where the new content is there and only the cut fails: a row that it does not hold can be out of the file then.
 ///
 /// Where there is no room for the content twice it goes over the old one at once, and a kill can leave the part half written;
-/// but not where the file system needs room for that too (`overwrites` is false): that is an error.
+/// but not where `alone` is false, as the rows of a part of several would hide those before it then, nor where the file system is not
+/// known to write over a block where it lies (`overwrites` is false): on a full btrfs that stops half way, and the old content does
+/// not go back either. Those are errors.
 pub(crate) fn over(
     file: &File,
     old: Vec<u8>,
     mut new: New,
+    alone: bool,
     overwrites: bool,
     touched: &mut bool,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let form = new.form;
+    meanwhile("begun");
+    if file.metadata()?.len() > old.len() as u64 && !gap(file, FIRST)? {
+        return Ok(false);
+    }
     // The lines at the front that are there already stay.
     let same = old.iter().zip(&new.bytes).take_while(|(a, b)| a == b);
     let same = same.count();
@@ -402,44 +413,99 @@ pub(crate) fn over(
         Some(_) => 0,
         None => memchr::memrchr(b'\n', &old[..same]).map_or(0, |i| i + 1),
     };
-    let mut end = old.len() as u64; // of what is known of the file
     let page = new.bytes.len() <= old.len() && at / PAGE == old.len().saturating_sub(1) / PAGE;
-    let from = if at == new.bytes.len() {
-        end
-    } else if page && matches!(form.codec, None | Some(Codec::Gzip)) {
-        // (what changes is in one page: it goes in whole; zero bytes behind a member are damage but to gzip)
-        at_once(file, &mut new, at, &mut end, touched)?
-    } else {
-        match twice(file, old, &mut new, at, same, &mut end, touched) {
-            Ok(Some(from)) => from,
-            Ok(None) => return Ok(()),
-            Err(e) if !*touched && no_room(&e, overwrites) => {
-                at_once(file, &mut new, at, &mut end, touched)?
-            }
-            Err(e) => return Err(e),
-        }
+    let mut now = Ends {
+        at: at as u64,
+        stays: old.len() as u64,
+        end: old.len() as u64,
+        old: None,
     };
-    *touched = true;
-    meanwhile("written");
-    cut(file, form, new.bytes.len() as u64, from)
+    let mut cuts = Ok(true);
+    if at < new.bytes.len() {
+        // (what changes is in one page: it goes in whole; zero bytes behind a member are damage but to gzip)
+        let whole = page && matches!(form.codec, None | Some(Codec::Gzip));
+        cuts = match whole {
+            true => at_once(file, &mut new, &mut now),
+            false => twice(file, old, &mut new, same, &mut now),
+        };
+        if let Err(e) = &cuts {
+            *touched = !now.back(file, form);
+            // (past a limit on the file's size the disk can have room)
+            let limited = e.raw_os_error() == Some(libc::EFBIG);
+            let fits = overwrites || limited && room(file, 0, new.bytes.len()).is_ok();
+            if !whole && alone && !*touched && fits && no_room(e) {
+                cuts = at_once(file, &mut new, &mut now);
+                if let Err(e) = &cuts {
+                    *touched = !now.back(file, form);
+                    if *touched {
+                        let why = format!(
+                            "{e}; putting the old content back failed too: the part can be damaged"
+                        );
+                        cuts = Err(io::Error::new(e.kind(), why));
+                    }
+                }
+            }
+        }
+    }
+    if cuts? {
+        *touched = true;
+        meanwhile("written");
+        cut(file, form, new.bytes.len() as u64, now.end)?;
+        synced(file)?;
+    }
+    Ok(true)
 }
 
-/// [`over`] by way of the first copy, and all but the cut: where what is behind the new content ends; None where nothing is to
-/// be cut. `same`: how far the old content is the new one.
+/// What a rewrite knows of the file.
+struct Ends {
+    /// The new content goes over the old one from here on.
+    at: u64,
+    /// Where the old content ends, and what others have appended before the first copy, which the new content has too by then.
+    stays: u64,
+    /// Where all ends that is known of.
+    end: u64,
+    /// What stood between the first two, once the new content begins to go over that.
+    old: Option<Vec<u8>>,
+}
+
+impl Ends {
+    /// Keep the old content, just before it goes. (As the file has it: until then it is there, and takes no memory beside the copy.)
+    fn keep(&mut self, file: &File) -> io::Result<()> {
+        let old = bytes_at(file, self.at, (self.stays - self.at) as usize)?;
+        if (old.len() as u64) < self.stays - self.at {
+            return Err(io::Error::other("another program cut the file"));
+        }
+        self.old = Some(old);
+        Ok(())
+    }
+
+    /// After an error: put the old content back, and cut off again what this process has appended. False where that fails too; a copy that
+    /// is there stays then.
+    fn back(&mut self, file: &File, form: Form) -> bool {
+        let there = self.old.take().is_none_or(|old| {
+            // (it can fail where the old bytes still are: a full disk takes nothing over blocks that a copy shares)
+            let _ = write_at(file, &old, self.at);
+            let now = bytes_at(file, self.at, old.len());
+            now.is_ok_and(|now| now == old) && synced(file).is_ok()
+        });
+        let end = std::mem::replace(&mut self.end, self.stays);
+        there && (end == self.stays || cut(file, form, self.stays, end).is_ok())
+    }
+}
+
+/// [`over`] by way of the first copy, and all but the cut; false where nothing is to be cut. `same`: how far the old content is the new
+/// one.
 fn twice(
     file: &File,
     old: Vec<u8>,
     new: &mut New,
-    at: usize,
     same: usize,
-    end: &mut u64,
-    touched: &mut bool,
-) -> io::Result<Option<u64>> {
-    let form = new.form;
-    room(file, *end, new.bytes.len() - at)?;
-    let mut came = Vec::new();
+    now: &mut Ends,
+) -> io::Result<bool> {
+    let (form, at) = (new.form, now.at as usize);
+    room(file, now.end, new.bytes.len() - at)?;
     let open = match form.codec {
-        Some(codec) => codec::ends_within_line(codec, &old[..], *end)?,
+        Some(codec) => codec::ends_within_line(codec, &old[..], now.end)?,
         None => !old.is_empty() && !old.ends_with(b"\n"),
     };
     if open && form.codec.is_none() {
@@ -450,49 +516,62 @@ fn twice(
             let line = memchr::memrchr(b'\n', &old).map_or(0, |i| i + 1);
             write_at(file, &vec![b'\n'; old.len() - line], line as u64)?;
         } else {
-            append(file, end, &mut [IoSlice::new(b"\n")], &mut came)?;
+            let mut came = Vec::new();
+            let put = append(file, &mut now.end, &mut [IoSlice::new(b"\n")], &mut came);
+            new.bytes.extend_from_slice(&came);
+            now.stays = now.end;
+            put?;
         }
         synced(file)?;
     }
     drop(old);
-    new.bytes.extend_from_slice(&came);
-    let mut first = First::of(new, at, *end, open)?;
+    let mut first = First::of(new, at, now.end, open)?;
     // Rows that come before the copy has its place are in it too. Where one came just before that place was made it stands in
-    // front, and the copy goes to another place behind: the first one stays empty, and is cut in the end.
-    let (began, start) = loop {
-        came = behind(file, *end)?;
-        *end += came.len() as u64;
+    // front, and the copy goes to another place behind: the first one stays empty, and is cut in the end. (Of a line whose end
+    // is still to come no piece goes into the copy: it could be a key that is there.)
+    let mut late = Vec::new();
+    let start = loop {
+        let mut came = behind(file, now.end)?;
+        now.end += came.len() as u64;
+        let mut put = Ok(());
         if came.is_empty() {
-            let began = *end;
-            let (mut place, start) = first.place(began, new.bytes.len() as u64);
+            let (mut place, start) = first.place(now.end, new.bytes.len() as u64);
             let len = place.iter().map(|slice| slice.len()).sum();
             meanwhile("looked");
-            let put = room(file, *end, len);
-            let put = put.and_then(|()| append(file, end, &mut place, &mut came));
-            if let Err(e) = put {
-                if came.is_empty() && ends_at(file, *end) && set_len(file, began).is_ok() {
-                    *end = began;
-                }
-                new.bytes.extend_from_slice(&came);
-                return Err(e);
-            }
+            room(file, now.end, len)?;
+            put = append(file, &mut now.end, &mut place, &mut came);
             if came.is_empty() {
-                break (began, start);
+                put?;
+                break start;
             }
         }
         new.bytes.extend_from_slice(&came);
-        first.add(&came);
+        now.stays = now.end;
+        put?;
+        late.extend_from_slice(&came);
+        let whole = match form.codec {
+            Some(_) => late.len(),
+            None => memchr::memrchr(b'\n', &late).map_or(0, |i| i + 1),
+        };
+        first.add(&late[..whole]);
+        late.drain(..whole);
     };
     let (copy, lead) = (first.bytes, first.lead);
-    let filled = fill(file, start + lead as u64, &copy[lead..]);
-    if let Err(e) = filled.and_then(|()| synced(file)) {
-        *touched = !(ends_at(file, *end) && set_len(file, began).is_ok());
-        *end = began;
-        return Err(e);
-    }
+    fill(file, start + lead as u64, &copy[lead..])?;
+    synced(file)?;
     meanwhile("copied");
-    *touched = true;
+    // (of the copy one page is enough to know it by, and the check of each other: the old content takes its place in the memory)
     let stop = new.bytes.len() as u64;
+    let mark = now.stays.max(stop + form.tail(&new.bytes).len() as u64);
+    let mut there = vec![form.blank(); start.saturating_sub(mark) as usize];
+    let more = copy.get(mark.saturating_sub(start) as usize..);
+    there.extend(more.unwrap_or_default().iter().take(PAGE));
+    let pages: Vec<(usize, u32)> = copy
+        .chunks(PAGE)
+        .map(|page| (page.len(), crc32fast::hash(page)))
+        .collect();
+    drop(copy);
+    now.keep(file)?;
     if new.head > 0 && stop > PAGE as u64 {
         if same < new.head {
             write_at(file, &new.bytes[..new.head], 0)?;
@@ -506,26 +585,18 @@ fn twice(
     // A program that writes at places of its own (`cp` over the file) goes on where it was, at the old end. Where it has done so
     // meanwhile nothing is cut, and the copy goes, from its end on, as far as it is still there: its rows are older than
     // those that this program writes.
-    let mark = began.max(stop + form.tail(&new.bytes).len() as u64);
-    let mut there = vec![form.blank(); start.saturating_sub(mark) as usize];
-    there.extend(
-        copy.iter()
-            .skip(mark.saturating_sub(start) as usize)
-            .take(PAGE),
-    );
     if bytes_at(file, mark, there.len())? == there {
-        return Ok(Some(*end));
+        return Ok(true);
     }
-    for page in (0..copy.len()).step_by(PAGE).rev() {
-        let bytes = &copy[page..copy.len().min(page + PAGE)];
-        let at = start + page as u64;
-        if at < mark || bytes_at(file, at, bytes.len())? != bytes {
+    for (n, (len, sum)) in pages.into_iter().enumerate().rev() {
+        let at = start + (n * PAGE) as u64;
+        if at < mark || crc32fast::hash(&bytes_at(file, at, len)?) != sum {
             break;
         }
-        write_at(file, &vec![form.blank(); bytes.len()], at)?;
+        write_at(file, &vec![form.blank(); len], at)?;
     }
     synced(file)?;
-    Ok(None)
+    Ok(false)
 }
 
 /// Write `text` from `at` on over what `file` holds there: what hides it first, then the text over that. The line that sets a
@@ -557,59 +628,105 @@ fn lay(file: &File, form: Form, text: &[u8], at: usize) -> io::Result<()> {
 }
 
 /// [`over`] without a copy, and without the cut: in one write, with blanks in the place of what the old content is longer (as far
-/// as a limit on the file's size lets this process write: others can have made it longer). All the room that it needs is taken
-/// first, so that it is not left half written: an error before that has changed nothing.
-fn at_once(
-    file: &File,
-    new: &mut New,
-    at: usize,
-    end: &mut u64,
-    touched: &mut bool,
-) -> io::Result<u64> {
-    let longer = new.bytes.len() as u64 > *end;
+/// as a limit on the file's size lets this process write: others can have made it longer).
+fn at_once(file: &File, new: &mut New, now: &mut Ends) -> io::Result<bool> {
+    let longer = new.bytes.len() as u64 > now.end;
     if longer {
-        let came = behind(file, *end)?;
+        let came = behind(file, now.end)?;
         new.bytes.extend_from_slice(&came);
-        *end += came.len() as u64;
+        now.end += came.len() as u64;
+        now.stays = now.end;
     }
-    let limit = limit();
-    if new.bytes.len() as u64 > limit {
+    let (at, stop, until, limit) = (
+        now.at as usize,
+        new.bytes.len(),
+        now.end as usize,
+        usize::try_from(limit()).unwrap_or(usize::MAX),
+    );
+    if stop > limit {
         return Err(io::Error::from_raw_os_error(libc::EFBIG));
     }
-    unshare(file, at as u64, *end)?;
     if longer {
-        if let Err(e) = write_at(file, &new.bytes[*end as usize..], *end) {
-            let _ = set_len(file, *end);
-            return Err(e);
-        }
+        // (first: there may be no room for it)
+        now.end = stop as u64;
+        write_at(file, &new.bytes[until..], until as u64)?;
     }
-    *touched = true;
-    let mut text = new.bytes[at..].to_vec();
-    text.resize((*end).min(limit) as usize - at, new.form.blank());
-    write_at(file, &text, at as u64)?;
+    now.keep(file)?;
+    let mut text = new.bytes[at..stop.min(until)].to_vec();
+    text.resize(until.min(limit) - at, new.form.blank());
+    write_at(file, &text, now.at)?;
     synced(file)?;
-    Ok((*end).max(new.bytes.len() as u64))
+    Ok(true)
 }
 
-/// Cut `file` to its first `stop` bytes, once what has come behind `from` is moved up behind them, until it has stopped growing.
+/// How many looks at a file's length in a row see no change where the program that appends to it leaves a gap: some 30 µs, ten times
+/// as long as the last look and the cut take. And how many say that nothing comes any more: some 1 ms.
+const GAP: usize = 64;
+const QUIET: usize = 2048;
+
+/// How often such a gap is looked for before anything is written, and before the cut, which other writers wait for: 0.1 s at most.
+const FIRST: usize = 32;
+const LAST: usize = 4096;
+
+/// Whether the program that appends to `file` leaves gaps between its rows, looked for so many `times`. It is right behind a row then,
+/// the best moment for the cut, as the next is a gap away; or none has come for a while.
+fn gap(file: &File, times: usize) -> io::Result<bool> {
+    for _ in 0..times {
+        let (size, mut looks) = (file.metadata()?.len(), 0);
+        meanwhile("waits");
+        while file.metadata()?.len() == size {
+            looks += 1;
+            if looks == QUIET {
+                return Ok(true);
+            }
+        }
+        if looks >= GAP {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Cut `file` to its first `stop` bytes, once what has come behind `from` is moved up behind them, until it has stopped growing. Beside
+/// a program that leaves no [`gap`] it is not cut, as that would take rows: what is between the two is passed over then, until the next
+/// rewrite.
 fn cut(file: &File, form: Form, mut stop: u64, mut from: u64) -> io::Result<()> {
-    if stop < from {
-        // (a byte as it is: an append that has waited for a write goes before this one)
-        write_at(file, &bytes_at(file, 0, 1)?, 0)?;
-        loop {
-            let mut came = behind(file, from)?;
-            let n = came.len() as u64;
-            if n == 0 {
+    let len = file.metadata()?.len();
+    // (no longer where another program has cut it)
+    if stop < from.min(len) {
+        if len > from && !gap(file, LAST)? {
+            let mut hides = vec![form.blank()];
+            hides.extend(form.hidden((from - stop) as usize - 1, b'#'));
+            hides.pop();
+            hides.push(form.blank());
+            return write_at(file, &hides, stop);
+        }
+        // (where there was something to move up, which can take a while, the cut comes behind the next that comes)
+        for again in [true, false] {
+            let moved = from;
+            loop {
+                // (a byte as it is: an append that has waited for the write before goes before this one)
+                let _ = bytes_at(file, 0, 1).and_then(|byte| write_at(file, &byte, 0));
+                let mut came = behind(file, from)?;
+                let n = came.len() as u64;
+                if n == 0 {
+                    break;
+                }
+                let tail = form.tail(&came);
+                came.extend_from_slice(tail);
+                write_at(file, &came, stop)?;
+                (stop, from) = (stop + n, from + n);
+            }
+            if from == moved {
                 break;
             }
-            let tail = form.tail(&came);
-            came.extend_from_slice(tail);
-            write_at(file, &came, stop)?;
-            (stop, from) = (stop + n, from + n);
+            if again {
+                gap(file, FIRST)?;
+            }
         }
         set_len(file, stop)?;
     }
-    synced(file)
+    Ok(())
 }
 
 /// Write `text` at `at`, its last page first.
@@ -685,10 +802,6 @@ fn bytes_at(file: &File, at: u64, len: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn ends_at(file: &File, end: u64) -> bool {
-    file.metadata().is_ok_and(|now| now.len() == end)
-}
-
 fn write_at(file: &File, bytes: &[u8], at: u64) -> io::Result<()> {
     #[cfg(test)]
     tests::made(tests::Made::Wrote(at, bytes.to_vec()));
@@ -735,31 +848,12 @@ fn limit() -> u64 {
     if asked == 0 { limit } else { u64::MAX }
 }
 
-/// Have the blocks of `file` between `at` and `end` be its own, so that what goes over them takes no more room: those that a copy
-/// shares (`cp` on XFS makes such ones) are copied as they are written. An error where there is no room for that.
-#[cfg(target_os = "linux")]
-fn unshare(file: &File, at: u64, end: u64) -> io::Result<()> {
-    let (at, len) = (at as libc::off_t, (end - at) as libc::off_t);
-    // SAFETY: fallocate only uses the descriptor and the range.
-    let done = unsafe { libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_UNSHARE_RANGE, at, len) };
-    match io::Error::last_os_error() {
-        e if done != 0 && no_room(&e, true) => Err(e),
-        _ => Ok(()), // (most file systems share none, and say that they do not know the question)
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn unshare(_file: &File, _at: u64, _end: u64) -> io::Result<()> {
-    Ok(())
-}
-
-/// Whether `e` says that there is no room for a second copy, where the content can go over the old one at once.
-fn no_room(e: &io::Error, overwrites: bool) -> bool {
-    match e.raw_os_error() {
-        Some(libc::EFBIG) => true,
-        Some(libc::ENOSPC | libc::EDQUOT) => overwrites,
-        _ => false,
-    }
+/// Whether `e` says that there is no room for a second copy.
+fn no_room(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EFBIG | libc::ENOSPC | libc::EDQUOT)
+    )
 }
 
 #[cfg(test)]
@@ -937,6 +1031,7 @@ pub(crate) mod tests {
     fn cut_everywhere(p: &Path, part: &Path, begun: &[u8], act: impl FnOnce(), what: &str) {
         let before = read(p, part, begun);
         let made = recorded(act);
+        assert!(!made.is_empty(), "{what}");
         let new = std::fs::read(part).unwrap();
         let done = read(p, part, &new);
         // A key reads as it did or as it is to; one that did not, or is not to, may be missing.
@@ -1002,6 +1097,11 @@ pub(crate) mod tests {
                 ("an open last line", plain.clone() + open(&name)),
                 ("long rows", long.clone()),
                 ("growing", "a\t1\n".into()),
+                // (where the new content ends the old one is in the middle of a row)
+                (
+                    "one page",
+                    "a\t1\n".repeat(7) + "c\ta long value\tw\na\t3\nb\t4\n",
+                ),
             ] {
                 for apart in [false, true] {
                     let dir = tempfile::tempdir().unwrap();
@@ -1052,6 +1152,80 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_rule_that_is_set_between_the_read_and_the_lock_changes_no_row_before_it() {
+        let rows: String = (0..900).map(|i| format!("k{i}\t{}\n", i * 7)).collect();
+        let old = rows.replace('\t', "\tv") + &rows;
+        for name in names("s.tsvz") {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(&name);
+            let rule = "#_defaults_#\tx\ty\n";
+            let set = held(&name, rule, false);
+            let begun = [held(&name, &old, false), set.clone()].concat();
+            let act = || {
+                let mut new = strict(&name, &format!("#_version_#\t1\n{rows}"));
+                new.add(&set, rule.as_bytes());
+                assert!(over(&opened(&p), begun.clone(), new, true, true, &mut false).unwrap());
+            };
+            cut_everywhere(&p, &p, &begun, act, &name);
+        }
+    }
+
+    #[test]
+    fn a_piece_of_a_line_whose_rest_is_still_to_come_does_not_go_into_the_copy() {
+        // `k1` is a key that is there, and alone on a line its deletion: a kill would have left it so.
+        let rows: String = (0..900).map(|i| format!("k{i}\t{}\n", i * 7)).collect();
+        let old = rows.replace('\t', "\tv") + &rows;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        std::fs::write(&p, old.clone() + "k1").unwrap();
+        let (file, other) = (p.clone(), dir.path().join("then.tsvz"));
+        let then = other.clone();
+        crate::write::another_program(move |at| {
+            if at == "copied" {
+                std::fs::copy(&file, &then).unwrap();
+            }
+        });
+        let new = strict("s.tsvz", &rows);
+        assert!(over(&opened(&p), old.into(), new, true, true, &mut false).unwrap());
+        for p in [p, other] {
+            let read = read(&p, &p, &std::fs::read(&p).unwrap());
+            assert_eq!(read.len(), 900, "{p:?}");
+            assert_eq!(read["k1"], ["7"], "{p:?}");
+        }
+    }
+
+    /// `text` as a rewrite gives it to the store's part `name`.
+    fn strict(name: &str, text: &str) -> New {
+        let form = Form {
+            codec: crate::name::split_codec(name).1,
+            strict: true,
+            delimiter: b'\t',
+        };
+        New::of(text.into(), form, usize::MAX).unwrap()
+    }
+
+    fn opened(p: &Path) -> File {
+        let mut file = File::options();
+        file.read(true).write(true).open(p).unwrap()
+    }
+
+    #[test]
+    fn a_row_appended_before_a_longer_content_goes_over_the_old_one_at_once_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        std::fs::write(&p, "a\t1\nb\t3\n").unwrap();
+        let mut new = strict("s.tsvz", "a\t2\nc\t4\n");
+        let mut now = Ends {
+            at: 0,
+            stays: 4,
+            end: 4,
+            old: None,
+        };
+        at_once(&opened(&p), &mut new, &mut now).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"a\t2\nc\t4\nb\t3\n");
+    }
+
+    #[test]
     fn a_loose_file_says_every_row_where_its_rewrite_is_cut() {
         let plain = set_again(60, 350, "", "");
         let late = set_again(60, 350, "\t", "#_defaults_#\tD\tQ\n");
@@ -1071,6 +1245,7 @@ pub(crate) mod tests {
                 ("defaults first", format!("#_defaults_#\t\tQ\n{late}")),
                 ("narrower defaults", format!("id\tv\tw\n{narrow}")),
                 ("an open last line", plain.clone() + open(&name)),
+                ("one page", "a\t1\nb\t2\na\t3\nb\t4\nc\t5\nc\nb\t\n".into()),
             ] {
                 for apart in [false, true] {
                     let dir = tempfile::tempdir().unwrap();
