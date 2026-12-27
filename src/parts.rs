@@ -515,7 +515,7 @@ fn kept(_fs: &libc::statfs) -> bool {
 
 /// The file systems that write each block anew, or may do so out of sight, at a server; by the number that statfs(2) gives. A write over
 /// old content needs room there as well: on a full disk it stops half way, and the old content cannot be put back either. On every other
-/// one it goes over the blocks that are there. (Both tools are to have this one list.)
+/// one it goes over the blocks that are there. TSVZ.py has the same list, by the names of the mounts (`_WRITES_ANEW`): change both.
 #[cfg(target_os = "linux")]
 const WRITES_ANEW: &[u32] = &[
     0x9123_683E, // btrfs
@@ -532,7 +532,7 @@ const WRITES_ANEW: &[u32] = &[
     0x6B41_4653, // AFS: the kernel's
     0x0102_1997, // 9p
 ];
-/// Every FUSE file system has one number. The type of its mount tells the two of a network that a site is likely to have.
+/// Every FUSE file system has one number; the type of its mount tells those of a network.
 #[cfg(target_os = "linux")]
 const FUSE: u32 = 0x6573_5546;
 #[cfg(target_os = "linux")]
@@ -547,13 +547,28 @@ pub(crate) fn overwrites(file: &std::fs::File) -> bool {
     let asked = unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } == 0;
     let anew = |mounts: String| {
         let dev = file.metadata().map_or(0, |meta| meta.dev());
-        mount_type(&mounts, dev).is_some_and(|name| FUSE_ANEW.contains(&name))
+        match mount_type(&mounts, dev) {
+            Some("fuse.mergerfs") => branch(file).is_some_and(|kept| !overwrites(&kept)),
+            name => name.is_some_and(|name| FUSE_ANEW.contains(&name)),
+        }
     };
     !(asked
         && match fs.f_type as u32 {
             FUSE => std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(anew),
             number => WRITES_ANEW.contains(&number),
         })
+}
+
+/// The file that mergerfs, which joins several file systems, keeps `file` in on one of them, as it says itself.
+#[cfg(target_os = "linux")]
+fn branch(file: &std::fs::File) -> Option<std::fs::File> {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStringExt};
+    let (name, mut path) = (c"user.mergerfs.fullpath", vec![0; libc::PATH_MAX as usize]);
+    let (at, size) = (path.as_mut_ptr().cast(), path.len());
+    // SAFETY: fgetxattr reads the NUL-terminated name, and writes at most the `size` bytes that `path` has.
+    let len = unsafe { libc::fgetxattr(file.as_raw_fd(), name.as_ptr(), at, size) };
+    path.truncate(usize::try_from(len).ok()?);
+    std::fs::File::open(std::ffi::OsString::from_vec(path)).ok()
 }
 
 /// APFS writes each block anew; of others nothing is known.

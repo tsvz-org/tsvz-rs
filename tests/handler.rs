@@ -1460,7 +1460,8 @@ fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
 }
 
 /// A shim for `LD_PRELOAD`: of the writes and syncs of a rewrite the one numbered `SHIM_BAD` fails with `SHIM_ERRNO`, and with
-/// `SHIM_MORE` each one behind it. The file system says that it is ext4, or the one that `SHIM_FS` numbers (`SHIM_MOUNTS`: a list of mounts), and with `SHIM_PAGES`
+/// `SHIM_MORE` each one behind it. The file system says that it is ext4, or the one that `SHIM_FS` numbers (`SHIM_MOUNTS`: a list of mounts; `SHIM_BRANCH`: the file that mergerfs
+/// keeps it in, on the one that `SHIM_UNDER` numbers), and with `SHIM_PAGES`
 /// that no block is free: then nothing goes into the file behind so many pages, as on a full disk where a copy shares its blocks
 /// (`cp` on XFS makes such ones). With `SHIM_ROW` another program appends that just before the place of the first copy, of which only a
 /// piece goes in then. With `SHIM_ROOT` only the blocks are free that are kept back for root, which the command runs as where that is 1.
@@ -1505,9 +1506,16 @@ ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) {
 int fsync(int fd) { return bad() ? -1 : 0; }
 int fstatfs(int fd, struct statfs *s) {
 	int (*real)(int, struct statfs *) = dlsym(RTLD_NEXT, "fstatfs"), r = real(fd, s);
-	struct stat file;
+	struct stat file, branch;
 	if (!r && !fstat(fd, &file) && S_ISREG(file.st_mode)) s->f_type = set("SHIM_FS") < 0 ? 0xEF53 : set("SHIM_FS");
+	if (!r && getenv("SHIM_BRANCH") && !stat(getenv("SHIM_BRANCH"), &branch) && branch.st_ino == file.st_ino) s->f_type = set("SHIM_UNDER");
 	return r;
+}
+ssize_t fgetxattr(int fd, const char *name, void *to, size_t size) {
+	char *branch = getenv("SHIM_BRANCH");
+	if (!branch || strcmp(name, "user.mergerfs.fullpath") || strlen(branch) > size) { errno = ENODATA; return -1; }
+	memcpy(to, branch, strlen(branch));
+	return strlen(branch);
 }
 int open64(const char *p, int flags, ...) {
 	int (*real)(const char *, int, ...) = dlsym(RTLD_NEXT, "open64");
@@ -1658,8 +1666,16 @@ fn without_room_nothing_is_written_over_where_the_old_bytes_may_not_go_back() {
     let so = shim(tools.path(), BAD_WRITE);
     let rows: String = (0..3000).map(|i| format!("k{}\t{i}\n", i % 1000)).collect();
     let jobs: String = (0..1500).map(|i| format!("job{i}\n")).collect();
-    // `args` on `begun` where the file system has the number `fs_`, and the mount the type `mount`, and is full or not; whether it goes through.
-    let run = |sh: &str, args: &[&str], begun: &str, fs_: u32, mount: &str, full: bool| {
+    let branch = tools.path().join("branch");
+    fs::write(&branch, "").unwrap();
+    // `args` on `begun` where the file system has the number `fs_`, and the mount this type, and the file below it that number, if any; full or
+    // not. Whether it goes through.
+    let run = |sh: &str,
+               args: &[&str],
+               begun: &str,
+               fs_: u32,
+               (mount, under): (&str, u32),
+               full: bool| {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(args[1]);
         fs::write(&file, begun).unwrap();
@@ -1675,6 +1691,10 @@ fn without_room_nothing_is_written_over_where_the_old_bytes_may_not_go_back() {
         run.arg(env!("CARGO_BIN_EXE_tsvz")).args(args);
         run.env("LD_PRELOAD", &so).env("SHIM_FS", fs_.to_string());
         run.env("SHIM_MOUNTS", &mounts);
+        if under > 0 {
+            run.env("SHIM_BRANCH", &branch)
+                .env("SHIM_UNDER", under.to_string());
+        }
         if full {
             run.env("SHIM_PAGES", "9999");
         }
@@ -1688,15 +1708,15 @@ fn without_room_nothing_is_written_over_where_the_old_bytes_may_not_go_back() {
         assert_eq!(out.status.code(), Some(i32::from(same)), "{what}");
         !same
     };
-    let (btrfs, ext4, fuse) = (0x9123_683E, 0xEF53, 0x6573_5546);
+    let (btrfs, ext4, fuse, none) = (0x9123_683E, 0xEF53, 0x6573_5546, ("", 0));
     let (plain, scrub) = ("exec \"$@\"", &["scrub", "s.tsvz"]);
     // (some shells count blocks of 512 bytes: 20 or 40 KiB, for a content of 10 behind an old one of 32)
     let limit = "ulimit -f 40; exec \"$@\"";
-    assert!(!run(limit, scrub, &rows, btrfs, "", true));
-    assert!(run(limit, scrub, &rows, btrfs, "", false));
+    assert!(!run(limit, scrub, &rows, btrfs, none, true));
+    assert!(run(limit, scrub, &rows, btrfs, none, false));
     let pop = &["popitem", "jobs.tsv", "first"];
-    assert!(!run(plain, pop, &jobs, btrfs, "", true));
-    assert!(run(plain, pop, &jobs, ext4, "", true));
+    assert!(!run(plain, pop, &jobs, btrfs, none, true));
+    assert!(run(plain, pop, &jobs, ext4, none, true));
     // btrfs, ZFS, bcachefs, NFS, SMB 1 and later, Lustre, GPFS, BeeGFS, Ceph, AFS (two), 9p
     for fs_ in [
         btrfs,
@@ -1713,19 +1733,23 @@ fn without_room_nothing_is_written_over_where_the_old_bytes_may_not_go_back() {
         0x6B41_4653,
         0x0102_1997,
     ] {
-        assert!(!run(plain, scrub, &rows, fs_, "", true), "{fs_:x}");
+        assert!(!run(plain, scrub, &rows, fs_, none, true), "{fs_:x}");
     }
     // ext4, XFS, tmpfs, overlayfs, and one that nobody knows
     for fs_ in [ext4, 0x5846_5342, 0x0102_1994, 0x794C_7630, 0x1234_5678] {
-        assert!(run(plain, scrub, &rows, fs_, "", true), "{fs_:x}");
+        assert!(run(plain, scrub, &rows, fs_, none, true), "{fs_:x}");
     }
-    for (mount, over) in [
-        ("fuse.mergerfs", true),
-        ("fuseblk", true),
-        ("fuse.sshfs", false),
-        ("fuse.glusterfs", false),
+    // (mergerfs says where it keeps the file; one that does not is written over)
+    for (mount, under, over) in [
+        ("fuse.mergerfs", 0, true),
+        ("fuse.mergerfs", ext4, true),
+        ("fuse.mergerfs", btrfs, false),
+        ("fuseblk", btrfs, true),
+        ("fuse.sshfs", 0, false),
+        ("fuse.glusterfs", 0, false),
     ] {
-        assert_eq!(run(plain, scrub, &rows, fuse, mount, true), over, "{mount}");
+        let done = run(plain, scrub, &rows, fuse, (mount, under), true);
+        assert_eq!(done, over, "{mount} {under:x}");
     }
 }
 
