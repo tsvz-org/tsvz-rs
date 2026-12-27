@@ -1709,10 +1709,11 @@ const HANG_AT_AN_OPEN: &str = r#"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-static void hang(const char *path) {
+static void hang(const char *path, int flags) {
     const char *end = getenv("HANG_AT");
     size_t n = strlen(path), e = end ? strlen(end) : 0;
     const char *mark = getenv("HANG_MARK");
+    if (getenv("HANG_WRITE") && (flags & O_ACCMODE) == O_RDONLY) return;
     if (mark && e && n >= e && strcmp(path + n - e, end) == 0) {
         close(creat(mark, 0600));
         for (;;) pause();
@@ -1722,7 +1723,7 @@ static void hang(const char *path) {
     static int (*real)(const char *, int, ...); \
     if (!real) real = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, #name); \
     va_list ap; va_start(ap, flags); int mode = va_arg(ap, int); va_end(ap); \
-    hang(path); \
+    hang(path, flags); \
     return real(path, flags, mode); \
 }
 HOOK(open)
@@ -1736,13 +1737,14 @@ fn a_serve_that_has_not_begun_to_serve_ends_on_a_signal() {
     // first access to it hangs ends on SIGTERM (0.2.2's second fix round blocked them in the command line, and
     // the whole suite passed). Nor while it reads its store, which took seconds for a large one, in which a Ctrl-C
     // did nothing: it is read before. std opens files through glibc's `open64`.
-    for at in [".serve", "s.tsvz"] {
-        ends_on_a_signal_while_it_hangs(at);
+    // At `.serve`: at the look at the pointer file, and at the first open to write it, which is the take of it.
+    for (at, write) in [(".serve", false), (".serve", true), ("s.tsvz", false)] {
+        ends_on_a_signal_while_it_hangs(at, write);
     }
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn ends_on_a_signal_while_it_hangs(at: &str) {
+fn ends_on_a_signal_while_it_hangs(at: &str, write: bool) {
     use std::os::unix::process::ExitStatusExt;
     let dir = tempfile::tempdir().unwrap();
     let so = shim(dir.path(), HANG_AT_AN_OPEN);
@@ -1755,6 +1757,7 @@ fn ends_on_a_signal_while_it_hangs(at: &str) {
         .env("LD_PRELOAD", &so)
         .env("HANG_MARK", &mark)
         .env("HANG_AT", at)
+        .envs(write.then_some(("HANG_WRITE", "1")))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(fs::File::create(&stderr).unwrap())
