@@ -273,7 +273,8 @@ fn socket_of(store: &Path) -> PathBuf {
 #[test]
 fn a_socket_goes_to_the_temporary_directory_or_to_tmp() {
     // Under `$XDG_RUNTIME_DIR`, where 0.2.13 made it, it went as its user's last session ended.
-    let dir = tempfile::tempdir().unwrap();
+    // (a short path: the socket in it has to be short enough, whatever `$TMPDIR` the tests run with)
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let s = store(dir.path(), "k\tv\n");
     let run = dir.path().join("run");
     let deep = dir.path().join("d".repeat(120));
@@ -299,19 +300,29 @@ fn a_socket_goes_to_the_temporary_directory_or_to_tmp() {
 
 #[test]
 fn a_serve_that_cannot_make_its_socket_leaves_nothing_behind() {
-    // SAFETY: geteuid only reads the process's user id.
-    if unsafe { libc::geteuid() } == 0 {
-        eprintln!("skipped: root gives a file to any group");
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let s = store(dir.path(), "k\tv\n");
     let tmp = dir.path().join("tmp");
     fs::create_dir(&tmp).unwrap();
-    // A group that this user is not in (it ends, should it serve).
-    let args = ["--x-idle-timeout", "5", "serve", "s.tsvz", "--x-group", "0"];
+    // No file of this process may hold a byte, so that the pointer file is not written once the socket is bound (it
+    // ends, should it serve).
+    let args = ["--x-idle-timeout", "5", "serve", "s.tsvz"];
     let mut serve = tsvz();
     serve.current_dir(dir.path()).env("TMPDIR", &tmp).args(args);
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        serve.pre_exec(|| {
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            match libc::setrlimit(libc::RLIMIT_FSIZE, &none) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
     let out = serve.output().unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     assert!(!text(&out.stderr).is_empty());
