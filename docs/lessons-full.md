@@ -839,3 +839,12 @@ entries go last, in the same commit as the change:
 - Why we had to change: the signals were blocked before the store was read, and looked at after it: Ctrl-C did nothing for as long as that took.
 - Original design was wrong because: the pointer file came first, so an end in the middle had something to remove, and had to be held back.
 - Lesson: do the long part of a start before the first thing that a stop would have to undo.
+
+## 2026-12-27 What a scrub writes takes the list that all its parts share
+- Changed: a part that a `scrub` writes from several parts has their access control list where all have the same one, and the same group; else it
+  is its owner's alone, with a warning. The copy of a damaged part is its owner's alone, whatever the part's mode, as TSVZ.py's since 5.31.
+- Why we had to change: a scrub went by modes, owners and groups, which do not say who may read a file that has a list.
+- Not taken: a list worked out from lists that differ (the least that each user and group may do in every part): the groups of each user named there
+  would have to be known, and a mistake in it shows to nobody.
+- Lesson: who may read a thing made of several is said by what they have in common; where that cannot be told, leave it to its owner and say so,
+  rather than work out a rule of your own.

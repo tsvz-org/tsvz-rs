@@ -66,3 +66,4 @@ Claude Code read returns, measured 2026-11-15), ask the user.
 - **2026-12-27 A write asks what its close would answer**: ask for the last answer that a write can get while you can still undo the write.
 - **2026-12-27 A stop waits for what was taken and takes nothing more**: when a server stops, draw the line at what it has begun, not at a time: what is begun is done and answered, and what comes later is ended before it is begun; each case between the two costs a state of its own.
 - **2026-12-27 A start that can be stopped has nothing to clean up yet**: do the long part of a start before the first thing that a stop would have to undo.
+- **2026-12-27 What a scrub writes takes the list that all its parts share**: who may read a thing made of several is said by what they have in common; where that cannot be told, leave it to its owner and say so, rather than work out a rule of your own.

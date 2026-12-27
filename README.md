@@ -176,6 +176,14 @@ after upgrading.
 - On a full or over-quota NFS share a write whose refusal comes as the file is closed fails; it was answered with exit 0.
 - A write says once where the rows go to a part whose number looks like a backup's (`cp s.tsvz s.tsvz.1`): such a copy is
   a part of the store and takes every later row. Name copies `s.tsvz.bak`.
+- **A `scrub` of several parts goes by their access control lists** (`setfacl`, on Linux): the part it writes has the one that
+  all of them share. Where they differ, or only some have one, it is its owner's alone now, with a warning: set its list for
+  whoever is to read the store.
+- The `.damaged-<time>` copy of a part is its owner's alone (mode 0600), as TSVZ.py's: a job that collects them runs as
+  that user, or as root.
+- `popitem first` through `tsvz serve` no longer slows as a long queue is taken; `has` reads as little as `get`;
+  `producer | tsvz set STORE -` asks for the server only once its input has ended; `parts` and `verify` print whole paths on a
+  terminal that says it has no columns.
 
 ## Upgrading to 0.2.13 from 0.2.12
 

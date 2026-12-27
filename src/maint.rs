@@ -329,8 +329,8 @@ fn rewrite(
             }
             overwrite(path, file, raw, &old, recovery)
         })();
-        if let (Some(mode), true) = (narrowed, holds_old(&written)) {
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
+        if let (Some(was), true) = (&narrowed, holds_old(&written)) {
+            put_back_opening(file, was);
         }
         if let (Some(copy), false) = (recovery, written.as_ref().is_err_and(is_damaged)) {
             let _ = std::fs::remove_file(copy);
@@ -540,21 +540,12 @@ fn local_timestamp() -> String {
     )
 }
 
-/// Give a new copy the owner and group of the part `part` describes, as TSVZ.py's
-/// `_matchOwner` does. Where that is not allowed, a copy left in another group loses its group
-/// bits, so no one reads it who could not read the part.
-fn match_owner(copy: &File, part: &std::fs::Metadata) -> io::Result<()> {
+/// Give a new file, which its owner alone may open yet, the owner and group of the part `part` describes, or its group
+/// alone, where that is allowed.
+fn match_owner(copy: &File, part: &std::fs::Metadata) {
     use std::os::unix::fs::{MetadataExt, fchown};
     let gid = Some(part.gid());
-    if fchown(copy, Some(part.uid()), gid).is_ok() || fchown(copy, None, gid).is_ok() {
-        return Ok(());
-    }
-    let created = copy.metadata()?;
-    if created.gid() != part.gid() {
-        // What the umask left, without the group bits.
-        copy.set_permissions(std::fs::Permissions::from_mode(created.mode() & 0o7707))?;
-    }
-    Ok(())
+    let _ = fchown(copy, Some(part.uid()), gid).or_else(|_| fchown(copy, None, gid));
 }
 
 /// Copy a damaged part's bytes to `<part>.damaged-<local time>` (`.1`, `.2`, … when taken) and
@@ -597,12 +588,7 @@ fn copy_damaged(
     part: &std::fs::Metadata,
     bytes: &mut dyn Read,
 ) -> Result<PathBuf, Error> {
-    // The copy is readable by whoever could read the part, and writable by its owner only when
-    // the part is: its read bits and owner write bit (`mode & 0o644`), never its setuid, setgid,
-    // sticky or execute bits, nor write access for others (the umask still applies on top).
-    // Where the part has an access control list, the copy is its owner's alone.
-    let bits = listed_group(path).map_or(0o644, |_| 0o600);
-    let mode = part.permissions().mode() & bits;
+    // Its owner's alone, as TSVZ.py's: the store's owner, where this user is it or may give the copy away.
     let first = PathBuf::from(format!("{}.damaged-{}", path.display(), local_timestamp()));
     let mut target = first.clone();
     let mut n = 0;
@@ -610,7 +596,7 @@ fn copy_damaged(
         match OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(mode)
+            .mode(0o600)
             .open(&target)
         {
             Ok(f) => break f,
@@ -621,9 +607,8 @@ fn copy_damaged(
             Err(e) => return Err(Error::io(&target, e)),
         }
     };
-    let copied = match_owner(&copy, part)
-        .and_then(|()| io::copy(bytes, &mut copy))
-        .and_then(|_| sync(&copy, File::sync_all));
+    match_owner(&copy, part);
+    let copied = io::copy(bytes, &mut copy).and_then(|_| sync(&copy, File::sync_all));
     if let Err(e) = copied {
         let _ = std::fs::remove_file(&target);
         return Err(Error::io(&target, e));
@@ -1129,6 +1114,12 @@ fn attempt(
     let recovered = damaged_before || s.lossy().is_some();
     drop(s);
     let rows_of = if multi { prefix } else { &[] };
+    let closed = multi && {
+        use std::os::unix::fs::MetadataExt;
+        let metas = read!(metas(prefix), Step::Again);
+        let own = metas[metas.len() - 1].gid();
+        matches!(opening(0, own, prefix, &metas)?, Opening::Closed)
+    };
     let written =
         stored(&target.path, &content, target.codec, markers.member_size).and_then(|raw| {
             rewrite(
@@ -1150,6 +1141,9 @@ fn attempt(
     let Some(written) = written else {
         return Ok(Step::Again(None)); // another writer committed after the read
     };
+    if closed {
+        tell_closed(&target.path, options);
+    }
     if multi {
         // A part whose damage was recovered is never deleted: rename instead (§19.5).
         let action = match asked {
@@ -1265,10 +1259,11 @@ fn snapshot_part(
         let _ = std::fs::remove_file(&tmp);
         return Ok(Snapshotted::Refused(kept_from(owner, &part, uid)));
     }
-    if let Err(e) = fill_snapshot(file, &tmp, &bytes, &metas, prefix) {
+    let filled = fill_snapshot(file, &tmp, &bytes, &metas, prefix);
+    if filled.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e);
     }
+    let closed = filled?;
     // A guard before it is in the store: alone, and after every part before it, it reads as
     // those parts did.
     let same = (|| {
@@ -1312,6 +1307,9 @@ fn snapshot_part(
         }
     }
     sync_dir(&target);
+    if closed {
+        tell_closed(&target, options);
+    }
     rotate(prefix, action, options)?;
     Ok(Snapshotted::Done(Outcome::Written))
 }
@@ -1359,39 +1357,129 @@ fn closed_mode(mode: u32, metas: &[std::fs::Metadata], gid: u32) -> u32 {
     (mode & 0o600) | shared
 }
 
-/// What the access control list of the file at `path` lets the file's own group do, as the group bits of a mode;
-/// None where it has none.
-fn listed_group(path: &Path) -> Option<u32> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-        let mut list = vec![0u8; 1 << 16]; // (no attribute is longer)
-        // SAFETY: getxattr reads the two names and writes at most the length given into `list`.
-        let n = unsafe {
-            let name = c"system.posix_acl_access".as_ptr();
-            libc::getxattr(path.as_ptr(), name, list.as_mut_ptr().cast(), list.len())
-        };
-        // (four bytes, then eight for each entry: whose it is, 4 for the group, and its rights, two bytes each)
-        let entries = list.get(4..usize::try_from(n).ok()?)?;
-        let group = entries.chunks_exact(8).find(|e| e[..2] == [4, 0])?;
-        Some((u32::from(group[2]) << 3) & 0o070)
+/// Whom a file that holds the rows of several parts lets read and write it, beside its owner.
+enum Opening {
+    /// No part has an access control list: this mode, no more open than any of theirs ([`closed_mode`]).
+    Mode(u32),
+    /// Every part has this list, and one group: it says the same of the file.
+    List(Vec<u8>),
+    /// Their lists differ, or only some have one: nobody.
+    Closed,
+}
+
+/// The [`Opening`] of a file of `mode` and group `gid` that holds the rows of `parts`, with `metas`.
+fn opening(
+    mode: u32,
+    gid: u32,
+    parts: &[parts::Part],
+    metas: &[std::fs::Metadata],
+) -> Result<Opening, Error> {
+    use std::os::unix::fs::MetadataExt;
+    let list = |p: &parts::Part| access_list(&p.path).map_err(|e| Error::io(&p.path, e));
+    let lists: Vec<_> = parts.iter().map(list).collect::<Result<_, _>>()?;
+    if lists.iter().all(Option::is_none) {
+        return Ok(Opening::Mode(closed_mode(mode, metas, gid)));
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = path;
-        None
+    let same = lists.iter().all(|l| *l == lists[0]) && metas.iter().all(|m| m.gid() == gid);
+    Ok(match lists.into_iter().next().flatten() {
+        Some(list) if same => Opening::List(list),
+        _ => Opening::Closed,
+    })
+}
+
+/// Have `file` (at `path`, now of `mode`) let read and write it whom `opening` says, and nobody else for a moment
+/// either.
+fn open_as(file: &File, path: &Path, mode: u32, opening: &Opening) -> io::Result<()> {
+    let own = mode & 0o600;
+    let set = |mode| file.set_permissions(std::fs::Permissions::from_mode(mode));
+    let mode = match opening {
+        Opening::List(list) => {
+            use std::os::unix::fs::MetadataExt;
+            set_access_list(file, Some(list))?;
+            return set(file.metadata()?.mode() & 0o7777 | 0o600); // (its owner goes on reading and writing it)
+        }
+        Opening::Mode(mode) => *mode,
+        Opening::Closed => own,
+    };
+    if access_list(path)?.is_some() {
+        // One of its own, or the folder's default for new files. Closed first: the bits that say what the most is
+        // that a list gives are the group's once it is gone.
+        set(own)?;
+        set_access_list(file, None)?;
+    }
+    set(mode)
+}
+
+/// Say that `path` was left to its owner alone ([`Opening::Closed`]).
+fn tell_closed(path: &Path, options: &Options) {
+    if let Some(w) = &options.warnings {
+        w(&Warning {
+            part: path.to_path_buf(),
+            offset: None,
+            message: "the parts it holds the rows of do not have the same access control list, so its owner alone can read it now: set its list (setfacl) for whoever is to read the store".into(),
+        });
     }
 }
 
-/// `mode`, as [`closed_mode`] gives it, for the file at `path` that holds the rows of `parts`: its group may do no
-/// more than the list of each part lets that part's group do. (A file with a list of its own keeps `mode`.)
-fn as_listed(mode: u32, path: &Path, parts: &[parts::Part]) -> u32 {
-    if listed_group(path).is_some() {
-        return mode;
+/// The access control list of the file at `path`, as the system keeps it; None where it has none, or its file system
+/// keeps none. (By its path: to open a part and close it would let go of a classic lock on it.)
+#[cfg(target_os = "linux")]
+fn access_list(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut list = vec![0u8; 1 << 16]; // (no attribute is longer)
+    // SAFETY: getxattr reads the two names and writes at most the length given into `list`.
+    let n = unsafe {
+        let name = ACCESS_LIST.as_ptr();
+        libc::getxattr(path.as_ptr(), name, list.as_mut_ptr().cast(), list.len())
+    };
+    if let Ok(n) = usize::try_from(n) {
+        list.truncate(n);
+        return Ok(Some(list));
     }
-    let groups = parts.iter().filter_map(|p| listed_group(&p.path));
-    groups.fold(mode, |mode, group| mode & (!0o070 | group))
+    no_list(io::Error::last_os_error()).map(|()| None)
+}
+
+/// Give `file` the access control list `list`, which sets its mode too, or take away the one it has.
+#[cfg(target_os = "linux")]
+fn set_access_list(file: &File, list: Option<&[u8]>) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let (fd, name) = (file.as_raw_fd(), ACCESS_LIST.as_ptr());
+    // SAFETY: both only read the name, and fsetxattr the list, of the length given; `file` keeps `fd` open.
+    let done = unsafe {
+        match list {
+            Some(list) => libc::fsetxattr(fd, name, list.as_ptr().cast(), list.len(), 0),
+            None => libc::fremovexattr(fd, name),
+        }
+    };
+    match (done, io::Error::last_os_error()) {
+        (0, _) => Ok(()),
+        (_, e) if list.is_none() => no_list(e),
+        (_, e) => Err(e),
+    }
+}
+
+#[cfg(target_os = "linux")]
+const ACCESS_LIST: &std::ffi::CStr = c"system.posix_acl_access";
+
+/// `e`, unless it says that there is no such list.
+#[cfg(target_os = "linux")]
+fn no_list(e: io::Error) -> io::Result<()> {
+    match e.raw_os_error() {
+        Some(libc::ENODATA | libc::ENOTSUP) => Ok(()),
+        _ => Err(e),
+    }
+}
+
+/// None: the lists of other systems are not looked at.
+#[cfg(not(target_os = "linux"))]
+fn access_list(_path: &Path) -> io::Result<Option<Vec<u8>>> {
+    Ok(None)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_access_list(_file: &File, _list: Option<&[u8]>) -> io::Result<()> {
+    Ok(())
 }
 
 /// Make the new, empty file `path` (0600), owned like the part with `like` when this process
@@ -1405,7 +1493,8 @@ fn new_snapshot(path: &Path, like: &std::fs::Metadata) -> Result<(File, u32), Er
         .mode(0o600)
         .open(path)
         .map_err(io)?;
-    match match_owner(&file, like).and_then(|()| file.metadata()) {
+    match_owner(&file, like);
+    match file.metadata() {
         Ok(meta) => Ok((file, meta.uid())),
         Err(e) => {
             drop(file);
@@ -1415,23 +1504,23 @@ fn new_snapshot(path: &Path, like: &std::fs::Metadata) -> Result<(File, u32), Er
     }
 }
 
-/// Write `bytes` to the new snapshot `file` (at `path`), give it a mode no more open than any
-/// of `parts`, with `metas` (its owner reads and writes it), and sync it.
+/// Write `bytes` to the new snapshot `file` (at `path`), have it let nobody read it whom any of `parts`, with
+/// `metas`, does not (its owner reads and writes it), and sync it. Whether it is left to its owner alone.
 fn fill_snapshot(
     mut file: File,
     path: &Path,
     bytes: &[u8],
     metas: &[std::fs::Metadata],
     parts: &[parts::Part],
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     use std::os::unix::fs::MetadataExt;
     let io = |e: io::Error| Error::io(path, e);
     file.write_all(bytes).map_err(io)?;
     let gid = file.metadata().map_err(io)?.gid();
-    let mode = as_listed(closed_mode(0o666, metas, gid), path, parts);
-    file.set_permissions(std::fs::Permissions::from_mode(mode))
-        .map_err(io)?;
-    sync(&file, File::sync_all).map_err(io)
+    let opening = opening(0o666, gid, parts, metas)?;
+    open_as(&file, path, 0o666, &opening).map_err(io)?;
+    sync(&file, File::sync_all).map_err(io)?;
+    Ok(matches!(opening, Opening::Closed))
 }
 
 /// A store path's name without its codec suffix, split at its variant extension: `s.tsvz.gz`
@@ -1718,10 +1807,12 @@ fn owners_checked(tmp: &Path) {
         .push((tmp.to_path_buf(), len));
 }
 
-/// Make `file`, a part, no more open than any of `rows_of`, whose rows it is about to hold: the
-/// intersection of their modes, without group access unless they all share its group, except
-/// that its owner keeps reading and writing it. The mode before, when it changed.
-fn narrow(file: &File, path: &Path, rows_of: &[parts::Part]) -> Result<Option<u32>, Error> {
+/// What a part let whom do before it was narrowed ([`narrow`]): its mode, and its access control list.
+struct Was(u32, Option<Vec<u8>>);
+
+/// Make `file`, a part, no more open than any of `rows_of`, whose rows it is about to hold and one of which it is
+/// ([`opening`]), except that its owner keeps reading and writing it. What it was, where that changed.
+fn narrow(file: &File, path: &Path, rows_of: &[parts::Part]) -> Result<Option<Was>, Error> {
     use std::os::unix::fs::MetadataExt;
     if rows_of.is_empty() {
         return Ok(None);
@@ -1729,13 +1820,22 @@ fn narrow(file: &File, path: &Path, rows_of: &[parts::Part]) -> Result<Option<u3
     let io = |e: io::Error| Error::io(path, e);
     let own = file.metadata().map_err(io)?;
     let old = own.mode() & 0o7777;
-    let mode = as_listed(closed_mode(old, &metas(rows_of)?, own.gid()), path, rows_of);
-    if mode == old {
+    let opening = opening(old, own.gid(), rows_of, &metas(rows_of)?)?;
+    if matches!(opening, Opening::List(_)) || matches!(opening, Opening::Mode(mode) if mode == old)
+    {
         return Ok(None);
     }
-    file.set_permissions(std::fs::Permissions::from_mode(mode))
-        .map_err(io)?;
-    Ok(Some(old))
+    let was = Was(old, access_list(path).map_err(io)?);
+    open_as(file, path, old, &opening).map_err(io)?;
+    Ok(Some(was))
+}
+
+/// Make `file` as open as it was.
+fn put_back_opening(file: &File, Was(mode, list): &Was) {
+    if list.is_some() {
+        let _ = set_access_list(file, list.as_deref());
+    }
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(*mode));
 }
 
 fn sync_dir(path: &Path) {
@@ -3824,56 +3924,105 @@ mod tests {
         }
     }
 
+    /// An access control list as the system keeps it: whose each entry is (1 the owner, 2 a user, 4 the group, 0x10
+    /// the most that users and groups may do, 0x20 all others), what they may do, and the user.
+    #[cfg(target_os = "linux")]
+    fn acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+        let entry = |&(kind, may, id): &(u16, u16, u32)| {
+            [
+                &kind.to_le_bytes()[..],
+                &may.to_le_bytes(),
+                &id.to_le_bytes(),
+            ]
+            .concat()
+        };
+        let entries: Vec<_> = entries.iter().map(entry).collect();
+        [vec![2, 0, 0, 0], entries.concat()].concat()
+    }
+
+    /// Give the file at `path` the access control list `list`: false where there are none.
+    #[cfg(target_os = "linux")]
+    fn listed(path: &Path, list: &[u8]) -> bool {
+        set_access_list(&File::open(path).unwrap(), Some(list)).is_ok()
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
-    fn a_scrub_goes_by_the_access_control_list_of_a_part() {
-        // A copy of it is its owner's alone, and a new part gives the group no more than the list does.
-        use std::os::unix::ffi::OsStrExt;
-        let mode = |p: PathBuf| fs::metadata(p).unwrap().mode() & 0o777;
-        for (group, left) in [(0u8, 0o600), (4, 0o640)] {
-            let none = [0xff; 4];
-            let entry = |kind: u8, may: u8, id: [u8; 4]| [&[kind, 0, may, 0][..], &id].concat();
-            let user = entry(2, 4, 33u32.to_le_bytes());
-            let rest = [
-                entry(4, group, none),
-                entry(0x10, 4, none),
-                entry(0x20, 0, none),
-            ]
-            .concat();
-            let list = [vec![2, 0, 0, 0], entry(1, 6, none), user, rest].concat();
-            let listed = |p: &Path, bytes: &[u8]| {
-                fs::write(p, bytes).unwrap();
-                let path = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
-                // SAFETY: setxattr reads the two names and the list, of the length given.
-                let set = unsafe {
-                    let name = c"system.posix_acl_access".as_ptr();
-                    libc::setxattr(path.as_ptr(), name, list.as_ptr().cast(), list.len(), 0)
-                };
-                set == 0
-            };
-            let dir = tempfile::tempdir().unwrap();
-            let p = dir.path().join("s.tsvz");
-            if !listed(&p, b"caf\xe9\t1\n") {
-                eprintln!("skipped: no access control lists here");
-                return;
-            }
-            scrub(&p, &opts()).unwrap();
-            let names = files(dir.path());
-            let copy = names.iter().find(|n| n.contains(".damaged-")).unwrap();
-            assert_eq!(mode(dir.path().join(copy)), 0o600, "the copy, {group}");
-            assert_eq!(mode(p), 0o640, "the part keeps its own");
-            // A new part, and one that has no list and takes the rows of one that has.
-            for (active, takes) in [("8", "s.tsvz.5"), ("3", "s.tsvz.2")] {
+    fn a_scrub_goes_by_the_access_control_lists_of_the_parts() {
+        const NONE: u32 = u32::MAX;
+        let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o777;
+        let list = |user: u32, group: u16| {
+            let rest = [(0x10, 4, NONE), (0x20, 0, NONE)];
+            acl(&[&[(1, 6, NONE), (2, 4, user), (4, group, NONE)][..], &rest].concat())
+        };
+        let ours = list(33, 0);
+        // A store of one part keeps its list, and a copy of it is its owner's alone.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, b"caf\xe9\t1\n").unwrap();
+        if !listed(&p, &ours) {
+            eprintln!("skipped: no access control lists here");
+            return;
+        }
+        scrub(&p, &opts()).unwrap();
+        let names = files(dir.path());
+        let copy = names.iter().find(|n| n.contains(".damaged-")).unwrap();
+        assert_eq!(mode(&dir.path().join(copy)), 0o600);
+        assert_eq!(access_list(&p).unwrap(), Some(ours.clone()));
+        // Of several parts, in a new part, and in the last of the old ones where no number is free.
+        for (active, takes) in [("8", "s.tsvz.5"), ("3", "s.tsvz.2")] {
+            for (second, left, say) in [
+                (Some(ours.clone()), Some(ours.clone()), 0),
+                (Some(list(34, 0)), None, 1),
+                (Some(list(33, 4)), None, 1),
+                (None, None, 1),
+            ] {
                 let dir = tempfile::tempdir().unwrap();
                 let at = |name: &str| dir.path().join(name);
-                assert!(listed(&at("s.tsvz"), b"a\t1\na\t2\n"));
+                fs::write(at("s.tsvz"), "a\t1\na\t2\n").unwrap();
                 fs::write(at("s.tsvz.2"), "b\t1\nb\t2\n").unwrap();
-                fs::set_permissions(at("s.tsvz.2"), fs::Permissions::from_mode(0o640)).unwrap();
                 fs::write(at(&format!("s.tsvz.{active}")), "c\t3\n").unwrap();
-                scrub(&at("s.tsvz"), &opts()).unwrap();
-                assert_eq!(mode(at(takes)), left, "{takes}, {group}");
+                fs::set_permissions(at("s.tsvz.2"), fs::Permissions::from_mode(0o644)).unwrap();
+                assert!(listed(&at("s.tsvz"), &ours));
+                assert!(second.is_none_or(|list| listed(&at("s.tsvz.2"), &list)));
+                let (options, told) = telling();
+                scrub(&at("s.tsvz"), &options).unwrap();
+                let now = access_list(&at(takes)).unwrap();
+                assert_eq!(now, left, "{takes}");
+                let bits = if left.is_some() { 0o640 } else { 0o600 };
+                assert_eq!(mode(&at(takes)), bits, "{takes}");
+                let told = told.lock().unwrap();
+                let said = told.iter().filter(|m| m.contains("setfacl")).count();
+                assert_eq!(said, say, "{takes}: {told:?}");
             }
         }
+        // Where no part has one, a new part does not take the folder's list for new files.
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let old = "a\t1\n".repeat(20); // (more than a snapshot of it takes)
+        for (name, text) in [("s.tsvz", &old[..]), ("s.tsvz.8", "c\t3\n")] {
+            fs::write(at(name), text).unwrap();
+            fs::set_permissions(at(name), fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let folder = std::ffi::CString::new(dir.path().to_str().unwrap()).unwrap();
+        // SAFETY: setxattr reads the two names and the list, of the length given.
+        let given = unsafe {
+            let name = c"system.posix_acl_default".as_ptr();
+            libc::setxattr(folder.as_ptr(), name, ours.as_ptr().cast(), ours.len(), 0)
+        };
+        assert_eq!(given, 0);
+        scrub(&at("s.tsvz"), &opts()).unwrap();
+        assert_eq!(access_list(&at("s.tsvz.4")).unwrap(), None);
+        assert_eq!(mode(&at("s.tsvz.4")), 0o640);
+        // A part that is to hold its old bytes after all is as open as it was.
+        assert!(listed(&at("s.tsvz"), &ours));
+        let file = open_to_rewrite(&at("s.tsvz")).unwrap();
+        let parts = parts::list(&at("s.tsvz")).unwrap();
+        let was = narrow(&file, &at("s.tsvz"), &parts).unwrap().unwrap();
+        assert_eq!(access_list(&at("s.tsvz")).unwrap(), None);
+        put_back_opening(&file, &was);
+        assert_eq!(access_list(&at("s.tsvz")).unwrap(), Some(ours));
+        assert_eq!(mode(&at("s.tsvz")), 0o640);
     }
 
     #[test]

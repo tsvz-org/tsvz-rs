@@ -113,6 +113,31 @@ fn verify_and_parts() {
 }
 
 #[test]
+fn a_terminal_that_says_it_has_no_columns_cuts_no_path() {
+    // As `script` gives one with no terminal of its own: `parts` printed each path as `/t..`.
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let d = store("a\t1\n");
+    let store = d.path().join("s.tsvz");
+    let (mut main, mut end) = (0, 0);
+    let null = std::ptr::null_mut();
+    // SAFETY: openpty writes the two descriptors, of a terminal of 0 rows and columns where it is given no size.
+    assert_eq!(
+        unsafe { libc::openpty(&mut main, &mut end, null, null.cast(), null.cast()) },
+        0
+    );
+    // SAFETY: both are new, and nothing else owns them.
+    let (main, end) = unsafe { (OwnedFd::from_raw_fd(main), OwnedFd::from_raw_fd(end)) };
+    let mut parts = tsvz();
+    parts.arg("parts").arg(&store).env_remove("COLUMNS");
+    let status = parts.stdout(end).status().unwrap();
+    assert!(status.success());
+    let mut page = [0; 4096];
+    let n = std::io::Read::read(&mut fs::File::from(main), &mut page).unwrap();
+    let said = String::from_utf8_lossy(&page[..n]);
+    assert!(said.contains(store.to_str().unwrap()), "{said}");
+}
+
+#[test]
 fn a_first_part_that_was_compressed_beside_numbered_parts_is_read_and_scrubbed() {
     // `gzip s.tsvz` in a store of several parts took its rows out of every read.
     let old: String = (0..200).map(|i| format!("a\t{}\n", i * i)).collect(); // (something to compact)
@@ -1935,38 +1960,20 @@ fn a_directory_at_the_stores_name_leaves_its_numbered_parts_the_store() {
 }
 
 #[test]
-fn a_backup_left_in_another_group_loses_its_group_bits() {
+fn a_copy_of_a_damaged_part_is_its_owner_s_alone() {
+    // As TSVZ.py's since 5.31: it holds what the part held.
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    // Needs a user who may give the copy neither the part's owner nor its group: root runs
-    // the scrub as nobody, on a part of root's that nobody can write.
-    // SAFETY: geteuid only reads the process's user id.
-    if unsafe { libc::geteuid() } != 0 {
-        eprintln!("skipped: needs root to run the scrub as nobody");
-        return;
-    }
-    let d = store("#_on_corruption_#\tstop\na\t1\n\0\0c\t3\n");
-    fs::set_permissions(d.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    let d = store("a\t1\n\0\0c\t3\n");
     let part = d.path().join("s.tsvz");
     fs::set_permissions(&part, fs::Permissions::from_mode(0o666)).unwrap();
-    let ran = Command::new("setpriv")
-        .args(["--reuid=65534", "--regid=65534", "--clear-groups", "--"])
-        .arg(env!("CARGO_BIN_EXE_tsvz"))
-        .args(["-q", "scrub"])
-        .arg(&part)
-        .output();
-    let Ok(out) = ran else {
-        eprintln!("skipped: no setpriv");
-        return;
-    };
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(records(d.path(), &["-q", "scrub", "s.tsvz"]).0, 0);
     let copy = fs::read_dir(d.path())
         .unwrap()
         .map(|e| e.unwrap().path())
         .find(|p| p.to_string_lossy().contains(".damaged-"))
-        .expect("no backup");
-    let meta = fs::metadata(&copy).unwrap();
-    assert_ne!(meta.gid(), 0, "nobody cannot give the copy root's group");
-    assert_eq!(meta.mode() & 0o070, 0, "mode {:o}", meta.mode() & 0o7777);
+        .expect("no copy");
+    assert_eq!(fs::metadata(&copy).unwrap().mode() & 0o7777, 0o600);
+    assert_eq!(fs::metadata(&part).unwrap().mode() & 0o7777, 0o666);
 }
 
 #[test]
