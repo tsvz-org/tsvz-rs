@@ -184,10 +184,20 @@ fn settle(
             return Ok((done, store));
         }
         let options = ctx.options(Scope::All);
-        let taken = maint::take_out(&ctx.store, &options, &mut || {
+        let mut touched = false;
+        let taken = maint::take_out(&ctx.store, &options, &mut touched, &mut || {
             store.refresh()?;
             done = plan(&store);
             Ok(to_take_out(&done))
+        });
+        // Nothing else says which row that is. (Only an error of the write itself leaves it open whether the row is in the file.)
+        let taken = taken.map_err(|e| match (e, to_take_out(&done).first()) {
+            (Error::Io { path, source }, Some(key)) if touched => {
+                let row = ops::response_row(key, &[]);
+                let why = format!("{source} ({row} was not given, but can be out of the file)");
+                Error::io(&path, std::io::Error::new(source.kind(), why))
+            }
+            (e, _) => e,
         })?;
         if taken == Some(maint::LooseDelete::Rewrote) {
             return Ok((done, store));

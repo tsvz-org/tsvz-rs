@@ -1092,7 +1092,8 @@ pub(crate) mod tests {
                 let begun = held(&name, &format!("{jobs}job1\tmore\n"), false);
                 let mut keys = || Ok(vec![key.to_string()]);
                 let act = || {
-                    let done = crate::maint::take_out(&p, &Options::default(), &mut keys);
+                    let done =
+                        crate::maint::take_out(&p, &Options::default(), &mut false, &mut keys);
                     assert!(done.is_ok(), "{done:?}");
                 };
                 cut_everywhere(&p, &p, &begun, act, &format!("{name}: {what}"));

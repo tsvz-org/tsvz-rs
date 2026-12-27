@@ -168,6 +168,10 @@ the library's documented API are as before. Restart a running `tsvz serve` after
   read shows. TSVZ.py's does the same.
 - `set -`, `append -` and `delete -` on a `.tsv`-family file take a line such as `#_defaults_#x` as a reader reads it, as TSVZ.py
   5.32 does: they left it out without a word.
+- A `pop` or `popitem` from a file of one column (a job list) that fails as it writes the file again names the row, which was not
+  given, where it can be out of the file. It exits 1, as before.
+- `verify` of a compressed store beside a program that appends all the time takes two looks at most, where it went on until two
+  agreed.
 - In a user namespace (a rootless container, say) a `scrub` of several parts whose access control list names a user or group that
   has no number there exits 1 and says so, also where it compacts them in place.
 - On a Mac, a write to a file on NFS waits for the server's disk: a full share should then fail it (not run).

@@ -1480,7 +1480,7 @@ impl Store {
         self.damage().is_some()
     }
 
-    /// Where the read met damaged data last: the part and the offset.
+    /// Where the read met damaged data first: the part and the offset.
     pub(crate) fn damage(&self) -> Option<&(PathBuf, u64)> {
         self.replay.damaged.as_ref()
     }

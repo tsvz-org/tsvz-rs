@@ -1457,6 +1457,52 @@ fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
+fn a_pop_whose_rewrite_fails_names_the_job_where_it_can_be_out_of_the_file() {
+    // The disk fails at one of the syncs. At the first of a file of two pages the new content is behind the old one, and is cut off
+    // again: the job is still there. At any later one, and in a file of one page, the old content has gone.
+    for (jobs, good, gone) in [
+        (900, 0, false),
+        (900, 1, true),
+        (900, 2, true),
+        (9, 0, true),
+        (9, 1, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!(
+            "#include <errno.h>\nint fsync(int fd) {{ static int n; if (n++ < {good}) return 0; errno = EIO; return -1; }}\n"
+        );
+        let so = shim(dir.path(), &source);
+        let list = dir.path().join("jobs.tsv");
+        let begun: Vec<String> = (0..jobs).map(|i| format!("job{i}")).collect();
+        fs::write(&list, begun.join("\n") + "\n").unwrap();
+        let mut pop = tsvz();
+        pop.current_dir(dir.path())
+            .args(["popitem", "jobs.tsv", "first"]);
+        let out = pop.env("LD_PRELOAD", &so).output().unwrap();
+        let what = format!("{jobs} jobs, {good} good syncs");
+        assert_eq!(
+            (out.status.code(), text(&out.stdout).as_str()),
+            (Some(1), ""),
+            "{what}"
+        );
+        let said = text(&out.stderr);
+        let named = "error (os error 5) (job0 was not given, but can be out of the file)\n";
+        assert_eq!(said.ends_with(named), gone, "{what}: {said}");
+        let left = fs::read_to_string(&list).unwrap();
+        let left: Vec<&str> = left
+            .lines()
+            .filter(|job| begun.iter().any(|b| b == job))
+            .collect();
+        assert_eq!(left.contains(&"job0"), !gone, "{what}");
+        assert!(
+            begun[1..].iter().all(|job| left.contains(&job.as_str())),
+            "{what}"
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
 fn a_scrub_without_room_for_the_blocks_that_a_copy_shares_changes_nothing() {
     // `cp` on XFS lets a copy share the blocks of the file: on a full disk there is no room for a second copy of the content, nor to
     // write over the old one, whose blocks have to be copied for that. It stopped half way through the rows. (Where the

@@ -166,7 +166,7 @@ pub struct Replay {
     armed: Vec<(Algo, Accumulator)>,
     pub mismatches: Vec<Mismatch>,
     pub stopped: Option<Damage>,
-    /// Where the read met zero fill, or a member that was cut short or corrupt, last: the part and the offset.
+    /// Where the read met zero fill, or a member that was cut short or corrupt, first: the part and the offset.
     pub damaged: Option<(PathBuf, u64)>,
     /// The last part of which a rewrite does not keep all: a damaged one, a strict one with bytes that are not
     /// UTF-8 (read as U+FFFD), or one whose checksum did not match or could not be checked (its checksum lines go).
@@ -723,7 +723,8 @@ impl Replay {
     }
 
     fn damage(&mut self, offset: u64) {
-        self.damaged = Some((self.part.clone(), offset));
+        let part = &self.part;
+        self.damaged.get_or_insert_with(|| (part.clone(), offset));
         self.lossy = Some(self.part.clone());
     }
 

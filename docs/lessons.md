@@ -72,3 +72,5 @@ Claude Code read returns, measured 2026-11-15), ask the user.
 - **2026-12-27 A clear of several parts deletes only what it read**: before you write what a read decided, look under the lock at what came since; a deletion by name takes whatever has that name by then.
 - **2026-12-27 A quiet check still says what it did not check**: what a check left undone is part of its answer, however little the caller wants to hear.
 - **2026-12-27 Bulk input takes what a reader reads**: take over the reason of a behaviour, not one version's behaviour: ask what the other program meant, and write that rule once.
+- **2026-12-27 A failed pop names its row**: an error names what is at stake, and only where it is: ask at which step a thing can be lost.
+- **2026-12-27 `verify` looks twice, and no more**: compare two looks at what cannot have moved, and the second one settles it.

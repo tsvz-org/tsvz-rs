@@ -929,3 +929,17 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: it copied what TSVZ.py 5.18 did with these lines, which was a slip there and is mended since. The rule beside it
   (a line is what a reader makes of it) was right for them too.
 - Lesson: take over the reason of a behaviour, not one version's behaviour: ask what the other program meant, and write that rule once.
+
+## 2026-12-27 A failed pop names its row
+- Changed: where the rewrite that a `pop` or `popitem` makes of a file of one column fails, the error ends with `(job1 was not given, but can
+  be out of the file)`, in the words of TSVZ.py 5.33, once the new content has begun to go over the old one. The exit status stays 1.
+- Why we had to change: after an I/O error the row can be in neither place, and nothing said which one a `popitem` had taken.
+- Original design was wrong because: the error said what the disk did, not what it can have cost.
+- Lesson: an error names what is at stake, and only where it is: ask at which step a thing can be lost.
+
+## 2026-12-27 `verify` looks twice, and no more
+- Changed: damage counts where a second look finds the first of it at the same place, as in TSVZ.py 5.33. Up to 0.2.14 it looked until two
+  looks agreed on the last of it.
+- Why we had to change: beside a program that appends all the time an append is under way at every look, each at another place.
+- Original design was wrong because: it compared the end of the file, the one place that changes there. What is damaged stands before it.
+- Lesson: compare two looks at what cannot have moved, and the second one settles it.

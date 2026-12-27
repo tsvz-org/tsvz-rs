@@ -130,8 +130,8 @@ pub fn keys(store: &Store, out: &mut impl Out) -> Result<i32, Error> {
 /// differs, and else 1 where the read met damaged data. `options` say how it is read, but for what a check needs.
 ///
 /// A member that is cut short at the end can be an append under way, which nothing holds back while it is read:
-/// damage alone counts once a look a moment later finds the last of it at the same place, and only what that look
-/// says is said.
+/// damage alone counts where a second look, a moment later, finds the first of it at the same place, and only what that look
+/// says is said. (What another append has begun by then stands behind it.)
 pub fn verify(
     path: &Path,
     options: &Options,
@@ -150,26 +150,31 @@ pub fn verify(
         warnings: options.warnings.as_ref().map(|_| hear),
         ..options.clone()
     };
-    let mut found = None;
-    let read = loop {
-        let read = Store::open(path, looking.clone());
-        let damage = match &read {
-            Ok(store) if store.mismatches().is_empty() && !store.incomplete() => store.damage(),
-            _ => None,
-        };
-        if damage.is_none() || damage == found.as_ref() {
-            break read;
+    let place = |read: &Result<Store, Error>| match read {
+        Ok(store) if store.mismatches().is_empty() && !store.incomplete() => {
+            store.damage().cloned()
         }
-        found = damage.cloned();
+        _ => None,
+    };
+    let mut read = Store::open(path, looking.clone());
+    // Where an append is under way at the second look, which is no damage.
+    let mut growing = None;
+    if let Some(found) = place(&read) {
         drop(read);
         std::thread::sleep(HOLD_STILL);
         #[cfg(test)]
         tests::act();
         said.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    };
+        read = Store::open(path, looking);
+        growing = place(&read).filter(|now| *now != found);
+    }
     if let Some(warn) = &options.warnings {
         let said = std::mem::take(&mut *said.lock().unwrap_or_else(|e| e.into_inner()));
-        said.iter().for_each(|w| warn(w));
+        let of_it = |w: &&Warning| match &growing {
+            Some((part, offset)) => w.part == *part && w.offset == Some(*offset),
+            None => false,
+        };
+        said.iter().filter(|w| !of_it(w)).for_each(|w| warn(w));
     }
     let store = read?;
     for m in store.mismatches() {
@@ -180,7 +185,7 @@ pub fn verify(
         (1, INCOMPLETE)
     } else if !store.mismatches().is_empty() {
         (4, "")
-    } else if store.damaged() {
+    } else if store.damaged() && growing.is_none() {
         (1, DAMAGED)
     } else {
         (0, "")
@@ -854,23 +859,27 @@ mod tests {
         };
         let (half, rest) = member.split_at(member.len() / 2);
         let begun = || fs::write(&p, [&member[..], half].concat()).unwrap();
-        // It is whole at the second look; or another has begun by then, whose rest is there at the third.
+        // It is whole at the second look; or another has begun by then. There is no third, however busy the store is.
         begun();
         meanwhile(vec![append(rest)]);
         assert_eq!(verified(&p), (0, "", 0, 0));
         begun();
-        meanwhile(vec![append(&[rest, half].concat()), append(rest)]);
+        let another = || append(&[rest, half].concat());
+        meanwhile(vec![another(), append(b"never looked at")]);
         assert_eq!(verified(&p), (0, "", 0, 0));
+        ACTS.with(|acts| assert_eq!(acts.take().len(), 1));
         // One that stays cut short is said, once.
         begun();
         assert_eq!(verified(&p), (1, DAMAGED, 0, 1));
-        // Damage before it is found again when that append is done.
-        begun();
-        let mut bytes = fs::read(&p).unwrap();
-        bytes[member.len() - 1] ^= 0xff;
-        fs::write(&p, &bytes).unwrap();
-        meanwhile(vec![append(rest)]);
-        assert_eq!(verified(&p), (1, DAMAGED, 0, 1));
+        // Damage before it is found again when that append is done, and when another has begun by then, which is said too.
+        for (now, warned) in [(append(rest), 1), (another(), 2)] {
+            begun();
+            let mut bytes = fs::read(&p).unwrap();
+            bytes[member.len() - 1] ^= 0xff;
+            fs::write(&p, &bytes).unwrap();
+            meanwhile(vec![now]);
+            assert_eq!(verified(&p), (1, DAMAGED, 0, warned));
+        }
     }
 
     fn popped(done: (Plan, Option<Appended>)) -> (String, Appended) {

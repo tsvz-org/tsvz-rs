@@ -308,6 +308,9 @@ struct How<'a> {
     /// The parts whose rows the new content holds, where there are several: the part is made no more open than any of
     /// them ([`narrow`]). It is as open as before again only where it surely holds none of those rows.
     rows_of: &'a [parts::Part],
+    /// Set once the old content begins to go ([`inplace::over`]): from then on a row that the new one does not hold can be out
+    /// of the part, also where the rewrite fails.
+    touched: Option<&'a mut bool>,
 }
 
 /// Make `new` a part's bytes in place, keeping the file (§18.7, §19.8: [`inplace::over`]), under the write lock, for which
@@ -339,16 +342,17 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
         if old == new.bytes {
             return Ok(Some(false));
         }
-        let mut touched = false;
+        let mut own = false;
+        let touched = how.touched.unwrap_or(&mut own);
         let written = (|| {
             if let Some(kept) = how.damaged {
                 let part = file.metadata().map_err(io)?;
                 *kept = Some(copy_damaged(path, &part, &old)?);
             }
             let overwrites = parts::fs_at(path).in_place;
-            inplace::over(file, old, new, overwrites, &mut touched).map_err(io)
+            inplace::over(file, old, new, overwrites, touched).map_err(io)
         })();
-        if let (Some(mode), false, Err(_)) = (narrowed, touched, &written) {
+        if let (Some(mode), false, Err(_)) = (narrowed, *touched, &written) {
             let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
         }
         written.map(|()| Some(true))
@@ -1906,7 +1910,7 @@ pub(crate) fn delete_loose(
             (Err(e), _) => return Err(e),
             (Ok(None), Some(_)) => {}
         }
-        if let Some(done) = take_out(store, options, &mut || Ok(keys.to_vec()))? {
+        if let Some(done) = take_out(store, options, &mut false, &mut || Ok(keys.to_vec()))? {
             return Ok(done);
         }
         // Another program has written the file anew since, with more columns or none.
@@ -1926,11 +1930,12 @@ fn kept_changing(store: &Path) -> Error {
 /// `popitem`), read, planned and written under the file's lock ([`loose::WithoutPlan`]). `keys` gives
 /// the keys, as a reader names them, just before the read that the rewrite is planned from: what a
 /// `pop` takes is what is there then. None, with nothing written, where the file does not have one
-/// column, or is gone.
+/// column, or is gone. `touched`: as [`How::touched`].
 #[cfg(feature = "cli")]
 pub(crate) fn take_out(
     store: &Path,
     options: &Options,
+    touched: &mut bool,
     keys: &mut dyn FnMut() -> Result<Vec<String>, Error>,
 ) -> Result<Option<LooseDelete>, Error> {
     let d = loose_delimiter(store, options)?.expect("a loose file");
@@ -1973,6 +1978,7 @@ pub(crate) fn take_out(
         let how = How {
             held,
             damaged,
+            touched: Some(touched),
             ..How::default()
         };
         let written = rewrite(store, new, took, how);
@@ -3209,10 +3215,10 @@ mod tests {
         let p = dir.path().join("s.tsv");
         let mut keys = || Ok(vec!["k".to_string()]);
         fs::write(&p, "k\t1\n").unwrap();
-        assert_eq!(take_out(&p, &opts(), &mut keys).unwrap(), None);
+        assert_eq!(take_out(&p, &opts(), &mut false, &mut keys).unwrap(), None);
         assert_eq!(fs::read(&p).unwrap(), b"k\t1\n");
         fs::remove_file(&p).unwrap();
-        assert_eq!(take_out(&p, &opts(), &mut keys).unwrap(), None);
+        assert_eq!(take_out(&p, &opts(), &mut false, &mut keys).unwrap(), None);
         assert!(!p.exists());
     }
 
@@ -3232,7 +3238,7 @@ mod tests {
             }
             Ok(vec!["k".to_string()])
         };
-        let done = take_out(&p, &opts(), &mut keys).unwrap();
+        let done = take_out(&p, &opts(), &mut false, &mut keys).unwrap();
         assert_eq!(done, Some(LooseDelete::Rewrote));
         assert_eq!(reads.len(), 2);
         assert_eq!(reads[1][0], ["k", "2"], "the row that is taken is read");
