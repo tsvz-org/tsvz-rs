@@ -147,39 +147,40 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 
 ## Upgrading to 0.2.15 from 0.2.14
 
-Upgrade if you `scrub` stores where a job can be killed or the power can fail. The store format, the handler protocol and
-the library's documented API are as before. Restart a running `tsvz serve` after upgrading.
+Upgrade if you `scrub` stores where a job can be killed or the power can fail, or `clear` a store of several parts that programs
+write to (0.2.14 could delete a value set meanwhile). The store format, the handler protocol and the library's documented API are
+as before. Restart a running `tsvz serve` after upgrading.
 
-- **A `scrub`, or a `delete` or `pop` in a file of one column, that is killed no longer loses rows.** The new content goes
-  behind the old one first, then over it, then the file is cut. After a kill the file is longer until its next `scrub`, holds
-  rows twice, and can list its keys in another order. (A `clear` that is killed can leave rows.) TSVZ.py up to 5.30 stops at
-  such a place in a compressed `.tsv`-family file: read that with 5.31 or newer. A power cut can still leave a row too many,
-  or, in a `.tsv`-family file, an older value.
-- **While it runs it needs room for the new content a second time.** Without that (a full disk, a quota, `ulimit -f`) it goes
-  over the old content at once, as before, and a kill can then leave the part half written.
-- **No `PART.scrub-<time>-...` copy is written any more,** and the warnings about it are gone. One that a killed `scrub` of an
-  older version left can go once the store reads whole.
-- **A `scrub` gets through beside a program that appends with `>>` without a pause;** it gave up with exit 1. A row written in
-  the very instant of the cut is lost: beside a writer that never pauses, one in some five scrubs ([docs/limitations.md](docs/limitations.md)).
-- **A `clear` of a store of several parts keeps a row that is written while it reads,** a new value of an old key too: 0.2.14
-  deleted that one.
-- `verify -q` names the checksum lines that it did not check (`md5`, `sha1`, `sha512`). It still exits 0.
-- `tsvz setdefault STORE ' ' v` exits 3 where the store strips blanks, as it does unless told otherwise: it printed a row that no
-  read shows. TSVZ.py's does the same.
-- `set -`, `append -` and `delete -` on a `.tsv`-family file take a line such as `#_defaults_#x` as a reader reads it, as TSVZ.py
-  5.32 does: they left it out without a word.
-- A `pop` or `popitem` from a file of one column (a job list) that fails as it writes the file again names the row, which was not
-  given, where it can be out of the file. It exits 1, as before.
-- `verify` of a compressed store beside a program that appends all the time takes two looks at most, where it went on until two
-  agreed.
-- In a user namespace (a rootless container, say) a `scrub` of several parts whose access control list names a user or group that
-  has no number there exits 1 and says so, also where it compacts them in place.
-- On a Mac, a write to a file on NFS waits for the server's disk: a full share should then fail it (not run).
-- A script that reads the file itself, without `tsvz`, can meet each row twice, and `#_rewriting_#` lines, while a `scrub` runs
-  or after a killed one.
-- A `scrub` takes about a tenth to a quarter longer (100 MB: 1.9 s for 1.8) and no more memory. Other writers wait longer for it
-  (100 MB: 0.57 s for 0.42; a `.tsv` 0.22 s for 0.10). A `pop` from a file of one column syncs two or three times, not once:
-  keep a queue in two columns.
+- **Before you delete a `PART.scrub-<time>-...` copy that an older version left** (`find DIR -name '*.scrub-*'`): it may hold the
+  only copy of rows that a killed `scrub` lost. Compare `tsvz keys` of it and of the store, and set again what only the copy has
+  and nobody deleted. None is written any more, nor the warnings about them.
+- **A `scrub`, or a `delete` or `pop` in a file of one column, that is killed no longer leaves other rows missing.** The new
+  content goes behind the old one first, then over it, then the file is cut. After a kill the file is longer until its next
+  `scrub`, holds rows twice, and can list its keys in another order; a compressed part then reads as damaged (a warning, `verify`
+  exits 1) with every row in it, and the next `scrub` keeps a `.damaged-` copy. TSVZ.py up to 5.30 stops at such a place in a
+  compressed `.tsv`-family file: read that with 5.31 or newer. In rare shapes a kill or a power cut can still leave a row too many
+  or a deleted one back, an older value or a changed cell, a power cut in a compressed part also a missing row
+  ([docs/limitations.md](docs/limitations.md)). A killed `pop` can still lose the row that it took, and a killed `clear` can leave rows.
+- **It needs room for the new content a second time** (up to twice that where rows are 2 KiB or longer). Without it (a full disk,
+  a quota, `ulimit -f`) a store of one part on ext2/3/4, XFS, F2FS or tmpfs is written over at once, as before, and a kill can then
+  leave it half written. One of several parts, and any store on another file system (btrfs, ZFS, NFS, a Mac), is left as it was,
+  exit 1; a `pop` or `delete` in a file of one column too. A write that fails is undone.
+- **A `scrub` gets through beside a program that appends whole lines with `>>`** if that leaves a gap now and then (some 30 µs);
+  else it exits 1 and changes nothing, as before. If such a stream begins meanwhile, the file stays longer until the next `scrub`.
+  A row written in the instant of the cut is lost, as before ([docs/limitations.md](docs/limitations.md)).
+- **A `clear` of a store of several parts keeps a row that is written after it has read the newest part,** a new value of an old
+  key too: 0.2.14 deleted that one.
+- **A script that reads the file itself, without `tsvz`,** can meet empty lines, `#_rewriting_#` lines and each row twice while a
+  `scrub`, or a `delete` or `pop` in a file of one column, runs, or after a killed one: a job list read so can run a job twice.
+- A `scrub` takes up to a sixth longer (100 MB: 2.9 s for 2.5), and no more memory where rows are short. Other writers wait longer
+  for it (100 MB: 0.57 s for 0.42; a `.tsv` 0.22 s for 0.10). A `pop` from a file of one column syncs two or three times, not once:
+  keep a queue in two columns. Reading a compressed store of many one-row appends takes about a tenth longer, until it is scrubbed.
+- For scripts: `verify -q` names the checksum lines that it does not check (`md5`, `sha1`, `sha512`) on stderr, so cron mails it;
+  the exit code stays 0. `setdefault STORE ' ' v` on a `.tsvz` store that strips blanks (the default) exits 3 and writes nothing: it
+  printed a row that no read shows. Bulk input to a `.tsv` takes `#_defaults_# ` as the line of defaults, which changes how rows
+  read, and `#_defaults_#x` as a row: both were left out without a word. A `pop` from a job list whose rewrite fails names the row
+  where it can be out of the list. In a rootless container a `scrub` of several parts can exit 1 over an access control list, and
+  says what to do. On a Mac, a write to NFS waits for the server's disk (not run).
 
 ## Upgrading to 0.2.14 from 0.2.13
 
