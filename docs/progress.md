@@ -9,10 +9,10 @@ Open work lives here and nowhere else (RULES, "Long work: the progress file"). E
 ## Open work
 
 ### tsvz-rs 0.2.14 (released 2026-12-27; what is left of it)
-- **The Mac:** its tests on macOS, and the four binaries of its release run. State: waits for a machine that sleeps on and off; the code is in GitHub's macOS job as well. From: the release rule for a change that touches macOS.
+- **The Mac:** its tests on macOS. State: waits for a machine that sleeps on and off. Done: main's CI for its push (run 52123843981) is green in all seven jobs, macOS among them (two builds got no machine at first, "not acquired by Runner", and passed on the second attempt), and the release run made its four binaries. From: the release rule for a change that touches macOS.
 - **Comparisons with TSVZ.py on 5,000 random stores in each of five modes** (`difftest.py --seeds 0:5000`): some 3,580 in all were run without one that differs; the rest is owed. State: runs when a machine is free. From: the build of 0.2.14, not asked.
 
-### tsvz-rs 0.2.15 (after 0.2.14)
+### tsvz-rs 0.2.15 (being built since 2026-12-27, branch feat/0215: the rows below but for the one on TSVZ 5.33)
 - **A rewrite that a kill cannot leave half done, as TSVZ.py has it since 5.31,** and with it a `scrub` that moves up the rows that `>>` appends meanwhile and so gets through beside a program that appends without a pause (two deferred entries; C1131's was a known limitation until C1603). State: not started. From: TSVZ 5.31's design and the reviews of 0.2.14, 2026-12-27, not asked.
 - **The other deferred entries of docs/limitations.md for 0.2.15,** each with its plan there: `verify -q` says which checksum lines it did not check; a `clear` of a store of several parts deletes no key that was written since it read the store; from a Mac, a write to a full NFS share that is refused only at the close; a `scrub` in a user namespace that is refused says why. State: not started. From: the reviews of 0.2.14, 2026-12-27, not asked.
 - **What TSVZ 5.33 changes in the specification or in what both tools share.** State: waits for TSVZ 5.33 (being built). From: the rule that the two answer alike.
