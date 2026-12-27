@@ -1,7 +1,7 @@
 //! `serve` and `stop` (§21.13): the socket, its connections, and stopping cleanly.
 
 use std::collections::HashMap;
-use std::ffi::{CString, OsString};
+use std::ffi::OsString;
 use std::io::{BufReader, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
@@ -54,6 +54,8 @@ struct Conn {
 
 /// What the connections and the stoppers share.
 struct Shared {
+    /// The pointer file, looked for before each request.
+    pointer: pointer::Place,
     stopping: AtomicBool,
     /// Set once the stop has ended the connections, made their put-backs and written and synced
     /// every queued write: the accept loop, which closes every connection it accepts meanwhile,
@@ -73,21 +75,22 @@ struct Shared {
 
 impl Shared {
     /// Make the accept loop return: set the flag, then wake it through its own pair of sockets,
-    /// which needs no path (the socket's directory may be gone, as `/run/user/UID` is after a
-    /// logout).
-    fn stop(&self) {
-        self.claim(None);
+    /// which needs no path (someone may have removed the socket's). False where something stopped the
+    /// handler already.
+    fn stop(&self) -> bool {
+        self.claim(None)
     }
 
     /// Stop the handler, for `why`, unless something stopped it already.
-    fn claim(&self, why: Option<String>) {
+    fn claim(&self, why: Option<String>) -> bool {
         let mut said = lock(&self.why);
         if self.stopping.swap(true, Ordering::SeqCst) {
-            return;
+            return false;
         }
         *said = why;
         drop(said);
         self.wake();
+        true
     }
 
     fn wake(&self) {
@@ -197,10 +200,14 @@ fn wait_for_signals(set: libc::sigset_t, shared: Arc<Shared>, done: Arc<AtomicBo
     }
 }
 
-/// A new directory for the socket, under [`socket_base`].
-fn socket_dir(shared: bool) -> Result<PathBuf, Error> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    let base = socket_base(runtime, std::env::temp_dir(), shared);
+/// A new directory for the socket, this user's alone (0700), under [`socket_base`], or under `/tmp` where none can
+/// be made there.
+fn socket_dir() -> Result<PathBuf, Error> {
+    let base = socket_base(std::env::temp_dir());
+    make_dir(&base).or_else(|e| make_dir(Path::new("/tmp")).map_err(|_| e))
+}
+
+fn make_dir(base: &Path) -> Result<PathBuf, Error> {
     let template = base.join("tsvz-XXXXXX");
     let mut bytes = template.as_os_str().as_bytes().to_vec();
     bytes.push(0);
@@ -213,22 +220,21 @@ fn socket_dir(shared: bool) -> Result<PathBuf, Error> {
     Ok(PathBuf::from(OsString::from_vec(bytes)))
 }
 
-/// Where socket directories go: the runtime directory when it is an absolute, writable directory
-/// and the socket is private (others cannot enter a private runtime directory), else the
-/// temporary directory, made absolute: the published address must mean the same to every client.
-fn socket_base(runtime: Option<PathBuf>, temp: PathBuf, shared: bool) -> PathBuf {
-    match runtime.filter(|d| !shared && d.is_absolute() && d.is_dir() && writable(d)) {
-        Some(dir) => dir,
-        None => std::path::absolute(&temp).unwrap_or_else(|_| PathBuf::from("/tmp")),
-    }
+/// Where socket directories go: the temporary directory, made absolute, as the published address must mean the
+/// same to every client; `/tmp` where a socket's path would be too long there. (Not `$XDG_RUNTIME_DIR`: it goes as
+/// its user's last session ends, and no command reached the server any more.)
+fn socket_base(temp: PathBuf) -> PathBuf {
+    // A socket's path holds 103 bytes on macOS, 107 on Linux, and `/tsvz-XXXXXX/s` are 14 of them.
+    std::path::absolute(temp)
+        .ok()
+        .filter(|dir| dir.as_os_str().len() <= 103 - 14)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
-fn writable(dir: &Path) -> bool {
-    let Ok(c) = CString::new(dir.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: access only reads the NUL-terminated path.
-    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+/// Remove the socket in `dir`, and `dir`, which holds nothing else.
+fn remove_socket(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join("s"));
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// Bind the handler's socket in `dir` with the access `config` asks for (§21.11).
@@ -331,11 +337,10 @@ fn run(store: &Path, config: Config, restore: bool) -> Result<(), Error> {
             return Err(e);
         }
     };
-    let shared_access = config.group.is_some() || config.mode.is_some();
-    let started = socket_dir(shared_access).and_then(|dir| match bind(&dir, &config) {
+    let started = socket_dir().and_then(|dir| match bind(&dir, &config) {
         Ok((listener, path)) => Ok((dir, listener, path)),
         Err(e) => {
-            let _ = std::fs::remove_dir_all(&dir);
+            remove_socket(&dir);
             Err(e)
         }
     });
@@ -357,18 +362,22 @@ fn run(store: &Path, config: Config, restore: bool) -> Result<(), Error> {
         Ok(pair) => pair,
         Err(e) => {
             engine.close();
-            let _ = std::fs::remove_dir_all(&dir);
+            remove_socket(&dir);
             held.release();
             return Err(Error::io(&socket, e));
         }
     };
-    if let Err(e) = held.publish(&address) {
-        engine.close();
-        let _ = std::fs::remove_dir_all(&dir);
-        held.release();
-        return Err(Error::io(&pointer::path_of(store), e));
-    }
+    let published = match held.publish(&address) {
+        Ok(place) => place,
+        Err(e) => {
+            engine.close();
+            remove_socket(&dir);
+            held.release();
+            return Err(Error::io(&pointer::path_of(store), e));
+        }
+    };
     let shared = Arc::new(Shared {
+        pointer: published,
         stopping: AtomicBool::new(false),
         finished: AtomicBool::new(false),
         why: Mutex::new(None),
@@ -389,7 +398,7 @@ fn run(store: &Path, config: Config, restore: bool) -> Result<(), Error> {
     }
     if let Err(e) = helpers {
         engine.close();
-        let _ = std::fs::remove_dir_all(&dir);
+        remove_socket(&dir);
         held.release();
         return Err(Error::Refused(format!(
             "{}: serve cannot start its threads ({e})",
@@ -464,7 +473,7 @@ fn run(store: &Path, config: Config, restore: bool) -> Result<(), Error> {
     // that finds the listener closed finds no handler (`tsvz stop` waits for this).
     held.release();
     drop(listener); // the clients still in its queue find their connection closed
-    let _ = std::fs::remove_dir_all(&dir);
+    remove_socket(&dir);
     // Their threads have ended: joined.
     for thread in threads.into_iter().chain(finisher) {
         let _ = thread.join();
@@ -695,6 +704,15 @@ fn answer(
             }
             bulk = Some(records);
         }
+        if !shared.pointer.holds() {
+            // The store's folder was renamed, say: this request, which came by the pointer file that moved along,
+            // would be made on what is at the old name now (§21.2.3). Its client finds the handler gone.
+            if shared.stop() {
+                let at = shared.pointer.path().display();
+                engine.error(format!("{at} is gone or was replaced; stopping"));
+            }
+            return;
+        }
         let owes = request
             .as_ref()
             .is_ok_and(|r| matches!(r.op.as_str(), "pop" | "popitem"));
@@ -864,8 +882,8 @@ fn stop_within(store: &Path, wait: Duration) -> Result<Vec<String>, Error> {
         let left = matches!(pointer::lookup(store), Ok(Some(now)) if now.address == info.address);
         let left = left.then(|| {
             String::from(
-                "left its pointer file, as one that is killed does: a scrub or clear under way \
-                 can be half done",
+                "left its pointer file: the folder of the store was renamed while it ran, or it was \
+                 killed or a Ctrl-C ended its wait, and then a scrub or clear under way can be half done",
             )
         });
         match answered.or(left) {
@@ -890,23 +908,38 @@ mod tests {
     use std::io::Read;
 
     #[test]
-    fn the_socket_directory_is_always_absolute() {
+    fn the_socket_directory_is_absolute_short_enough_and_this_user_s_alone() {
         // Clients resolve the published address from their own working directory.
-        let base = socket_base(Some("run".into()), "tmp".into(), false);
+        let base = socket_base("tmp".into());
         assert!(base.is_absolute() && base.ends_with("tmp"), "{base:?}");
-        let runtime = tempfile::tempdir().unwrap();
-        let own = Some(runtime.path().to_path_buf());
-        assert_eq!(socket_base(own.clone(), "/t".into(), false), runtime.path());
-        assert_eq!(
-            socket_base(own, "/t".into(), true),
-            Path::new("/t"),
-            "shared: not private"
-        );
+        // A socket's path holds 103 bytes on macOS: `/tmp` where it would be longer.
+        let long = |n: usize| PathBuf::from(format!("/{}", "d".repeat(n - 1)));
+        assert_eq!(socket_base(long(89)), long(89));
+        assert_eq!(socket_base(long(90)), Path::new("/tmp"));
+        // Nobody else enters it, whatever the socket is to let in until it is bound.
+        let base = tempfile::tempdir().unwrap();
+        let dir = make_dir(base.path()).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        let (listener, socket) = bind(&dir, &quiet_config(None)).unwrap();
+        assert_eq!((mode(&dir), mode(&socket)), (0o700, 0o600));
+        drop(listener);
+        // It goes with its socket; one that holds something else stays, and so does that.
+        remove_socket(&dir);
+        assert!(!dir.exists());
+        let dir = make_dir(base.path()).unwrap();
+        std::fs::write(dir.join("kept"), "").unwrap();
+        remove_socket(&dir);
+        assert!(dir.join("kept").exists());
+        assert!(make_dir(Path::new("/nowhere")).is_err());
     }
 
-    fn shared() -> Arc<Shared> {
+    /// What the connections of a handler share, whose pointer file is in `dir`.
+    fn shared(dir: &Path) -> Arc<Shared> {
         let (wake, _) = UnixStream::pair().unwrap();
+        let mut held = pointer::take(&dir.join("s.tsvz")).unwrap();
         Arc::new(Shared {
+            pointer: held.publish("unix:/nowhere/s").unwrap(),
             stopping: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             why: Mutex::new(None),
@@ -1282,7 +1315,7 @@ mod tests {
         // Else the idle timeout can stop the handler under a client it has just accepted.
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(Engine::open(&dir.path().join("s.tsvz"), None, None).unwrap());
-        let shared = shared();
+        let shared = shared(dir.path());
         let info: InfoFn = Arc::new(|_: &str| {});
         let (_client, end) = UnixStream::pair().unwrap();
         let held = lock(&shared.open); // stalls whatever registers the connection next
@@ -1320,7 +1353,7 @@ mod tests {
         // handler gone (a routed read then runs on the files).
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(Engine::open(&dir.path().join("s.tsvz"), None, None).unwrap());
-        let shared = shared();
+        let shared = shared(dir.path());
         shared.stopping.store(true, Ordering::SeqCst);
         let info: InfoFn = Arc::new(|_: &str| {});
         let (mut client, end) = UnixStream::pair().unwrap();
@@ -1353,16 +1386,7 @@ mod tests {
     fn a_connection_that_gets_no_thread_is_closed_and_serving_goes_on() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(Engine::open(&dir.path().join("s.tsvz"), None, None).unwrap());
-        let (wake, _wakened) = UnixStream::pair().unwrap();
-        let shared = Arc::new(Shared {
-            stopping: AtomicBool::new(false),
-            finished: AtomicBool::new(false),
-            why: Mutex::new(None),
-            wake,
-            activity: Mutex::new((0, Instant::now())),
-            open: Mutex::new(HashMap::new()),
-            next: AtomicU64::new(0),
-        });
+        let shared = shared(dir.path());
         let said = Arc::new(Mutex::new(Vec::new()));
         let log = said.clone();
         let info: InfoFn = Arc::new(move |m: &str| lock(&log).push(m.to_string()));

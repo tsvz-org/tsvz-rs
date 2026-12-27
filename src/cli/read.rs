@@ -5,7 +5,7 @@ use crate::cli::output::Printer;
 use crate::{Error, Scope, ops};
 
 pub(crate) fn read(ctx: &mut Ctx) -> Result<i32, Error> {
-    let store = ctx.open(Scope::All, false)?;
+    let store = ctx.open(Scope::All)?;
     let mut out = Printer::rows(ctx);
     let code = ops::read(&store, &mut out)?;
     out.finish()?;
@@ -19,7 +19,7 @@ pub(crate) fn read(ctx: &mut Ctx) -> Result<i32, Error> {
 
 pub(crate) fn get(ctx: &mut Ctx) -> Result<i32, Error> {
     let keys = ctx.args.args.clone();
-    let store = ctx.open(Scope::Keys(keys.clone()), false)?;
+    let store = ctx.open(Scope::Keys(keys.clone()))?;
     let mut out = Printer::rows(ctx);
     let code = ops::get(&store, &keys, &mut out)?;
     out.finish()?;
@@ -27,17 +27,17 @@ pub(crate) fn get(ctx: &mut Ctx) -> Result<i32, Error> {
 }
 
 pub(crate) fn has(ctx: &mut Ctx) -> Result<i32, Error> {
-    let store = ctx.open(Scope::KeysOnly, false)?;
+    let store = ctx.open(Scope::KeysOnly)?;
     Ok(ops::has(&store, &ctx.args.args[0]))
 }
 
 pub(crate) fn len(ctx: &mut Ctx) -> Result<i32, Error> {
-    let store = ctx.open(Scope::KeysOnly, false)?;
+    let store = ctx.open(Scope::KeysOnly)?;
     ops::len(&store, &mut Printer::count(ctx))
 }
 
 pub(crate) fn keys(ctx: &mut Ctx) -> Result<i32, Error> {
-    let store = ctx.open(Scope::KeysOnly, false)?;
+    let store = ctx.open(Scope::KeysOnly)?;
     let mut out = Printer::rows(ctx);
     let code = ops::keys(&store, &mut out)?;
     out.finish()?;
@@ -45,10 +45,13 @@ pub(crate) fn keys(ctx: &mut Ctx) -> Result<i32, Error> {
 }
 
 pub(crate) fn verify(ctx: &mut Ctx) -> Result<i32, Error> {
-    let store = ctx.open(Scope::KeysOnly, true)?;
+    let (store, options) = (ctx.store.clone(), ctx.options(Scope::KeysOnly));
     let mut out = Printer::fields(ctx, &["path", "line", "algorithm", "expected", "computed"]);
-    let code = ops::verify(&store, &mut out)?;
+    let (code, why) = ops::verify(&store, &options, &mut out)?;
     out.finish()?;
+    if !why.is_empty() {
+        diag!("tsvz: {}: {why}", store.display()); // (an error: `-q` leaves it)
+    }
     Ok(code)
 }
 

@@ -63,9 +63,9 @@ loaded and appends every write, so that many producers share one appender. While
 `tsvz` command on that store goes through it and prints what it would print on the files;
 `--x-direct` works on the files instead. `tsvz stop STORE` (or Ctrl-C, SIGTERM, SIGHUP) makes
 every acknowledged write durable and stops it. `tsvz stop` waits for what is under way (a `scrub`
-too), and exits 1 where the handler left its pointer file (it was killed, or a Ctrl-C ended a
-TSVZ.py handler's wait), is still there 30 s after it answered, or lost a write it had
-acknowledged (a TSVZ.py handler at most warns of that).
+too), and exits 1 where the handler left its pointer file (the store's folder was renamed, it was
+killed, or a Ctrl-C ended a TSVZ.py handler's wait), is still there 30 s after it answered, or lost a
+write it had acknowledged or could not sync one.
 
 ```bash
 tsvz serve people.tsvz &              # --x-idle-timeout 600 stops it after 10 idle minutes
@@ -143,6 +143,27 @@ against TSVZ.py on random stores, with and without its handler. Rust and Python 
 share a store: their file locks exclude each other. Where the specification leaves a choice open,
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
+
+## Upgrading to 0.2.14 from 0.2.13
+
+Stores, the handler protocol and the library's documented API need nothing. Restart a running `tsvz serve`
+after upgrading.
+
+- **`tsvz verify` exits 1 where the store holds damaged data:** zero bytes in a line of a `.tsvz` store, or a
+  compressed member that is cut short or fails its check, in a loose file too. It exited 0, with a warning that `-q`
+  drops. A checksum that does not match is still 4: test for any code but 0. Half of an append under way looks the
+  same, so damage counts once a second look, 10 ms later, finds it at the same place; behind a slow `gzip >>`
+  verify again. (`Client::verify` returns an error there.)
+- **`gzip s.tsvz` in a store of several parts no longer takes its rows out of every read:** the first part is read
+  under its new name.
+- **`tsvz serve` stops, at the next request, once the store's folder was renamed or `STORE.serve` is gone.** It went
+  on with whatever was at the old name: a `clear` of the renamed store emptied that one. A `get` or `set` then
+  works on the files; a `pop` or `clear` exits 1.
+- **`tsvz serve` keeps its socket in the temporary directory** (`$TMPDIR`, else `/tmp`), not under
+  `$XDG_RUNTIME_DIR`, which goes as its user's last session ends: no command reached the server any more.
+- **A `pop` or `popitem` whose deletion the disk could not sync** (`--sync`, or `#_write_ack_#` `disk`) prints its row
+  and exits 0, with the error, as the row is out of the store. It exited 1, and the row could be gone. `tsvz stop` and
+  `serve` exit 1 then.
 
 ## Upgrading to 0.2.13 from 0.2.12
 

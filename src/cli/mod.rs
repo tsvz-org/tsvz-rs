@@ -44,7 +44,8 @@ operations:
   scrub STORE                  compact the store: a one-part store in place; the older parts of
                                a multi-part store into a new part before the active one (§19.2),
                                or into the last of them when no ordinal is free there
-  verify STORE                 check #_checksum_<algo>_# segments (exit 4 on a mismatch)
+  verify STORE                 check #_checksum_<algo>_# segments (exit 4 on a mismatch, 1 on
+                               damaged data)
   parts STORE                  list the parts of the store
   has STORE KEY                exit 0 if KEY is live, 3 if not
   len STORE                    print the number of live keys
@@ -201,10 +202,9 @@ impl Ctx {
         })
     }
 
-    pub(crate) fn options(&self, scope: Scope, verify: bool) -> Options {
+    pub(crate) fn options(&self, scope: Scope) -> Options {
         Options {
             scope,
-            verify,
             delimiter: self.args.delimiter,
             warnings: Some(self.warn.clone()),
             // Print what can be read and exit 1, as a handler answers (§21.8.5, §20.8.1).
@@ -214,8 +214,8 @@ impl Ctx {
         }
     }
 
-    pub(crate) fn open(&self, scope: Scope, verify: bool) -> Result<Store, Error> {
-        Store::open(&self.store, self.options(scope, verify))
+    pub(crate) fn open(&self, scope: Scope) -> Result<Store, Error> {
+        Store::open(&self.store, self.options(scope))
     }
 
     /// An informational message, printed with -v (§20.7.1).

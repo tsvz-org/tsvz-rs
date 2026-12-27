@@ -298,7 +298,8 @@ impl Client {
         self.call(&line, None).map(drop)
     }
 
-    /// Checksum mismatches (§15.3): path, line, algorithm, expected, computed.
+    /// Checksum mismatches (§15.3): path, line, algorithm, expected, computed. Where there is none and the store holds
+    /// damaged data, or a part cannot be read, [`Error::Handler`] of status 1 (§20.2.3).
     pub fn verify(&mut self) -> Result<Vec<Vec<String>>, Error> {
         let r = self.call("verify", None)?;
         Ok(r.lines.iter().map(|l| decode_fields(l)).collect())

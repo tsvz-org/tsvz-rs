@@ -56,3 +56,8 @@ Claude Code read returns, measured 2026-11-15), ask the user.
 - **2026-12-25 A scrub removes old parts only as far as the newest marker says**: before a step that can't be undone, ask for the setting as it is now, not as it was where the data was written.
 - **2026-12-25 A scrub keeps a copy of a part whose bytes or checksum it cannot write back**: whether a rewrite needs a backup is asked of what it writes: does it hold all that was there.
 - **2026-12-25 A loose scrub keeps every line of keys that read alike**: where a read replaces what it cannot decode, tell the names apart by their bytes before a rewrite drops a line of one.
+- **2026-12-27 `verify` exits 1 where its read met damage**: the exit code of a check stands for everything that the check saw: no script hears what only a warning says.
+- **2026-12-27 A server looks for its pointer file before each request**: who holds a thing by a name asks before each use whether the name still leads to it: a folder is renamed under a running program, and what it opens by path from then on is somebody else's.
+- **2026-12-27 The socket goes to the temporary directory**: what has to live as long as a process does not go into a folder that lives as long as a login.
+- **2026-12-27 A row whose deletion cannot be synced is answered**: where an answer is the only copy of a thing, hand it over and say the failure beside it.
+- **2026-12-27 A first part that was compressed beside numbered parts is part 0**: look for a file under the name that a common tool gives it too (`gzip FILE`), before its rows are said to be nowhere.

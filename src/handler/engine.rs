@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 use crate::handler::protocol::{Request, Response};
 use crate::maint::{self, Outcome};
 use crate::name::{self, Format};
-use crate::ops::{self, Out, Plan};
+use crate::ops::{self, INCOMPLETE, Out, Plan};
 use crate::parts::Stamp;
 use crate::write::{Appended, Record, Writer};
 use crate::{Error, Options, Scope, Store, WarnFn, Warning, escape, parts};
@@ -28,8 +28,6 @@ use crate::{Error, Options, Scope, Store, WarnFn, Warning, escape, parts};
 pub const NO_STORE: &str = "no such store";
 /// The message of a request that came once a stop had the engine refuse requests.
 pub const STOPPING: &str = "the handler is stopping";
-/// The message of a read that skipped a part or stopped at damaged data (§21.8.5).
-pub const INCOMPLETE: &str = "could not read every part of the store";
 
 /// A mutex's guard, though a thread panicked holding it.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -753,7 +751,16 @@ impl Engine {
             })?;
             self.seen(st);
             let left = match appended {
-                Some(appended) => lock(&self.batcher.queue).landed(appended),
+                Some(appended) => {
+                    if let Some(e) = &appended.unsynced {
+                        // The row is answered all the same, and the stop says so too (§21.9.2, §21.13.1).
+                        let message = format!("fsync failed: {e}");
+                        lock(&st.said).push(message.clone());
+                        self.error(message.clone());
+                        lock(&self.batcher.queue).lost.get_or_insert(message);
+                    }
+                    lock(&self.batcher.queue).landed(appended)
+                }
                 None => Vec::new(),
             };
             let response = match done {
@@ -805,15 +812,9 @@ impl Engine {
     fn verify(&self) -> Response {
         let (result, said) = self.locked(false, |st| {
             self.batcher.barrier();
-            let options = Options {
-                scope: Scope::KeysOnly,
-                verify: true,
-                ..Engine::options(&st.said, &self.log)
-            };
-            let store = Store::open(&self.path, options)?;
+            let options = Engine::options(&st.said, &self.log);
             let mut out = Lines::default();
-            let status = ops::verify(&store, &mut out)?;
-            let message = if store.incomplete() { INCOMPLETE } else { "" };
+            let (status, message) = ops::verify(&self.path, &options, &mut out)?;
             Ok(Response {
                 status,
                 lines: out.0,

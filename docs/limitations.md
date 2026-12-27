@@ -43,15 +43,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: 0.2.14.
 - Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
 
-### Commands on a served folder that was moved change the store that is at its old name now
-- Kind: deferred
-- What the operator sees: `tsvz serve data/s.tsvz` runs, `mv data data.old`, then a new `data/`: a `set` or `clear` of `data.old/s.tsvz`
-  goes to that server, which holds the pointer file that was moved along, and the server writes `data/s.tsvz`, exit 0.
-- The way out: `tsvz stop` before the move, or stop the server with SIGTERM after it.
-- Why: the server goes by the store's path, and does not look whether its pointer file is still there.
-- Revisit when: 0.2.14.
-- Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
-
 ### A signal to `tsvz serve` cuts long work off, or waits for the store to be read
 - Kind: deferred
 - What the operator sees: (1) SIGTERM or Ctrl-C during a `scrub` that a client asked for: a command whose work goes on for more than 5 s
@@ -61,15 +52,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: the signals are taken up once the store is read, and a stop has a time limit of its own.
 - Revisit when: 0.2.14.
 - Noted: 2026-12-25, found by second readings of 0.2.12; a deferral, not asked.
-
-### A server that outlives its login is no longer reached
-- Kind: deferred
-- What the operator sees: a `tsvz serve` started in a login session goes on after the logout, and its socket, in `$XDG_RUNTIME_DIR`, is
-  removed: commands warn and use the files, `tsvz stop` fails, and a new `serve` says that the store is served.
-- The way out: stop it with SIGTERM; start it with `env -u XDG_RUNTIME_DIR`, or as a system service.
-- Why: that folder is private, and goes with the last login. TSVZ.py's server uses it too.
-- Revisit when: 0.2.14, in both tools.
-- Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
 
 ### With `-q` a command that could not read the whole store exits 1 without a word
 - Kind: deferred

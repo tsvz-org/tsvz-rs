@@ -235,6 +235,8 @@ pub struct Appended {
     pub file: File,
     /// What was written is synced.
     pub synced: bool,
+    /// Why it is not, where it was to be and what was written stands all the same: a row taken ([`crate::ops::settle`]).
+    pub(crate) unsynced: Option<Error>,
 }
 
 /// Encoded records to append.
@@ -359,7 +361,7 @@ fn last_line(file: &File) -> io::Result<End> {
 /// for that to be how the name is ([`Writer::append_batch`]): no shorter than a tick of the clock that file
 /// times are taken from (10 ms at most; a file system that keeps whole seconds is not covered), so that a
 /// file put at the name since shows a newer time.
-const HOLD_STILL: Duration = Duration::from_millis(10);
+pub(crate) const HOLD_STILL: Duration = Duration::from_millis(10);
 
 /// How a turn of an append ended ([`Writer::append_batch`]).
 enum Turn {
@@ -738,6 +740,7 @@ impl Writer {
                         after,
                         file,
                         synced,
+                        unsynced: None,
                     }));
                 }
                 Turn::Nothing => return Ok(None),

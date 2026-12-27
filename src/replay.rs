@@ -166,8 +166,8 @@ pub struct Replay {
     armed: Vec<(Algo, Accumulator)>,
     pub mismatches: Vec<Mismatch>,
     pub stopped: Option<Damage>,
-    /// The last part in which the read met zero fill, or a member that was cut short or corrupt.
-    pub damaged: Option<PathBuf>,
+    /// Where the read met zero fill, or a member that was cut short or corrupt, last: the part and the offset.
+    pub damaged: Option<(PathBuf, u64)>,
     /// The last part of which a rewrite does not keep all: a damaged one, a strict one with bytes that are not
     /// UTF-8 (read as U+FFFD), or one whose checksum did not match (its checksum lines go).
     pub(crate) lossy: Option<PathBuf>,
@@ -367,7 +367,7 @@ impl Replay {
         let mut body = line.text();
         if self.format.strict && self.format.delimiter != 0 {
             if let Some(z) = memchr::memrchr(0, body) {
-                self.damage();
+                self.damage(line.offset);
                 let n = line.number;
                 match self.markers.on_corruption {
                     Policy::Stop => {
@@ -697,14 +697,14 @@ impl Replay {
         sink.put(&cells[0], row, &binding);
     }
 
-    fn damage(&mut self) {
-        self.damaged = Some(self.part.clone());
-        self.lossy = self.damaged.clone();
+    fn damage(&mut self, offset: u64) {
+        self.damaged = Some((self.part.clone(), offset));
+        self.lossy = Some(self.part.clone());
     }
 
     /// A member was cut short (§16.6): its whole lines are read.
     pub fn cut_short(&mut self, offset: usize) {
-        self.damage();
+        self.damage(offset as u64);
         self.warn(
             Some(offset as u64),
             format!("the member at byte {offset} is cut short; its whole lines are read"),
@@ -713,7 +713,7 @@ impl Replay {
 
     /// A corrupt member (§16.6): what the policy in force says to do with its output (§4.10).
     pub fn corrupt(&mut self, offset: usize, decoded: usize) -> Policy {
-        self.damage();
+        self.damage(offset as u64);
         let policy = self.markers.on_corruption;
         let message = match policy {
             Policy::Recover => format!(

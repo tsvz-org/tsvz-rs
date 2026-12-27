@@ -749,3 +749,51 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: the scrub dropped what no reader given the file as UTF-8 needs, and a reading that had to replace
   bytes does not know which lines are one key's.
 - Lesson: where a read replaces what it cannot decode, tell the names apart by their bytes before a rewrite drops a line of one.
+
+## 2026-12-27 `verify` exits 1 where its read met damage
+- Changed: `tsvz verify`, and a handler's `verify`, answer 1 where no digest differs and the read met damaged data (§20.2.3): zero bytes in
+  a line of a store, a compressed member cut short or corrupt, in a loose file too. It counts once a second look, 10 ms later, ends at the
+  same place, since half of an append under way reads alike. One line says why, and `-q` leaves it. The library's `Client::verify` returns
+  an error there.
+- Why we had to change: `tsvz -q verify s.tsvz.gz || alert` never alerted: exit 0, and a warning that `-q` drops. (The user, 2026-12-25:
+  "Exit 1 on damage (Recommended)".)
+- Original design was wrong because: it answered whether a digest differs, where its caller asks whether the store is sound.
+- Lesson: the exit code of a check stands for everything that the check saw: no script hears what only a warning says.
+
+## 2026-12-27 A server looks for its pointer file before each request
+- Changed: before it begins a request, a handler looks whether the path of its pointer file still names the file it holds (§21.2.3). Where
+  it does not, it answers nothing, says so on `serve`'s standard error, and stops; the command finds the handler gone. A starting handler
+  tries again for a moment where only looks hold the pointer file that it has just made, too.
+- Why we had to change: `mv data data.old` and a new `data`: the pointer file had moved along and named the handler, which goes by the
+  store's path. A `clear` of `data.old/s.tsvz` emptied `data/s.tsvz`, with exit 0.
+- Original design was wrong because: the lock on the pointer file says that the handler lives, and was taken to say that it serves the store
+  beside which the file lies.
+- Not taken: the store held open by its folder's descriptor, which would follow the rename: every step that goes by a path (the listing, the
+  recovery copy, the link of a new part) would need a second form.
+- Lesson: who holds a thing by a name asks before each use whether the name still leads to it: a folder is renamed under a running program,
+  and what it opens by path from then on is somebody else's.
+
+## 2026-12-27 The socket goes to the temporary directory
+- Changed: `tsvz serve` makes its socket's folder in the temporary directory, or in `/tmp` where the path would be too long for a socket or
+  none can be made there. Before, a private socket went to `$XDG_RUNTIME_DIR`.
+- Why we had to change: that folder is removed as its user's last session ends. A server that went on after the logout was reached by no
+  command, `tsvz stop` failed, and a new `serve` said that the store is served.
+- Original design was wrong because: the folder was chosen for being private, which the socket's own folder (0700) is as well.
+- Lesson: what has to live as long as a process does not go into a folder that lives as long as a login.
+
+## 2026-12-27 A row whose deletion cannot be synced is answered
+- Changed: a `pop` or `popitem` syncs once its deletion is written and the lock let go of. Where that fails the deletion stands and the row is
+  answered, status 0, with the error (§21.9.2), and `tsvz stop` and `serve` exit 1. Before, the deletion was cut back and the request
+  failed.
+- Why we had to change: on a disk that fails a sync the cut can fail as well. The row was then deleted for every reader, and the error did
+  not name it.
+- Original design was wrong because: it treated the row taken as a write like any other, where "failed" means "try again".
+- Lesson: where an answer is the only copy of a thing, hand it over and say the failure beside it.
+
+## 2026-12-27 A first part that was compressed beside numbered parts is part 0
+- Changed: where the store's own name is gone and numbered parts are there, one unnumbered file under another codec's suffix, or none, is part 0
+  (§20.1.3), for reads, writes and a `scrub`. It was left out, with a warning.
+- Why we had to change: `gzip s.tsvz`, once a store's rows go to numbered parts, took every row in it out of every read. TSVZ 5.31 reads it, and
+  the specification says so.
+- Original design was wrong because: "only the named file is part 0" keeps two copies of one part apart; where there is one, it hid it.
+- Lesson: look for a file under the name that a common tool gives it too (`gzip FILE`), before its rows are said to be nowhere.

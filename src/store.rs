@@ -1332,7 +1332,12 @@ impl Store {
     }
 
     pub fn damaged(&self) -> bool {
-        self.replay.damaged.is_some()
+        self.damage().is_some()
+    }
+
+    /// Where the read met damaged data last: the part and the offset.
+    pub(crate) fn damage(&self) -> Option<&(PathBuf, u64)> {
+        self.replay.damaged.as_ref()
     }
 
     /// The last part that a rewrite keeps a copy of ([`Replay::lossy`]).
@@ -3573,7 +3578,7 @@ mod tests {
 
     #[test]
     fn a_part_0_that_is_left_out_and_parts_of_one_ordinal_are_said() {
-        // `gzip s.tsvz` in a store of parts took part 0's rows out of every read without a word.
+        // A copy of part 0 under another suffix, in a store of parts, was left out without a word.
         let dir = tempfile::tempdir().unwrap();
         let p = write(dir.path(), "s.tsvz.1", b"c\t3\n").with_file_name("s.tsvz");
         write(dir.path(), "s.tsvz.gz", b"");
@@ -3591,12 +3596,14 @@ mod tests {
         let tie = "parts s.tsvz.01 and s.tsvz.1 share an ordinal; ordered by name";
         let left_out =
             |f: &str, own: &str| format!("ignored {f} beside {own}: only the named file is part 0");
+        // (Alone beside the numbered parts it is part 0: `parts::listing`.)
+        assert_eq!(said(&p), (2, vec![tie.to_string()]));
+        write(dir.path(), "s.tsvz", b"a\t1\n");
         assert_eq!(
             said(&p),
-            (2, vec![left_out("s.tsvz.gz", "s.tsvz"), tie.to_string()])
+            (3, vec![left_out("s.tsvz.gz", "s.tsvz"), tie.to_string()])
         );
         // The other way round too, and once a new store is begun beside such a file.
-        write(dir.path(), "s.tsvz", b"a\t1\n");
         let gz = p.with_file_name("s.tsvz.gz");
         assert_eq!(
             said(&gz),

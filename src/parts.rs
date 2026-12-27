@@ -60,7 +60,8 @@ impl Stamp {
 }
 
 /// The parts of the store at `store`, in replay order (§17.3): the unnumbered file when it
-/// exists, then the numbered parts `<store-without-codec>.<ordinal>[.<codec>]` by ordinal
+/// exists (beside numbered parts, where the named one is gone, the one that is there under another
+/// codec's suffix, §20.1.3), then the numbered parts `<store-without-codec>.<ordinal>[.<codec>]` by ordinal
 /// value. `.rotated` parts and unknown codec suffixes are skipped (§19.5), and so is what is no
 /// file (§17.2), such as a directory, at a numbered name or the store's own; a numbered link that
 /// leads nowhere is a part. A missing directory gives no parts. It is an error where no numbered
@@ -117,7 +118,9 @@ pub(crate) fn listing(store: &Path) -> Result<Listing, Error> {
     let prefix = format!("{file_name}.");
     let own = store.file_name().and_then(|n| n.to_str()).unwrap_or(text);
     let parent = base.parent().filter(|p| !p.as_os_str().is_empty());
-    let (mut numbered, mut notes) = (Vec::new(), Vec::new());
+    let in_dir = |name: &str| parent.map_or_else(|| PathBuf::from(name), |dir| dir.join(name));
+    // The numbered parts, and the unnumbered file under another codec's suffix.
+    let (mut numbered, mut others) = (Vec::new(), Vec::new());
     let dir = parent.unwrap_or(Path::new("."));
     // A missing directory has no parts; one that cannot be listed is an error, or its numbered
     // parts would be skipped and appends would land in part 0, behind them.
@@ -136,9 +139,7 @@ pub(crate) fn listing(store: &Path) -> Result<Listing, Error> {
             let rest = entry_name.strip_prefix(&prefix);
             if entry_name == file_name || rest.is_some_and(|r| Codec::from_suffix(r).is_some()) {
                 if entry_name != own {
-                    notes.push(format!(
-                        "ignored {entry_name} beside {own}: only the named file is part 0"
-                    ));
+                    others.push(entry_name.to_string());
                 }
                 continue;
             }
@@ -166,35 +167,49 @@ pub(crate) fn listing(store: &Path) -> Result<Listing, Error> {
         }
     }
     numbered.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    for pair in numbered.windows(2).filter(|pair| pair[0].0 == pair[1].0) {
-        notes.push(format!(
-            "parts {} and {} share an ordinal; ordered by name",
-            pair[0].1, pair[1].1
-        ));
-    }
     let mut parts = Vec::with_capacity(numbered.len() + 1);
-    let linked = match std::fs::symlink_metadata(store) {
+    let is_link = |path: &Path| match std::fs::symlink_metadata(path) {
         Ok(meta) => meta.file_type().is_symlink(),
         Err(e) => e.kind() != ErrorKind::NotFound,
     };
+    let mut linked = is_link(store);
     if is_part0(store, named, numbered.is_empty())? {
         parts.push(Part {
             path: store.to_path_buf(),
             ordinal: None,
             codec,
         });
+    } else if !numbered.is_empty() {
+        // Compressed since (`gzip s.tsvz`), or unpacked: beside numbered parts it is part 0 all the same, where
+        // one file is it (§20.1.3).
+        let is_file = |name: &str| std::fs::metadata(in_dir(name)).is_ok_and(|m| m.is_file());
+        let mut there = (0..others.len()).filter(|&i| is_file(&others[i]));
+        if let (Some(i), None) = (there.next(), there.next()) {
+            let name = others.remove(i);
+            let path = in_dir(&name);
+            linked |= is_link(&path);
+            parts.push(Part {
+                path,
+                ordinal: None,
+                codec: name::split_codec(&name).1,
+            });
+        }
     }
-    for (_, entry_name, n) in numbered {
-        let path = match parent {
-            Some(dir) => dir.join(&entry_name),
-            None => PathBuf::from(&entry_name),
-        };
-        parts.push(Part {
-            path,
-            ordinal: Some(n.ordinal),
-            codec: n.codec,
-        });
+    let mut notes: Vec<String> = others
+        .iter()
+        .map(|other| format!("ignored {other} beside {own}: only the named file is part 0"))
+        .collect();
+    for pair in numbered.windows(2).filter(|pair| pair[0].0 == pair[1].0) {
+        notes.push(format!(
+            "parts {} and {} share an ordinal; ordered by name",
+            pair[0].1, pair[1].1
+        ));
     }
+    parts.extend(numbered.into_iter().map(|(_, name, n)| Part {
+        path: in_dir(&name),
+        ordinal: Some(n.ordinal),
+        codec: n.codec,
+    }));
     Ok(Listing {
         parts,
         linked,
@@ -804,6 +819,41 @@ mod tests {
         assert_eq!(names(&parts), ["s.tsvz.gz", "s.tsvz.1", "s.tsvz.2.xz"]);
         assert_eq!(parts[0].codec, Some(Codec::Gzip));
         assert_eq!(parts[2].codec, Some(Codec::Xz));
+    }
+
+    #[test]
+    fn part_0_that_was_compressed_beside_numbered_parts_is_part_0() {
+        // `gzip s.tsvz` in a store of several parts took its rows out of every read.
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        fs::write(at("s.tsvz.1"), "").unwrap();
+        fs::create_dir(at("s.tsvz.xz")).unwrap(); // (no file)
+        fs::write(at("s.tsvz.gz"), "").unwrap();
+        let parts = list(&at("s.tsvz")).unwrap();
+        assert_eq!(names(&parts), ["s.tsvz.gz", "s.tsvz.1"]);
+        assert_eq!(
+            (&parts[0].ordinal, parts[0].codec),
+            (&None, Some(Codec::Gzip))
+        );
+        // Also asked for by another suffix; and one that was unpacked.
+        assert_eq!(names(&list(&at("s.tsvz.zst")).unwrap()), names(&parts));
+        fs::rename(at("s.tsvz.gz"), at("s.tsvz")).unwrap();
+        let unpacked = list(&at("s.tsvz.gz")).unwrap();
+        assert_eq!(names(&unpacked), ["s.tsvz", "s.tsvz.1"]);
+        assert_eq!(unpacked[0].codec, None);
+        // The named file comes first, and of two others neither is it.
+        fs::write(at("s.tsvz.gz"), "").unwrap();
+        assert_eq!(names(&list(&at("s.tsvz")).unwrap()), names(&unpacked));
+        assert_eq!(names(&list(&at("s.tsvz.zst")).unwrap()), ["s.tsvz.1"]);
+        // With no numbered part the name is the store's.
+        fs::remove_file(at("s.tsvz.1")).unwrap();
+        assert!(list(&at("s.tsvz.zst")).unwrap().is_empty());
+        // One that is a link: the directory does not show a change of what it leads to.
+        fs::write(at("t.tsvz.1"), "").unwrap();
+        std::os::unix::fs::symlink("s.tsvz.gz", at("t.tsvz.gz")).unwrap();
+        let listed = listing(&at("t.tsvz")).unwrap();
+        assert_eq!(names(&listed.parts), ["t.tsvz.gz", "t.tsvz.1"]);
+        assert!(listed.linked && listed.notes.is_empty());
     }
 
     #[test]

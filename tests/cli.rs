@@ -102,6 +102,40 @@ fn verify_and_parts() {
         records(d.path(), &["parts", "s.tsvz"]).1,
         "0\t\ts.tsvz\t\n1\ta\ts.tsvz.a.gz\tactive,gzip\n"
     );
+    // Damage without a digest that differs: 1, and a word that `-q` leaves (0.2.13: 0, and none).
+    fs::write(d.path().join("s.tsvz"), "a\tx\n\0\0\n").unwrap();
+    let (code, out, err) = records(d.path(), &["-q", "verify", "s.tsvz"]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(
+        err,
+        "tsvz: s.tsvz: the store holds damaged data, which reads pass over\n"
+    );
+}
+
+#[test]
+fn a_first_part_that_was_compressed_beside_numbered_parts_is_read_and_scrubbed() {
+    // `gzip s.tsvz` in a store of several parts took its rows out of every read.
+    let old: String = (0..200).map(|i| format!("a\t{}\n", i * i)).collect(); // (something to compact)
+    let d = store(&format!("#_rotate_#\trename\n{old}a\t1\nb\t2\n"));
+    let at = |name: &str| d.path().join(name);
+    let gz = tsvz::codec::encode_member(tsvz::Codec::Gzip, &fs::read(at("s.tsvz")).unwrap());
+    fs::write(at("s.tsvz.gz"), gz.unwrap()).unwrap();
+    fs::remove_file(at("s.tsvz")).unwrap();
+    fs::write(at("s.tsvz.5"), "b\nc\t3\n").unwrap();
+    let rows = (0, "a\t1\nc\t3\n".to_string(), String::new());
+    assert_eq!(records(d.path(), &["read", "s.tsvz"]), rows);
+    assert_eq!(records(d.path(), &["set", "s.tsvz", "a", "9"]).0, 0);
+    let last = fs::read_to_string(at("s.tsvz.5")).unwrap();
+    assert_eq!(last, "b\nc\t3\na\t9\n", "appended to the last part");
+    assert_eq!(records(d.path(), &["scrub", "s.tsvz"]).0, 0);
+    let mut names: Vec<_> = fs::read_dir(d.path())
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["s.tsvz.0.rotated.gz", "s.tsvz.2.gz", "s.tsvz.5"]);
+    let rows = (0, "a\t9\nc\t3\n".to_string(), String::new());
+    assert_eq!(records(d.path(), &["read", "s.tsvz"]), rows);
 }
 
 #[test]

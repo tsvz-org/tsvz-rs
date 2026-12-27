@@ -54,7 +54,7 @@ pub(crate) fn delete(ctx: &mut Ctx) -> Result<i32, Error> {
                 | Record::Marker { key, .. } => crate::loose::name(&key, ctx.format.delimiter),
             })
             .collect();
-        let options = ctx.options(Scope::All, false);
+        let options = ctx.options(Scope::All);
         match maint::delete_loose(&ctx.store, &options, &keys)? {
             maint::LooseDelete::Appended(n) => ctx.info(&format!("appended {n} tombstones")),
             maint::LooseDelete::Rewrote => {
@@ -66,7 +66,7 @@ pub(crate) fn delete(ctx: &mut Ctx) -> Result<i32, Error> {
     }
     let d = ctx.format.delimiter;
     if ops::delete_needs_store(&records, d) {
-        records = match ctx.open(Scope::KeysOnly, false) {
+        records = match ctx.open(Scope::KeysOnly) {
             Ok(store) if store.incomplete() => {
                 diag!(
                     "tsvz: {}: could not read every part of the store; nothing was written",
@@ -162,7 +162,7 @@ fn settle(
     sync: bool,
     plan: &dyn Fn(&Store) -> Plan,
 ) -> Result<(Plan, Store), Error> {
-    let mut followed = ctx.options(scope, false);
+    let mut followed = ctx.options(scope);
     followed.once = false;
     let mut store = Store::open(&ctx.store, followed)?;
     let mut writer = writer(ctx)?;
@@ -172,11 +172,15 @@ fn settle(
         _ => Vec::new(),
     };
     loop {
-        let (mut done, _) = ops::settle(&mut store, &mut writer, sync, plan)?;
+        let (mut done, appended) = ops::settle(&mut store, &mut writer, sync, plan)?;
+        if let Some(e) = appended.and_then(|a| a.unsynced) {
+            // (the row, which is printed all the same: a script that took the `pop` for failed would drop it)
+            diag!("tsvz: fsync failed: {e}");
+        }
         if to_take_out(&done).is_empty() {
             return Ok((done, store));
         }
-        let options = ctx.options(Scope::All, false);
+        let options = ctx.options(Scope::All);
         let taken = maint::take_out(&ctx.store, &options, &mut || {
             store.refresh()?;
             done = plan(&store);
