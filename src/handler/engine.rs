@@ -757,13 +757,13 @@ impl Engine {
     fn maintain(&self, clear: bool) -> Response {
         let (result, said) = self.locked(|st| {
             self.batcher.barrier();
+            st.store = None; // (read again after it: its room is the scrub's meanwhile)
             let options = Engine::options(&st.said, &self.log);
             let outcome = if clear {
                 maint::clear(&self.path, &options)
             } else {
                 maint::scrub(&self.path, &options)
             };
-            st.store = None;
             self.fresh(st)?;
             Ok(match outcome? {
                 Outcome::Written | Outcome::Unchanged => Response::status(0),

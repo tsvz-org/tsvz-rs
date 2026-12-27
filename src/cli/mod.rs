@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::name::{self, Format};
-use crate::{Error, Options, Scope, Store, WarnFn, Warning, ops};
+use crate::{Error, Options, Record, Scope, Store, WarnFn, Warning, ops};
 use args::{Args, OutputFormat, Parsed};
 
 pub const USAGE: &str = "\
@@ -161,6 +161,8 @@ pub(crate) struct Ctx {
     pub table: bool,
     pub warn: WarnFn,
     pub out: BufWriter<StdoutLock<'static>>,
+    /// The records of a `set`, `append` or `delete`, once they are read ([`write::given`]).
+    pub records: Option<Vec<Record>>,
 }
 
 impl Ctx {
@@ -199,6 +201,7 @@ impl Ctx {
             table,
             warn,
             out: BufWriter::with_capacity(1 << 16, std::io::stdout().lock()),
+            records: None,
         })
     }
 

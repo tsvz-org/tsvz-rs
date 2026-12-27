@@ -1152,7 +1152,6 @@ fn a_connection_a_stopping_handler_closes_sends_reads_to_the_files() {
     assert_eq!(code, 0);
     let (listener, held) = stand_in_handler(dir.path(), &s);
     let (part, at) = (s.clone(), pointer::path_of(&s));
-    let (closed, sent) = std::sync::mpsc::channel();
     let handler = std::thread::spawn(move || {
         let _held = held;
         // The read's connection: closed once its request came, unanswered.
@@ -1160,11 +1159,10 @@ fn a_connection_a_stopping_handler_closes_sends_reads_to_the_files() {
         let mut request = String::new();
         BufReader::new(&conn).read_line(&mut request).unwrap();
         drop(conn);
-        // The write's: closed before its request comes; and nobody listens any more, so that a
+        // The write's: closed unread; and nobody listens any more, so that a
         // write made on the files too soon lands before the queue.
         drop(accept_within_10s(&listener));
         drop(listener);
-        closed.send(()).unwrap();
         std::thread::sleep(Duration::from_millis(500)); // writing its queue
         let mut file = fs::OpenOptions::new().append(true).open(part).unwrap();
         file.write_all(b"k\t9\n").unwrap();
@@ -1173,18 +1171,7 @@ fn a_connection_a_stopping_handler_closes_sends_reads_to_the_files() {
     let (code, out, err) = cli(dir.path(), &["get", "s.tsvz", "k"], b"");
     assert_eq!((code, out.as_str()), (0, direct.as_str()), "{err}");
     assert!(err.contains("using the files directly"), "{err}");
-    // `set -` sends once its input ends: here after its connection was closed.
-    let mut child = tsvz()
-        .current_dir(dir.path())
-        .args(["set", "s.tsvz", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    sent.recv().unwrap();
-    child.stdin.take().unwrap().write_all(b"k\tw\n").unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = run(dir.path(), &["set", "s.tsvz", "-"], b"k\tw\n");
     handler.join().unwrap();
     let said = text(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{said}");
@@ -2565,6 +2552,31 @@ fn a_handler_that_hangs_up_sends_a_read_and_a_set_to_the_files() {
     fs::copy(pointer::path_of(&s), d.join("l.tsv.serve")).unwrap();
     assert_eq!(cli(d, &["get", "l.tsv", "k"], b"").0, 0);
     assert_eq!(contacts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_bulk_command_holds_no_connection_while_its_input_comes() {
+    // `producer | tsvz set s.tsvz -` was a client of the server from its start: it kept an idle one from stopping,
+    // and where the server was stopped meanwhile, input with a marker line failed though none of it was sent.
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "a\t1\n");
+    let mut served = Served::start(&s, &["--x-idle-timeout", "1"]);
+    let mut set = tsvz()
+        .current_dir(dir.path())
+        .args(["set", "s.tsvz", "-"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = set.stdin.take().unwrap();
+    input.write_all(b"b\t2\n").unwrap();
+    assert_eq!(served.wait(), 0, "idle, for all it knows");
+    input.write_all(b"#_defaults_#\td\nc\n").unwrap();
+    drop(input);
+    let out = set.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let left = fs::read_to_string(&s).unwrap();
+    assert_eq!(left, "a\t1\nb\t2\n#_defaults_#\td\nc\n");
 }
 
 #[test]

@@ -203,16 +203,18 @@ pub(crate) fn fields_table(header: &[&str], rows: &[Vec<String>], cols: usize) -
     render(Some(&head), &cells, &widths, "|", "+")
 }
 
-/// The width of the terminal on stdout; `$COLUMNS` when it cannot be read; else 240.
+/// The width of the terminal on stdout; `$COLUMNS` when it cannot be read or says 0 (`script` without a terminal of
+/// its own); else 240.
 pub(crate) fn terminal_columns() -> usize {
     // SAFETY: TIOCGWINSZ only writes the `winsize` passed in.
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) } == 0 {
+    if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
         return ws.ws_col as usize;
     }
     std::env::var("COLUMNS")
         .ok()
         .and_then(|c| c.parse().ok())
+        .filter(|&c| c > 0)
         .unwrap_or(240)
 }
 

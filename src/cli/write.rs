@@ -87,8 +87,12 @@ pub(crate) fn delete(ctx: &mut Ctx) -> Result<i32, Error> {
 }
 
 /// The records a `set`, `append` or `delete` is given (§20.2): its arguments, or for `-` standard
-/// input, read as records in the store's variant (§20.3.1).
-pub(crate) fn given(ctx: &Ctx) -> Result<Vec<Record>, Error> {
+/// input, read as records in the store's variant (§20.3.1), once: a routed command has read it before it asked for the
+/// handler.
+pub(crate) fn given(ctx: &mut Ctx) -> Result<Vec<Record>, Error> {
+    if let Some(records) = ctx.records.take() {
+        return Ok(records);
+    }
     let delete = ctx.args.op == "delete";
     let args = &ctx.args.args;
     if *args != ["-"] {

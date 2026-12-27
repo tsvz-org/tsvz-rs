@@ -27,8 +27,9 @@ pub(crate) fn get(ctx: &mut Ctx) -> Result<i32, Error> {
 }
 
 pub(crate) fn has(ctx: &mut Ctx) -> Result<i32, Error> {
-    let store = ctx.open(Scope::KeysOnly)?;
-    Ok(ops::has(&store, &ctx.args.args[0]))
+    let key = ctx.args.args[0].clone();
+    let store = ctx.open(Scope::Keys(vec![key.clone()]))?;
+    Ok(ops::has(&store, &key))
 }
 
 pub(crate) fn len(ctx: &mut Ctx) -> Result<i32, Error> {

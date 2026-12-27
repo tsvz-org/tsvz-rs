@@ -163,6 +163,8 @@ struct Table {
     slots: Vec<Option<Slot>>,
     index: HashMap<Box<str>, usize>,
     live: usize,
+    /// Every slot before this one is free: a queue taken from its front steps over none of them.
+    first: usize,
     cells: bool,
     wanted: Option<HashSet<String>>,
 }
@@ -199,6 +201,7 @@ impl Table {
             return;
         }
         self.slots.retain(Option::is_some);
+        self.first = 0;
         for (i, slot) in self.slots.iter().enumerate() {
             if let Some(slot) = slot {
                 if let Some(at) = self.index.get_mut(&*slot.key) {
@@ -246,6 +249,10 @@ impl Sink for Table {
             while self.slots.last().is_some_and(Option::is_none) {
                 self.slots.pop(); // a queue taken from its end steps over none
             }
+            while self.slots.get(self.first).is_some_and(Option::is_none) {
+                self.first += 1;
+            }
+            self.first = self.first.min(self.slots.len());
             self.compact();
         }
     }
@@ -1238,8 +1245,7 @@ impl Store {
     /// Live keys and rows in first-appearance order (§3.4).
     pub fn iter(&self) -> impl Iterator<Item = (&str, Row<'_>)> {
         let width = self.width();
-        self.table
-            .slots
+        self.table.slots[self.table.first..]
             .iter()
             .flatten()
             .map(move |s| (&*s.key, row_of(s, width)))
@@ -1783,6 +1789,45 @@ mod tests {
         let keys: Vec<&str> = s.iter().map(|(k, _)| k).collect();
         assert_eq!(keys, ["c", "z"]);
         assert!(!s.incomplete());
+    }
+
+    #[test]
+    fn the_first_row_is_found_without_a_step_over_the_rows_that_were_taken() {
+        // `popitem first` through a handler stepped over the slot of each row taken before it: 1 ms a row, half a
+        // million rows into the queue.
+        let format = name::format_of(Path::new("s.tsvz")).unwrap();
+        let mut table = Table::new(&Scope::All, format);
+        let binding = Replay::new(format, false, None).binding();
+        let mut there: Vec<u32> = Vec::new();
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rows = 0;
+        for _ in 0..20_000 {
+            (x, rows) = ((x ^ (x << 13)).rotate_left(7).wrapping_mul(5), rows + 1);
+            // Rows come, the first go, and now and then any other does; at times all of them.
+            match x % 8 {
+                0..=3 => {
+                    table.put(&rows.to_string(), Cells::default(), &binding);
+                    there.push(rows);
+                }
+                4..=6 if !there.is_empty() => table.delete(&there.remove(0).to_string()),
+                7 if !there.is_empty() => {
+                    let at = (x >> 8) as usize % there.len();
+                    table.delete(&there.remove(at).to_string());
+                }
+                _ => {}
+            }
+            if x % 4000 == 9 {
+                there.drain(..).for_each(|k| table.delete(&k.to_string()));
+            }
+            let first = table.slots.get(table.first).map(|slot| match slot {
+                Some(slot) => slot.key.parse().unwrap(),
+                None => panic!("a free slot"),
+            });
+            assert_eq!(first, there.first().copied());
+            assert!(table.slots[..table.first].iter().all(Option::is_none));
+            assert_eq!(table.live, there.len());
+        }
+        assert!(rows > 1000 && !there.is_empty());
     }
 
     #[test]
