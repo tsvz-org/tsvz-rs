@@ -311,7 +311,8 @@ struct How<'a> {
 }
 
 /// Make `raw` a part's bytes in place, keeping the file (§18.7, §19.8), under the write lock, for which other writers
-/// wait no longer than this takes: the part was read without it, and `took` tells what they have done to it since.
+/// wait no longer than this takes: the part was read without it (but for a later try's read), and `took` tells what
+/// they have done to it since.
 /// Ok(None): it is to be read again ([`held_now`]), or a program without the lock appended to it while it was written
 /// ([`overwrite`]); Ok(Some(false)): it already held these bytes.
 fn rewrite(
@@ -756,12 +757,13 @@ fn write_kept(
 }
 
 /// Compact a store with §19.4 fidelity (§20.2 `scrub`). A one-part store is compacted in place
-/// (§19.8), under its lock: the read before takes none, and what other programs append to it meanwhile
-/// stays, behind the new content, byte for byte (§18.8). In a multi-part store, the parts before the active
-/// one, which no writer appends to (§17.7), are snapshotted into a new part between them and the active one
-/// when an ordinal is free there (§19.2: written aside, checked, then linked in whole, so readers see the
-/// parts before or after it, never a part being rewritten), else compacted into the last of them, in
-/// place; then `#_rotate_#` applies to the parts the snapshot holds (§19.5). The active part is
+/// (§19.8), under its lock: the reads before take none, but for the last try's, and what other programs
+/// append to it meanwhile stays, behind the new content, byte for byte (§18.8). In a multi-part store, the
+/// parts before the active one, which no writer appends to (§17.7), are snapshotted into a new part between
+/// them and the active one when an ordinal is free there (§19.2: written aside, checked, then linked in whole,
+/// so readers see the parts before or after it, never a part being rewritten), else compacted into the last of
+/// them, in place (as where that part cannot be linked in, or cannot be given their access control list's
+/// group); then `#_rotate_#` applies to the parts the snapshot holds (§19.5). The active part is
 /// never touched, so writers go on appending. A part rewritten in place is first written to a
 /// recovery copy beside it, removed once the part holds it. A multi-part scrub is refused, with
 /// nothing written, when those parts cannot be read whole or hold checksum segments (§15),

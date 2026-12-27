@@ -825,8 +825,9 @@ entries go last, in the same commit as the change:
   `pop` printed to such a file lost its row.
 - Original design was wrong because: a file closes itself in Rust, and an error of that goes nowhere.
 - What it costs: nothing to speak of on a local disk (two system calls); on a network one what the close would cost right after.
-- One more thing to know: Linux's NFS client answers every close with the same error until a sync takes it. As first built, one that a server
-  away for a moment had left failed every later append from that host. So a sync takes it, and a write that is refused is made once more.
+- One more thing to know: by the kernel's source (not run on a share), Linux's NFS client answers every close of a file with the same error until a
+  sync takes it. As first built, one that a server away for a moment had left would have failed every later append to that file from that host.
+  So a sync takes it, and a write that is refused is made once more.
 - Lesson: ask for the last answer that a write can get while you can still undo the write.
 
 ## 2026-12-27 A stop waits for what was taken and takes nothing more
@@ -873,8 +874,9 @@ entries go last, in the same commit as the change:
   anything where the file is as long as it was but was written to, as where a program that takes no lock is copying another file over it. The part is
   read again then. A loose `clear` takes away the lines that say how many columns the file has, so a deletion that is kept would be a row.
 - What to watch: since a scrub now gets to its rewrite beside `>>`, it comes oftener to the instant between the last look at the file's length and
-  the cut, in which such a row is lost: 29 rows in 14,357 scrubs beside 100 to 11,700 rows a second (beside 100 a second one row in some 5,000
-  scrubs). The copy of the new content that is there for a rewrite that fails has to hold the kept rows too.
+  the cut, in which such a row is lost: 29 rows in 14,357 scrubs beside 100 to 11,700 rows a second (beside 100 a second, reckoned from that
+  instant, one row in some 5,000 scrubs that have something to cut). The copy of the new content that is there for a rewrite that fails has to
+  hold the kept rows too.
 - Looked at and left out: a checksum line among the kept ones, whose segment can begin in what was compacted: the first one that is read is not
   verified (§15.3).
 - Lesson: before you shut others out for a step, ask what their change takes back of the work done. What only adds is taken over in the short step

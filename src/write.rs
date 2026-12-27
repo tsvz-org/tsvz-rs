@@ -348,8 +348,9 @@ pub(crate) fn sync(file: &File, how: fn(&File) -> io::Result<()>) -> io::Result<
 /// for it, which has a network or FUSE file system send what it holds, as the close that follows would; others do
 /// nothing. A file system that knows no such question says so with the errors of [`CANNOT_SYNC`]. An error is told once:
 /// NFS goes on answering every close with it until a sync has taken it, that of an old write (a server that was away for a
-/// moment) too, and each later one was refused for it. So [`Writer::write_batch`] writes what is refused once more. (macOS asks a
-/// file system only as the last descriptor goes: nothing is learnt there.)
+/// moment) too, and each later one would be refused for it (read from the kernel's source, not run on a share). So
+/// [`Writer::write_batch`] writes what is refused once more. (macOS asks a file system only as the last descriptor goes:
+/// nothing is learnt there.)
 pub(crate) fn taken(file: &impl std::os::fd::AsRawFd) -> io::Result<()> {
     // SAFETY: fcntl makes a new descriptor of the one that `file` keeps open, and close closes that one alone.
     unsafe {
