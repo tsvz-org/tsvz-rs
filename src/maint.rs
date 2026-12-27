@@ -296,8 +296,8 @@ struct How<'a> {
     /// What other programs have appended since the read stays, behind the new content: this one leaves a reader in the
     /// state that the old one left it in, as for any row that is appended after a scrub. Else the part is read again.
     keep: bool,
-    /// The copy of the new content that is there while the part is written ([`write_recovery`]).
-    recovery: Option<&'a Path>,
+    /// The copy of the new content that is there while the part is written ([`write_recovery`]): its file and its path.
+    recovery: Option<(&'a File, &'a Path)>,
     /// The part's old bytes are first copied to a `.damaged-` backup ([`copy_damaged`]), just before the rewrite, once
     /// the part is the one read and holds other bytes. The backup's path is put here, for the caller to tell
     /// ([`tell_kept`]) once the lock is let go.
@@ -326,17 +326,16 @@ fn rewrite(
             lock::lock(&opened).map_err(io)?
         }
     };
-    let (file, recovery) = (held.file(), how.recovery);
+    let (file, recovery) = (held.file(), how.recovery.map(|(_, path)| path));
     let old = match held_now(path, file, took)? {
         Some(now) if now.appended.is_empty() => now.bytes,
         Some(now) if how.keep => {
             raw.extend_from_slice(&now.bytes[took.stamp.size as usize..]);
-            if let Some(copy) = recovery {
+            if let Some((mut copy, path)) = how.recovery {
                 // (all there is of these rows too, should the part be left damaged)
-                let io = |e: io::Error| Error::io(copy, e);
-                let mut to = OpenOptions::new().append(true).open(copy).map_err(io)?;
-                to.write_all(&now.appended).map_err(io)?;
-                sync(&to, File::sync_all).map_err(io)?;
+                let io = |e: io::Error| Error::io(path, e);
+                copy.write_all(&now.appended).map_err(io)?;
+                sync(copy, File::sync_all).map_err(io)?;
             }
             now.bytes
         }
@@ -1077,7 +1076,7 @@ fn attempt(
     // in place: the rewrite reserves its length first, so it still changes nothing when even
     // that does not fit. A copy-on-write one gives no such promise: refused there.
     let recovery = match write_recovery(store, &target.path, &content) {
-        Ok(path) => Some(path),
+        Ok(copy) => Some(copy),
         Err(e) if !multi && (may_not(&e) || no_room(&e) && overwrites_in_place(&target.path)) => {
             let why = match no_room(&e) {
                 true => "no room for a recovery copy of the new content".to_string(),
@@ -1096,12 +1095,12 @@ fn attempt(
         Err(e) => return Err(e),
     };
     let drop_copy = || {
-        if let Some(copy) = &recovery {
+        if let Some((_, copy)) = &recovery {
             let _ = std::fs::remove_file(copy);
         }
     };
     let damaged_before = earlier.as_ref().is_some_and(|e| e.lossy().is_some());
-    if let (true, Some(copy)) = (multi, &recovery) {
+    if let (true, Some((_, copy))) = (multi, &recovery) {
         let same = reads_as(copy, &s).and_then(|alone| match earlier {
             Some(earlier) if alone => reads_as_after(earlier, copy, &s),
             _ => Ok(alone),
@@ -1139,7 +1138,7 @@ fn attempt(
                 &took,
                 How {
                     keep: true,
-                    recovery: recovery.as_deref(),
+                    recovery: recovery.as_ref().map(|(file, path)| (file, path.as_path())),
                     rows_of: if multi { prefix } else { &[] },
                     ..How::default()
                 },
@@ -1551,8 +1550,8 @@ fn stem_and_ext(store: &Path) -> (String, String) {
 /// Write the new content of `part` to a recovery copy beside it, private and synced, before the
 /// part is rewritten in place (§19.8 is not crash-atomic): `<part>.scrub-<time>-<pid>-<n>.<ext>`
 /// (`n` counts this process's copies), a plain store of its own (no part of this store) that a
-/// crash would leave behind.
-fn write_recovery(store: &Path, part: &Path, content: &[u8]) -> Result<PathBuf, Error> {
+/// crash would leave behind. Its file, for what else is to go behind the content, and its path.
+fn write_recovery(store: &Path, part: &Path, content: &[u8]) -> Result<(File, PathBuf), Error> {
     static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let (mut file, path) = loop {
         let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1581,7 +1580,7 @@ fn write_recovery(store: &Path, part: &Path, content: &[u8]) -> Result<PathBuf, 
         let _ = std::fs::remove_file(&path);
         return Err(io(e));
     }
-    Ok(path)
+    Ok((file, path))
 }
 
 /// Whether the recovery copy reads as the store it compacts: the same rows (padding aside, §3.6)
@@ -3717,9 +3716,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
         fs::write(&p, "a\t1\n").unwrap();
-        let a = write_recovery(&p, &p, b"a\t1\n").unwrap();
-        let b = write_recovery(&p, &p, b"a\t1\n").unwrap();
+        let (_, a) = write_recovery(&p, &p, b"a\t1\n").unwrap();
+        let (_, b) = write_recovery(&p, &p, b"a\t1\n").unwrap();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_row_that_comes_during_a_scrub_goes_into_the_copy_that_the_scrub_made() {
+        // Whatever has the copy's name by then.
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let (p, other) = (at("s.tsvz"), at("other"));
+        fs::write(&p, "a\t1\na\t2\n").unwrap();
+        fs::write(&other, "as it was\n").unwrap();
+        let (folder, to, row) = (dir.path().to_path_buf(), other.clone(), set(&p, "w"));
+        let named = move || {
+            let copy = files(&folder).into_iter().find(|f| f.contains(".scrub-"));
+            let copy = folder.join(copy.unwrap());
+            fs::rename(&copy, folder.join("the copy")).unwrap();
+            std::os::unix::fs::symlink(to, copy).unwrap();
+            row();
+        };
+        meanwhile(vec![nothing(), Box::new(named)]);
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        assert_eq!(rows(&p), [["a", "2"], ["w", "1"]]);
+        assert_eq!(fs::read_to_string(other).unwrap(), "as it was\n");
+        let copy = fs::read_to_string(at("the copy")).unwrap();
+        assert!(copy.ends_with("a\t2\nw\t1\n"), "{copy:?}");
     }
 
     #[test]
