@@ -195,7 +195,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   The figures since 0.2.14 and that a `scrub` meets the instant more often: chief's decision C1602, 2026-12-27, not the user's
   words; to undo, the user says: "a scrub gives up as soon as it sees a writer without the lock". Narrowed in 0.2.15: a row that
   comes while the file is rewritten no longer counts as a try, and none of those is lost on macOS either (read, not run). Widened in 0.2.15: beside a program that
-  never pauses a row can be lost where 0.2.14 gave up, and the deletion beside a `clear`: @Q27@
+  never pauses a row can be lost where 0.2.14 gave up, and the deletion beside a `clear`: chief's decision C1640, 2026-12-27, not the
+  user's words; to undo: "a scrub gives up as soon as it sees a writer without the lock".
 
 ### A `scrub` beside a program that appends in blocks can drop half a line
 - Kind: deferred
@@ -215,7 +216,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - The way out: `scrub` again, and look at the rows that were written around that time.
 - Why: a kill ends a write between two pages, and a disk that loses its power may keep any of the pages that were not synced.
 - Revisit when: somebody meets it.
-- Approved: @Q24@
+- Approved: chief's decision C1640, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "look for a rewrite that leaves none of these".
 
 ### Without room for the new content twice, a kill can leave a store of one part half written
 - Kind: known limitation
@@ -225,7 +226,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - The way out: make room first; the disk needs the size of the store once more.
 - Why: a disk that cannot hold both has a moment with neither, and to refuse would take away the `scrub` that makes room.
 - Revisit when: somebody loses rows so.
-- Approved: @Q25@
+- Approved: chief's decision C1640, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "refuse a rewrite without room for both".
 
 ### A `pop` from a file of one column whose rewrite fails can have taken its row
 - Kind: known limitation
@@ -234,7 +235,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - The way out: look for the row; put it back by hand. Keep a queue in two columns: there a `pop` appends one line.
 - Why: the row is out of the file before the disk has said that it is.
 - Revisit when: somebody loses a job so.
-- Approved: @Q26@
+- Approved: chief's decision C1640, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "a line that deletes in a file of one column".
 
 ### On btrfs, ZFS, a Mac and network file systems nothing is rewritten without room for the new content twice
 - Kind: known limitation
