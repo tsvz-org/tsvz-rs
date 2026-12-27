@@ -57,9 +57,10 @@ pub struct Options {
     /// (§19.10.3): a rewrite reads all it compacts. [`Options::verify`] reads every part too
     /// (§19.10.4).
     pub(crate) every_part: bool,
-    /// The caller tells by the parts' stamps whether another program wrote to them meanwhile, and reads
-    /// again itself (a rewrite; its planner is given each line once): this read does not look.
-    pub(crate) stamped: bool,
+    /// A read for a rewrite: it takes no more of a part than was there as it was opened, and of the last one no more
+    /// than this many bytes, and says what it took ([`Took`]), by which the rewrite tells whether another program
+    /// wrote to it meanwhile, and how. (This read does not look: a rewrite's planner is given each line once.)
+    pub(crate) upto: Option<u64>,
     /// The store is read once: what a [`Store::refresh`] compares ([`Follow::known`]) is not taken
     /// (of 100 MB in 5 to 13 ms, where a `get` takes 60).
     pub(crate) once: bool,
@@ -302,6 +303,58 @@ impl Known {
 
     fn value(&self) -> (u32, u32) {
         (self.crc32.clone().finalize(), self.crc32c)
+    }
+}
+
+/// The bytes that a read for a rewrite took of the last part ([`Options::upto`]): all that it held as it was opened.
+#[derive(Clone, Debug)]
+pub(crate) struct Took {
+    /// The part as it was opened.
+    pub stamp: Stamp,
+    known: Known,
+    codec: Option<Codec>,
+    /// They end within a line, or within a member of a compressed part.
+    open: bool,
+}
+
+impl Took {
+    /// What other programs have appended to the part since, uncompressed, where `now` is all that it holds and `stamp`
+    /// its own: whole lines, that can stand behind the part's new content as they stand behind its old one. None
+    /// where it is to be read again: it does not begin with the bytes that were read; it, or what was read, ends
+    /// within a line or a member; or it was written to and is no longer, as where a program that takes no lock copies
+    /// another file over it.
+    pub(crate) fn appended<'b>(
+        &self,
+        stamp: &Stamp,
+        now: &'b [u8],
+    ) -> std::io::Result<Option<Cow<'b, [u8]>>> {
+        let size = usize::try_from(self.stamp.size).unwrap_or(usize::MAX);
+        let Some((read, rest)) = now.split_at_checked(size) else {
+            return Ok(None);
+        };
+        let mut known = Known::default();
+        known.update(read);
+        if known.value() != self.known.value() || rest.is_empty() && *stamp != self.stamp {
+            return Ok(None);
+        }
+        if rest.is_empty() {
+            return Ok(Some(rest.into()));
+        }
+        // (behind a part that held nothing, the header that another program began it with would be a comment)
+        let (mut text, mut whole) = (Cow::Borrowed(rest), !self.open && size > 0);
+        if let Some(codec) = self.codec {
+            let mut lines = Vec::new();
+            codec::read_items(codec, rest, &mut |item| {
+                match item {
+                    Item::Data(out) => lines.extend_from_slice(&out),
+                    _ => whole = false,
+                }
+                whole
+            })?;
+            text = lines.into();
+        }
+        whole &= text.ends_with(b"\n");
+        Ok(whole.then_some(text))
     }
 }
 
@@ -707,6 +760,8 @@ pub struct Store {
     /// Read only the first this many parts (a prefix to snapshot, §19.2).
     limit: Option<usize>,
     pub(crate) follow: Follow,
+    /// What a read for a rewrite took of the last part.
+    took: Option<Took>,
     /// A part kept changing while the store was read (an in-place rewrite, §19.8: an earlier one in any way, the
     /// last by more than appends), so the
     /// read may be torn; or a part could not be read for a reason that may pass ([`Store::skip`]).
@@ -899,6 +954,7 @@ impl Store {
                 unreadable: Vec::new(),
                 limit,
                 follow: Follow::default(),
+                took: None,
                 torn: false,
                 vanished: false,
                 overtaken: false,
@@ -1046,25 +1102,35 @@ impl Store {
         // to be made ready as it is read, for a tenth of a read more: so only where the part was written to
         // lately, as a program that goes on writing leaves it, and by a read that follows one overtaken. (A
         // compressed part is not read from one end to the other: its bytes are taken before it.)
-        let looks = last && !self.options.stamped;
+        let limit = self.options.upto.map(|upto| upto.min(stamp.size));
+        let (looks, takes) = (last && limit.is_none(), last && limit.is_some());
         let closer = looks && (self.again || stamp.lately());
-        let mut known = (last && (!self.options.once || closer)).then(Known::default);
+        let mut known = (last && (!self.options.once || closer || takes)).then(Known::default);
+        let upto = limit.unwrap_or(u64::MAX);
         let before = match part.codec {
-            Some(_) if closer => {
-                Known::of(&file, stamp.size).map_err(|e| Error::io(&part.path, e))?
+            Some(_) if closer || takes => {
+                Known::of(&file, stamp.size.min(upto)).map_err(|e| Error::io(&part.path, e))?
             }
             _ => None,
         };
+        // Whether what was read ends within a line, or within a member.
+        let mut open = false;
         match part.codec {
             Some(codec) => {
-                got = codec::read_items(codec, &file, &mut |item| match item {
-                    Item::Data(out) => framer.push(&out, &mut |l| feed.line(l)),
+                let bytes = codec::Upto(&file, upto);
+                got = codec::read_items(codec, &bytes, &mut |item| match item {
+                    Item::Data(out) => {
+                        open = false;
+                        framer.push(&out, &mut |l| feed.line(l))
+                    }
                     Item::CutShort { offset, out } => {
+                        open = true;
                         feed.damage();
                         feed.replay.cut_short(offset);
                         framer.push(&out, &mut |l| feed.line(l))
                     }
                     Item::Corrupt { offset, out } => {
+                        open = true;
                         feed.damage();
                         match feed.replay.corrupt(offset, out.len()) {
                             Policy::Recover => framer.push(&out, &mut |l| feed.line(l)),
@@ -1082,8 +1148,10 @@ impl Store {
             }
             None => {
                 let mut buf = vec![0u8; 1 << 20];
+                let mut bytes = (&file).take(upto);
+                let mut going = true;
                 loop {
-                    let n = match (&file).read(&mut buf) {
+                    let n = match bytes.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => n,
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -1093,8 +1161,10 @@ impl Store {
                     if let Some(known) = &mut known {
                         known.update(&buf[..n]);
                     }
-                    if !framer.push(&buf[..n], &mut |l| feed.line(l)) {
-                        break;
+                    open = buf[n - 1] != b'\n';
+                    going = going && framer.push(&buf[..n], &mut |l| feed.line(l));
+                    if !going && !takes {
+                        break; // (else on to the end: what a stop left unread goes too)
                     }
                 }
             }
@@ -1110,6 +1180,20 @@ impl Store {
                     Some((len, known)) => !begins_with(&file, len, known).map_err(io)?,
                     None => true,
                 };
+        }
+        if takes {
+            let codec = part.codec;
+            let read = match codec {
+                Some(_) => before,
+                None => known.clone().filter(|_| got == stamp.size),
+            };
+            let open = open || codec.is_some() && !framer.tail().is_empty();
+            self.took = read.map(|known| Took {
+                stamp,
+                known,
+                codec,
+                open,
+            });
         }
         if self.replay.stopped.is_some() {
             return Ok(());
@@ -1428,6 +1512,11 @@ impl Store {
     pub(crate) fn reload(&mut self) -> Result<Refreshed, Error> {
         *self = Store::open_limited(&self.path, self.options.clone(), self.limit, self.dirs)?;
         Ok(Refreshed::Reloaded)
+    }
+
+    /// What a read for a rewrite took of the last part; None where the read did not come to it, or it was cut meanwhile.
+    pub(crate) fn took(&self) -> Option<&Took> {
+        self.took.as_ref()
     }
 
     /// The last part's stamp at the last look: its bytes up to then at least were read.

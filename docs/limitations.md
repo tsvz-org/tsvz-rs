@@ -167,7 +167,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   its user, warns that it writes no such copy (one that has to keep a `.damaged-` copy fails there instead).
   And give `tsvz serve` time before a SIGKILL (systemd's `TimeoutStopSec`).
 - Why: a rewrite in place is not crash-atomic (§19.8), and a file put in the part's place by a rename would lose what
-  other writers append to the old one. TSVZ.py has the same limit.
+  other writers append to the old one. TSVZ.py had the same limit up to 5.30; since 5.31 it writes the new
+  content behind the old one first (§19.8).
 - Revisit when: somebody's store is cut this way, or the specification gets a mark that says a part is being rewritten.
 - Approved: chief's decision C1131, 2026-12-23, not the user's words. To undo, the user says: "a read must fail when a
   scrub was cut". Widened by a directory that takes no file, and the way out with its warning: chief's decision C1427,
@@ -175,12 +176,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A `scrub` or `clear` beside a program whose writes no lock holds back can give up, or lose a row
 - Kind: known limitation
-- What the operator sees: no lock holds back a program that takes none (`>>`), nor, on a cifs (SMB) mount of a Linux client before 7.0,
-  any program while a `scrub` or `clear` reads. Where such a write comes during each of three tries at a one-part store or a loose file,
-  both exit 1 (`the store kept changing`) and rewrite nothing. A row that comes while the file is rewritten stays, and counts as such a
-  write; one that comes in the instant between the look at the file's size and the cut is still lost, and on macOS one that comes
-  while a rewrite makes the file longer can be. (Up to 0.2.12 every row that `>>`
-  wrote during the rewrite was: 1 of 59 in one of two runs, scrubs in a loop at 20 MB.)
+- What the operator sees: nothing holds back a program that takes no lock (`>>`). What it appends while a `scrub` or `clear` reads
+  a store of one part stays (since 0.2.14). What it appends while the file is rewritten counts as a try: where that happens
+  three times, both exit 1 (`the store kept changing`) and rewrite nothing, as beside two programs that append without a pause.
+  A row that comes in the instant between the last look at the file's size and the cut is lost: 1 of 11,000 rows in 7,500
+  scrubs beside 100 rows a second, none of 1,800 in 6,300 beside 20. On macOS one that comes while a rewrite makes the file
+  longer can be too. In a loose file a `clear`, and a `delete` where it has one column, count every row that comes while they
+  read as a try, on a cifs (SMB) mount of a Linux client before 7.0 those of `tsvz set` too.
 - The way out: write with `tsvz set` or `append`; on such a mount, or with `>>`, stop the writers for the scrub.
 - Why: a rewrite in place cannot hold back an append that takes no lock.
 - Revisit when: somebody's nightly `scrub` fails this way, or loses a row.

@@ -579,6 +579,17 @@ impl Source for std::fs::File {
     }
 }
 
+/// The first bytes of a file, this many, as if it ended there.
+pub(crate) struct Upto<'f>(pub &'f std::fs::File, pub u64);
+
+impl Source for Upto<'_> {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        let left = usize::try_from(self.1.saturating_sub(offset)).unwrap_or(usize::MAX);
+        let n = left.min(buf.len());
+        Source::read_at(self.0, &mut buf[..n], offset)
+    }
+}
+
 /// How many compressed bytes are read at a time: what `decode_alone` feeds a decoder in one call.
 const PAGE: usize = 1 << 16;
 

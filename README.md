@@ -167,6 +167,10 @@ after upgrading.
 - **A `pop` or `popitem` whose deletion the disk could not sync** (`--sync`, or `#_write_ack_#` `disk`) prints its row
   and exits 0, with the error, as the row is out of the store. It exited 1, and the row could be gone. `tsvz stop` and
   `serve` exit 1 then.
+- **`scrub` and `clear` no longer hold other programs back while they read a store, and keep what those append
+  meanwhile.** Writers wait for the rewrite alone. So a row that comes during a `clear` of a `.tsvz` store is there after
+  it (a loose file is still cleared of it), and a `scrub` gets through beside `>>` (at 100 rows a second none of a 3 MB store
+  did). A row that `>>` writes in the very instant of the cut can still be lost ([docs/limitations.md](docs/limitations.md)).
 - **`scrub` and `clear` keep the line that took a store's defaults off** (`#_defaults_#` alone). A `TSVZed` with
   `defaults=` found none, and wrote its own in again.
 - **Checksum lines that tsvz-rs does not check** (`md5`, `sha1`, `sha512`, which TSVZ.py does) are named: `verify` warns that

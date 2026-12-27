@@ -848,3 +848,26 @@ entries go last, in the same commit as the change:
   would have to be known, and a mistake in it shows to nobody.
 - Lesson: who may read a thing made of several is said by what they have in common; where that cannot be told, leave it to its owner and say so,
   rather than work out a rule of your own.
+
+## 2026-12-27 A scrub keeps what others append while it reads
+- Changed: a `scrub` of a store of one part, and a `clear` of a `.tsvz` one, take no lock for a read any more. Under the lock for the rewrite
+  they look whether the file still begins with the bytes that were read (both CRCs), and what comes after those goes behind the new content,
+  byte for byte. As TSVZ.py since 5.28. A `clear` of a loose file reads again under the lock, as before.
+- Why we had to change: since 0.2.10 a scrub that a write had overtaken read again with every other writer held back: up to 3.4 s at 160 MB of
+  text, and 3.2 s in a `.gz` (now 1.7 s and 0.08 s, on the same busy host). And a program that takes no lock (`>>`) at 100 rows a second made a
+  third of the scrubs of a 1.5 MB store give up, and all of a 3 MB one.
+- Original design was wrong because: it took every write for one that makes the read worthless. An append takes back nothing of what was read, and
+  a compacted part leaves a reader in the state the old one left it in anyway, since rows are appended after every scrub. A test compares the two
+  byte for byte: rows that come during a scrub, and the same rows after one.
+- What went: the locked read of a scrub, the copy of a damaged part through a lock already held, and the look at the clock for a write that
+  came a moment ago (the bytes say it).
+- What is not kept: a line or a compressed member that is not whole; what comes to a file that held nothing (its first line is a header there); and
+  anything where the file is as long as it was but was written to, as where a program that takes no lock is copying another file over it. The part is
+  read again then. A loose `clear` takes away the lines that say how many columns the file has, so a deletion that is kept would be a row.
+- What to watch: since a scrub now gets to its rewrite beside `>>`, it comes oftener to the instant between the last look at the file's length and
+  the cut, in which such a row is lost: 1 of 11,000 rows in 7,500 scrubs beside 100 rows a second, none of 1,800 in 6,300 beside 20. The copy
+  of the new content that is there for a rewrite that fails has to hold the kept rows too.
+- Looked at and left out: a checksum line among the kept ones, whose segment can begin in what was compacted: the first one that is read is not
+  verified (§15.3).
+- Lesson: before you shut others out for a step, ask what their change takes back of the work done. What only adds is taken over in the short step
+  that is locked anyway.
