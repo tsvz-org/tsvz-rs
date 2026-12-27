@@ -371,6 +371,9 @@ pub fn setdefault(store: &Store, requested: &str, values: &[String]) -> Plan {
         let cells = row.to_vec();
         return Plan::Show { key, cells };
     }
+    if !requested.is_empty() && read(requested).is_empty() {
+        return Plan::Exit(3); // (a key of blanks alone, where they are stripped: no read shows its row)
+    }
     let written = Cells::from_values(values.iter().map(|v| read(v)));
     let width = store.width();
     let cells = Row::new(&written, &markers.defaults, markers.fill_empty, width).to_vec();
@@ -469,16 +472,10 @@ pub fn parse_records(
         }
         let no_key = || say(format!("skipped line {n}, which has an empty key"));
         if !format.strict {
-            // A loose line is read as a reader reads it (`loose::parse`): a comment, an empty line
-            // or an empty key is nothing, a `#_defaults_#` line is a record. A first field that
-            // begins with `#` and is not exactly `#_defaults_#` is skipped, even where a reader
-            // reads the line as defaults (docs/silent-choices.md).
-            let first = text.split(d as char).next().unwrap_or("");
-            if first.starts_with('#') && first != crate::loose::DEFAULTS {
-                return true;
-            }
+            // A comment, an empty line and an empty key are nothing, as to a reader.
             let Some(cells) = crate::loose::parse(&text, d, true) else {
-                if !text.trim_start_matches('\0').is_empty() {
+                let bare = text.trim_start_matches('\0');
+                if !(bare.is_empty() || bare.starts_with('#')) {
                     no_key();
                 }
                 return true;
@@ -1141,6 +1138,14 @@ mod tests {
             }
             _ => panic!("missing"),
         }
+        // A key that is stripped to nothing: no read shows its row, so none is printed, and none written.
+        assert!(matches!(
+            setdefault(&s, " ", &strings(&["v"])),
+            Plan::Exit(3)
+        ));
+        let (_d, kept) = open("#_strip_trailing_whites_#\tfalse\n");
+        let done = setdefault(&kept, " ", &strings(&["v"]));
+        assert!(matches!(done, Plan::Put { key, .. } if key == " "));
         let (_d, empty) = open("");
         // (a tab is written `<sep>`, and a reader strips what is written: it stays, and what is before it)
         for (value, read) in [("v", "v"), ("v\t", "v\t"), ("v \t ", "v \t"), ("#x ", "#x")] {
@@ -1257,28 +1262,31 @@ mod tests {
     }
 
     #[test]
-    fn loose_bulk_input_skips_the_hash_lines_tsvz_py_skips() {
-        // Bulk input keeps only the exact `#_defaults_#` of the `#` lines: a reader would read
-        // `#_defaults_# ` as a defaults line and `#_defaults_#x` as a row, and bulk input writes
-        // neither (docs/silent-choices.md).
+    fn loose_bulk_input_takes_the_lines_that_a_reader_reads() {
+        // `#_defaults_# ` is a line of defaults to a reader and `#_defaults_#x` a row; 0.2.14 left both out without a word.
         let tsv = Format {
             delimiter: b'\t',
             strict: false,
         };
-        let input = b"#_defaults_# \tP\n#_defaults_#x\t1\n#c\t1\n#_defaults_#\tP\na\tx\n";
-        let got = parse_records(input, tsv, false, Path::new("-"), None);
+        let warned = Arc::new(Mutex::new(Vec::new()));
+        let w = warned.clone();
+        let warn: WarnFn = Arc::new(move |x: &Warning| w.lock().unwrap().push(x.message.clone()));
+        let input = b"#_defaults_# \tP\n#_defaults_#x\t1\n#c\t1\n#_rotate_#\t1\n\n \t1\na\tx\n";
+        let row = |key: &str, value: &str| Record::Data {
+            key: key.into(),
+            values: strings(&[value]),
+        };
         assert_eq!(
-            got,
+            parse_records(input, tsv, false, Path::new("-"), Some(&warn)),
             [
-                Record::Data {
-                    key: "#_defaults_#".into(),
-                    values: strings(&["P"])
-                },
-                Record::Data {
-                    key: "a".into(),
-                    values: strings(&["x"])
-                },
+                row("#_defaults_#", "P"),
+                row("#_defaults_#x", "1"),
+                row("a", "x")
             ]
+        );
+        assert_eq!(
+            *warned.lock().unwrap(),
+            ["skipped line 6, which has an empty key"]
         );
     }
 

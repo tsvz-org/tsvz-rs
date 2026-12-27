@@ -1038,9 +1038,8 @@ fn a_loose_write_names_its_cells_as_a_reader_does() {
         2
     );
     assert_eq!(file(dir, "f.tsv"), "k\tv\na\t5\n");
-    // Bulk input: the `#_defaults_#` line is a record; any other line whose first field begins
-    // with `#` is skipped, though a reader reads `#_defaults_# ` as a defaults line and
-    // `#_defaults_#x` as a row (0.2.0 skipped the exact line too: docs/silent-choices.md).
+    // Bulk input: each line that a reader reads as something, `#_defaults_# ` as a line of defaults and
+    // `#_defaults_#x` as a row; the others that begin with `#` are comments.
     let all = ["--format", "records", "set", "f.tsv", "-"];
     assert_eq!(run_in(dir, &all, b"#_defaults_#\tD\n#c\tx\nb\t2\n").0, 0);
     assert_eq!(file(dir, "f.tsv"), "k\tv\na\t5\n#_defaults_#\tD\nb\t2\n");
@@ -1050,12 +1049,14 @@ fn a_loose_write_names_its_cells_as_a_reader_does() {
         run_in(dir, &del, b"#_defaults_# \tP\n#_defaults_#x\t1\n").0,
         0
     );
-    assert_eq!(file(dir, "f.tsv"), before);
+    let gone = before + "#_defaults_#\n#_defaults_#x\n";
+    assert_eq!(file(dir, "f.tsv"), gone);
     assert_eq!(
         run_in(dir, &all, b"#_defaults_#x\t1\n#_defaults_# \tP\n").0,
         0
     );
-    assert_eq!(file(dir, "f.tsv"), before);
+    let set = gone + "#_defaults_#x\t1\n#_defaults_#\tP\n";
+    assert_eq!(file(dir, "f.tsv"), set);
     // setdefault on a file that is not there names the key as a reader does, as every loose key
     // is (0.2.0 and the build before this named `a ` as given).
     assert_eq!(

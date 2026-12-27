@@ -71,3 +71,4 @@ Claude Code read returns, measured 2026-11-15), ask the user.
 - **2026-12-27 A rewrite says every row wherever a kill ends it**: change a file so that it is right at every step, to readers that know nothing of the change; what needs a mend (a copy kept beside it, an undo) needs somebody who comes to make it, and after a kill nobody does.
 - **2026-12-27 A clear of several parts deletes only what it read**: before you write what a read decided, look under the lock at what came since; a deletion by name takes whatever has that name by then.
 - **2026-12-27 A quiet check still says what it did not check**: what a check left undone is part of its answer, however little the caller wants to hear.
+- **2026-12-27 Bulk input takes what a reader reads**: take over the reason of a behaviour, not one version's behaviour: ask what the other program meant, and write that rule once.

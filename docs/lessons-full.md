@@ -917,3 +917,11 @@ entries go last, in the same commit as the change:
 - Why we had to change: a script that ran `verify -q` got 0 and no word for a store of which nothing had been checked.
 - Original design was wrong because: `-q` drops warnings, and this was one. It is no detail of a check that was made, it says that none was.
 - Lesson: what a check left undone is part of its answer, however little the caller wants to hear.
+
+## 2026-12-27 Bulk input takes what a reader reads
+- Changed: `set -`, `append -` and `delete -` on a `.tsv`-family file take each line that a reader reads as something: `#_defaults_# ` (a blank at its
+  end) as the line of defaults and `#_defaults_#x` as a row, as TSVZ.py 5.32 does. Other lines that begin with `#` are comments, as before.
+- Why we had to change: `tsvz read f.tsv | tsvz set g.tsv -` left such a row out without a word.
+- Original design was wrong because: it copied what TSVZ.py 5.18 did with these lines, which was a slip there and is mended since. The rule beside it
+  (a line is what a reader makes of it) was right for them too.
+- Lesson: take over the reason of a behaviour, not one version's behaviour: ask what the other program meant, and write that rule once.
