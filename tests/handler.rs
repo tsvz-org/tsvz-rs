@@ -1423,29 +1423,36 @@ const NO_SYNC: &str = "#include <errno.h>\nint fdatasync(int fd) { errno = EIO; 
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
-fn a_scrub_whose_rewrite_cannot_be_synced_keeps_its_copy() {
-    // The disk fails once the copy of the new content is synced: the part reads as before, from memory, and the
-    // disk can hold any mix of the old and the new. So the copy stays, and the command says where it is.
-    let dir = tempfile::tempdir().unwrap();
-    let source = "#include <errno.h>\nint fsync(int fd) { static int n; if (!n++) return 0; errno = EIO; return -1; }\n";
-    let so = shim(dir.path(), source);
-    store(dir.path(), "a\t1\na\t2\n");
-    let out = tsvz()
-        .current_dir(dir.path())
-        .args(["scrub", "s.tsvz"])
-        .env("LD_PRELOAD", &so)
-        .output()
-        .unwrap();
-    let said = text(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{said}");
-    assert!(
-        said.contains("the part is damaged; its new content is in"),
-        "{said}"
-    );
-    let mut names = fs::read_dir(dir.path()).unwrap().map(|f| f.unwrap().path());
-    let copy = names.find(|p| p.to_str().unwrap().contains(".scrub-"));
-    let copy = fs::read_to_string(copy.expect("the copy")).unwrap();
-    assert_eq!(copy, "#_version_#\t1\na\t2\n");
+fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
+    // The disk fails at the first sync, when the first copy of the new content is behind the old one, or at a later one, when
+    // the content goes over the old one: the file says every row either way.
+    for good in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!(
+            "#include <errno.h>\nint fsync(int fd) {{ static int n; if (n++ < {good}) return 0; errno = EIO; return -1; }}\n"
+        );
+        let so = shim(dir.path(), &source);
+        let row = |i: usize, v: &str| format!("key{i}\t{}\n", v.repeat(9));
+        let rows = |v: &str| (0..900).map(|i| row(i, v)).collect::<String>();
+        let s = store(dir.path(), &(rows("old") + &rows("new")));
+        let scrub = |command: &mut Command| {
+            let out = command.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
+            out.output().unwrap()
+        };
+        let out = scrub(tsvz().env("LD_PRELOAD", &so));
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        let read = || {
+            let out = tsvz().args(["read"]).arg(&s).output().unwrap();
+            text(&out.stdout)
+        };
+        assert!(read() == rows("new"), "{good}");
+        assert_eq!(scrub(&mut tsvz()).status.code(), Some(0));
+        assert!(read() == rows("new"), "{good}");
+        assert_eq!(
+            fs::read_to_string(&s).unwrap(),
+            "#_version_#\t1\n".to_string() + &rows("new")
+        );
+    }
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

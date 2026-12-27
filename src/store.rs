@@ -822,6 +822,25 @@ impl Store {
         Ok(self)
     }
 
+    /// What a reader would see of the store at `path` if `content` were all that it holds: for a check, as
+    /// [`Store::read_after`].
+    pub(crate) fn holding(path: &Path, content: &[u8]) -> Result<Store, Error> {
+        let format = name::format_of(path).ok_or_else(|| Error::BadPath(path.into()))?;
+        let options = Options {
+            scope: Scope::All,
+            ..Options::default()
+        };
+        Ok(Store::unread(path, format, options).with_part(content, true))
+    }
+
+    /// This read continued with a part that holds `content`; `first`: it is the store's first.
+    pub(crate) fn with_part(mut self, content: &[u8], first: bool) -> Store {
+        let (replay, table) = (&mut self.replay, &mut self.table);
+        replay.begin_part(&self.path, first);
+        Framer::new().push(content, &mut |l| replay.line(l, table));
+        self
+    }
+
     /// This read continued with `lines` as if they were appended to the last part: what a reader then
     /// reads, whatever is written there since. The store is not refreshed after it.
     #[cfg(feature = "cli")]
@@ -935,37 +954,8 @@ impl Store {
                 warnings: hold.sink(),
                 ..options.clone()
             };
-            let mut replay = Replay::new(format, options.verify, attempt.warnings.clone());
-            if !format.strict {
-                replay.lines = options.lines.clone();
-            }
-            // A loose rewrite works on the lines it keeps and reads no row: no key is wanted.
-            let no_rows = Scope::Keys(Vec::new());
-            let scope = if options.lines.is_some() && !format.strict {
-                &no_rows
-            } else {
-                &options.scope
-            };
-            let mut store = Store {
-                replay,
-                table: Table::new(scope, format),
-                path: path.clone(),
-                format,
-                options: attempt,
-                parts: Vec::new(),
-                unreadable: Vec::new(),
-                limit,
-                follow: Follow::default(),
-                took: None,
-                torn: false,
-                vanished: false,
-                overtaken: false,
-                again,
-                last: None,
-                dirs,
-                start: 0,
-                marked: false,
-            };
+            let mut store = Store::unread(&path, format, attempt);
+            (store.limit, store.dirs, store.again) = (limit, dirs, again);
             let loaded = store.load(below, &hold);
             if loaded.is_err() || store.start == 0 || store.marked {
                 hold.release();
@@ -976,6 +966,41 @@ impl Store {
             }
             below = store.start;
             dirs = store.dirs;
+        }
+    }
+
+    /// The store at `path` of which nothing is read yet.
+    fn unread(path: &Path, format: Format, options: Options) -> Store {
+        let mut replay = Replay::new(format, options.verify, options.warnings.clone());
+        if !format.strict {
+            replay.lines = options.lines.clone();
+        }
+        // A loose rewrite works on the lines it keeps and reads no row: no key is wanted.
+        let no_rows = Scope::Keys(Vec::new());
+        let scope = if options.lines.is_some() && !format.strict {
+            &no_rows
+        } else {
+            &options.scope
+        };
+        Store {
+            replay,
+            table: Table::new(scope, format),
+            path: path.to_path_buf(),
+            format,
+            options,
+            parts: Vec::new(),
+            unreadable: Vec::new(),
+            limit: None,
+            follow: Follow::default(),
+            took: None,
+            torn: false,
+            vanished: false,
+            overtaken: false,
+            again: false,
+            last: None,
+            dirs: parts::DirTrust::default(),
+            start: 0,
+            marked: false,
         }
     }
 

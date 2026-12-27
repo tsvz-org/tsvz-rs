@@ -2155,9 +2155,9 @@ fn a_write_fails_part_way(text: &str) {
 }
 
 #[test]
-fn a_scrub_on_a_disk_too_full_for_its_recovery_copy_still_compacts() {
-    // Scrubbing is how a full disk gets room back: with no room for the copy of the new
-    // content, a part that shrinks is rewritten in place without one, as TSVZ.py does.
+fn a_scrub_on_a_disk_too_full_for_a_second_copy_still_compacts() {
+    // Scrubbing is how a full disk gets room back: with no room for a second copy of the new
+    // content, a part that shrinks is rewritten without one, and nothing is said of it, as TSVZ.py does.
     struct Mounted(std::path::PathBuf);
     impl Drop for Mounted {
         fn drop(&mut self) {
@@ -2183,7 +2183,7 @@ fn a_scrub_on_a_disk_too_full_for_its_recovery_copy_still_compacts() {
     fs::write(dir.path().join("s.tsvz"), &content).unwrap();
     let (code, _, err) = run_in(dir.path(), &["scrub", "s.tsvz"], b"");
     assert_eq!(code, 0, "{err}");
-    assert!(err.contains("recovery copy"), "{err}");
+    assert_eq!(err, "");
     let (code, out, _) = run_in(dir.path(), &["len", "s.tsvz"], b"");
     assert_eq!((code, out.trim()), (0, "10000"));
     let (_, out, _) = records(dir.path(), &["get", "s.tsvz", "k00042"]);
@@ -2192,7 +2192,53 @@ fn a_scrub_on_a_disk_too_full_for_its_recovery_copy_still_compacts() {
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(left, ["s.tsvz"], "no recovery file left behind");
+    assert_eq!(left, ["s.tsvz"], "no other file is left");
+}
+
+#[test]
+fn a_scrub_past_a_limit_on_the_file_s_size_is_made_without_a_second_copy() {
+    // As on a full disk: `ulimit -f` leaves the file room to become shorter, or as long as it is to be, but not to hold its
+    // content twice. Where it leaves no room for the content either, the file stays as it was.
+    use std::os::unix::process::CommandExt;
+    let rows = |n: usize, v: &str| (0..n).map(|i| format!("k{i}\t{v}\n")).collect::<String>();
+    let version = "#_version_#\t1\n".to_string();
+    for (text, new, room, done) in [
+        (
+            rows(900, "old") + &rows(900, "new"),
+            rows(900, "new"),
+            0,
+            true,
+        ),
+        (rows(900, "new"), rows(900, "new"), 14, true),
+        (rows(900, "new"), rows(900, "new"), 13, false),
+    ] {
+        let dir = store(&text);
+        let limit = libc::rlimit {
+            rlim_cur: (text.len() + room) as libc::rlim_t,
+            rlim_max: (text.len() + room) as libc::rlim_t,
+        };
+        let mut scrub = tsvz();
+        scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
+        // SAFETY: between fork and exec only setrlimit, which is async-signal-safe.
+        unsafe {
+            scrub.pre_exec(move || match libc::setrlimit(libc::RLIMIT_FSIZE, &limit) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            });
+        }
+        let out = scrub.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            (out.status.success(), err.is_empty()),
+            (done, done),
+            "{err}"
+        );
+        let left = fs::read_to_string(dir.path().join("s.tsvz")).unwrap();
+        assert!(
+            left == if done { version.clone() + &new } else { text },
+            "{room}"
+        );
+    }
 }
 
 #[test]

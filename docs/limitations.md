@@ -10,7 +10,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   in-place rewrite part way, and a delete made in that moment can be lost. (Since 0.2.13 a read that a rewrite overtook
   is made again, ten reads in all. What is left is a read that begins once a rewrite has begun to write and ends before it cuts
   the file, or before it is done where the new content is no shorter: nothing that the read looks at changes meanwhile. That is
-  microseconds on a local disk, and longer where the write is held up.) Compatibility needs nothing on Linux:
+  microseconds on a local disk, and longer where the write is held up. Since TSVZ.py 5.31 and tsvz-rs 0.2.15 the file says every row at
+  each step of a rewrite, so this is left beside older ones, and where a disk has no room for a second copy.) Compatibility needs nothing on Linux:
   tsvz-rs's whole-file write lock conflicts with every 5.3 lock (its appends now also wait for Python readers,
   since byte 0 is inside its whole-file lock: slower, not wrong). On macOS tsvz-rs takes `flock` as 5.3 does (since
   0.2.0), which also excludes 5.2's `lockf` (TSVZ's macOS CI job checked it, 2026-11-04), so it holds there too.
@@ -170,33 +171,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   says: "a pop through tsvz serve must never lose its row to a kill", or "a delete must hold while a popped row is put
   back".
 
-### A `scrub` killed while it rewrites a part in place can leave a store whose reads miss rows
-- Kind: deferred
-- What the operator sees: after a SIGKILL, an out-of-memory kill or a power cut in the middle of a `scrub`, a part can be
-  half rewritten: the new bytes, then the rest of the old ones. In a store of several parts that is compacted in place a
-  read can then miss rows, says only `ignored N uncommitted bytes`, and exits 0 (5 of 6 kills of a store of 250,001 rows:
-  about a tenth of them missing). Such a store is compacted in place where no number is free between its parts (1, 2, 3),
-  and, with free numbers (10, 20, 30), where no new part can be had: on a file system without hard links, and in a `scrub`
-  by a user outside the group of the parts before the newest, where those have an access control list. A store of one part
-  kept every value in 30 kills, though 6 were half rewritten; another shape could lose rows. A `clear` cut before it was
-  done leaves the rows there. The same whether a handler or the command scrubs.
-- The way out: the scrub's whole new content lies beside the part, in `PART.scrub-<time>-<pid>-<n>.<ext>`, a store of its
-  own that `tsvz read` shows. Take it only where rows are missing: a `scrub` that was cut before it came to the part, by a
-  Ctrl-C too, leaves the part whole and that copy beside it, and rows written since the scrub began to read are not in it.
-  Stop the programs that write to the store and put that content in the part's place, with
-  the part's owner and mode. The copy is never compressed: for a compressed part compress it first (`zstd < COPY > PART`),
-  or the store reads as empty there. A `scrub` of a store of one part on a full disk, or in a directory that takes no file from
-  its user, warns that it writes no such copy (one that has to keep a `.damaged-` copy fails there instead).
-  And give `tsvz serve` time before a SIGKILL (systemd's `TimeoutStopSec`).
-- Why: a rewrite in place is not crash-atomic (§19.8), and a file put in the part's place by a rename would lose what
-  other writers append to the old one. TSVZ.py had the same limit up to 5.30; since 5.31 it writes the new
-  content behind the old one first (§19.8), which tsvz-rs does not do yet.
-- Revisit when: 0.2.15: take that way of rewriting over from TSVZ.py.
-- Was a known limitation: chief's decision C1131, 2026-12-23, not the user's words (to undo it then: "a read must fail
-  when a scrub was cut"), widened by a directory that takes no file, and the way out with its warning, by chief's decision
-  C1427, 2026-12-25 (to undo then: "tsvz-rs Q18 again"), until C1603, 2026-12-27, chief's decision, not the user's words;
-  to undo: "tsvz-rs Q23 again".
-
 ### A `clear` of a store of several parts deletes a new value of an old key that comes while it reads
 - Kind: deferred
 - What the operator sees: a store of several parts holds `k`; a `tsvz set STORE k new` answers 0 while a `clear` of the store reads it,
@@ -205,17 +179,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - The way out: set the value again after the `clear`, or let no program write while it runs.
 - Why: such a `clear` appends a deletion for each key that it read, behind whatever was appended meanwhile.
 - Revisit when: 0.2.15: delete no key that was written since the `clear` read the store.
-- Noted: 2026-12-27, found by the review of 0.2.14; a deferral, not asked.
-
-### A `scrub` beside a program that appends with `>>` without a pause gives up
-- Kind: deferred
-- What the operator sees: exit 1, `the store kept changing`, and nothing is rewritten, as long as a program appends to the store with
-  `>>` without a pause (0.2.14: 146 of 152 tries; TSVZ.py 5.32: none).
-- The way out: stop that program for the `scrub`, or have it write with `tsvz set` or `append`, which wait for the rewrite.
-- Why: a row that comes while the new content is written has the old content put back and the store read again. TSVZ.py moves such rows up
-  behind the new content and then cuts.
-- Revisit when: 0.2.15: move the late rows up and then cut, as TSVZ.py does, together with the crash-safe rewrite (the entry "A `scrub`
-  killed while it rewrites a part in place", C1131).
 - Noted: 2026-12-27, found by the review of 0.2.14; a deferral, not asked.
 
 ### From a Mac, a write to a full or over-quota NFS share can be answered and never stored
@@ -241,21 +204,21 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A `scrub` or `clear` beside a program whose writes no lock holds back can give up, or lose a row
 - Kind: known limitation
 - What the operator sees: nothing holds back a program that takes no lock (`>>`). What it appends while a `scrub` or `clear` reads
-  a store of one part stays (since 0.2.14; not for a `clear` of a loose file, below). What it appends while the file is rewritten
-  stays, and counts as a try: where that happens three times, both exit 1 (`the store kept changing`) and rewrite nothing.
-  A row that comes in the instant between the last look at the file's size and the cut is lost. That is 2 µs, as before 0.2.14
-  (TSVZ.py 5.32: 3 µs): 29 rows in 14,357 scrubs beside 100 to 11,700 rows a second; beside 100 a second, reckoned from that
-  instant, one row in some 5,000 scrubs that have something to cut. A `scrub` now gets to that instant more often than
-  0.2.13's, which often gave up first. On macOS one that comes while a rewrite makes the file longer can be lost too. In a
-  loose file a `clear`, and a `delete` where it has one column, count every row that comes while they read as a try, on a
-  cifs (SMB) mount of a Linux client before 7.0 those of `tsvz set` too.
+  a store of one part, or while a file is rewritten, stays (not what comes while a `clear` of a loose file reads, below). A
+  row that comes in the instant between the last look at the file's size and the cut is lost: some 4 µs, as before 0.2.15, 70 rows
+  in 39,145 scrubs beside 100 to 1,000 rows a second; beside 100 a second one row in some 2,500 scrubs. Beside one that appends
+  300,000 to 500,000 rows a second without a pause it was one row in five scrubs, where 0.2.14 gave up in one of six and lost none.
+  In a loose file a `clear`, and a `delete` where it has one column, are tried again for a row that comes while they read, on a
+  cifs (SMB) mount of a Linux client before 7.0 also for one of `tsvz set`; so is each of them for a line that is not whole.
+  After three tries they exit 1 (`the store kept changing`) and rewrite nothing.
 - The way out: write with `tsvz set` or `append`; on such a mount, or with `>>`, stop the writers for the scrub.
 - Why: a rewrite in place cannot hold back an append that takes no lock.
 - Revisit when: somebody's nightly `scrub` fails this way, or loses a row.
 - Approved: chief's decision C1252, 2026-12-24, not the user's words. To undo, the user says: "no entry for it".
   Narrowed in what is lost, widened in what counts as a try: chief's decision C1427, 2026-12-25; to undo: "tsvz-rs Q18 again".
   The figures since 0.2.14 and that a `scrub` meets the instant more often: chief's decision C1602, 2026-12-27, not the user's
-  words; to undo, the user says: "a scrub gives up as soon as it sees a writer without the lock".
+  words; to undo, the user says: "a scrub gives up as soon as it sees a writer without the lock". Narrowed in 0.2.15: a row that
+  comes while the file is rewritten no longer counts as a try, and none of those is lost on macOS either.
 
 ### A `.zst` part whose damaged header asks for a large window ends a read where there is not that much memory
 - Kind: known limitation

@@ -866,8 +866,9 @@ pub(crate) fn another_program(act: impl FnMut(&str) + 'static) {
 
 /// Where another program can come between two steps of an append, for a test ([`MEANWHILE`]): once the
 /// parts are `listed`, the part `opened`, or found `gone`, its size `sized`, and while a file that did not
-/// hold still is `waited` for.
-fn meanwhile(_at: &str) {
+/// hold still is `waited` for. And of a rewrite ([`crate::inplace`]): once its end is `looked` at, the first copy `copied`
+/// and the content `written`.
+pub(crate) fn meanwhile(_at: &str) {
     #[cfg(test)]
     MEANWHILE.with(|m| {
         if let Some(act) = m.borrow_mut().as_mut() {

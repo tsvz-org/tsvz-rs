@@ -22,6 +22,7 @@ pub mod escape;
 #[doc(hidden)]
 pub mod frame;
 pub mod handler;
+mod inplace;
 #[doc(hidden)]
 pub mod lock;
 mod loose;

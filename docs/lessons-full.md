@@ -882,3 +882,21 @@ entries go last, in the same commit as the change:
 - Lesson: before you shut others out for a step, ask what their change takes back of the work done. What only adds is taken over in the short step
   that is locked anyway. (For a `scrub`, and a `clear` of a `.tsvz`, the lock of 2026-12-24 is held for the third and last read alone, no
   longer for the second.)
+
+## 2026-12-27 A rewrite says every row wherever a kill ends it
+- Changed: a rewrite in place (a `scrub`, a `clear`, a `delete` or `pop` in a file of one column) puts the new content behind the old one and
+  syncs it, then over the old one and syncs it, moves up what programs that take no lock (`>>`) have appended meanwhile, and cuts the file, as
+  TSVZ.py does since 5.31 (`src/inplace.rs`). Gone are the copy of the new content beside the part (`PART.scrub-<time>-...`), the old bytes put
+  back after a write that failed, the space reserved before it, and the error `the part is damaged`: 299 lines.
+- Why we had to change: a SIGKILL, a power cut or an out-of-memory kill in the middle of the write left the new bytes and then the rest of the
+  old ones: after 5 of 6 kills of a `scrub` of a store of several parts with 250,001 rows about a tenth of them were missing, at exit 0. And beside
+  `>>` without a pause a scrub gave up (146 of 152 tries): a row that came while the file was written had the old bytes put back.
+- Original design was wrong because: it looked at a reader beside the rewrite and at a write that fails, where the program is there to mend what
+  it did. After a kill nobody is: the copy beside the part held every row, and no reader looks there.
+- What was run: every write, cut and sync of a rewrite is recorded, and what the file holds between any two of them and at each end of a page in
+  one is read, by tsvz-rs, 0.2.14 and TSVZ.py 5.30 and 5.32; so is what a disk can hold that has all pages since the last sync but one, or one alone.
+- What is left, in both tools: a file that is longer until its next rewrite, with its keys perhaps in another order; and rare shapes in which a cut
+  rewrite shows a row too many or a cell of another row's rules (keys that end in blanks where the strip setting changed on the way, a compressed
+  part whose members split a line). Where there is no room for the content twice, the old way.
+- Lesson: change a file so that it is right at every step, to readers that know nothing of the change. What needs a mend needs somebody who
+  comes to make it.

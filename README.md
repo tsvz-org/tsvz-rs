@@ -145,6 +145,27 @@ share a store: their file locks exclude each other. Where the specification leav
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
 
+## Upgrading to 0.2.15 from 0.2.14
+
+Upgrade if you `scrub` stores where a job can be killed or the power can fail. The store format, the handler protocol and
+the library's documented API are as before. Restart a running `tsvz serve` after upgrading.
+
+- **A `scrub`, or a `delete` or `pop` in a file of one column, that is killed no longer loses rows.** The new content goes
+  behind the old one first, then over it, then the file is cut. After a kill the file is longer until its next `scrub`, holds
+  rows twice, and can list its keys in another order. (A `clear` that is killed can leave rows.) TSVZ.py up to 5.30 stops at
+  such a place in a compressed `.tsv`-family file: read that with 5.31 or newer. A power cut can still leave a row too many,
+  or, in a `.tsv`-family file, an older value.
+- **While it runs it needs room for the new content a second time.** Without that (a full disk, a quota, `ulimit -f`) it goes
+  over the old content at once, as before, and a kill can then leave the part half written.
+- **No `PART.scrub-<time>-...` copy is written any more,** and the warnings about it are gone. One that a killed `scrub` of an
+  older version left can go once the store reads whole.
+- **A `scrub` gets through beside a program that appends with `>>` without a pause;** it gave up with exit 1. A row written in
+  the very instant of the cut can still be lost ([docs/limitations.md](docs/limitations.md)).
+- A script that reads the file itself, without `tsvz`, can meet each row twice, and `#_rewriting_#` lines, while a `scrub` runs
+  or after a killed one.
+- A `scrub` takes about a tenth to a quarter longer (100 MB: 1.9 s for 1.8), no more memory, and other writers wait up to a
+  fifth longer. A `pop` from a file of one column syncs two or three times, not once: keep a queue in two columns.
+
 ## Upgrading to 0.2.14 from 0.2.13
 
 Upgrade if you `scrub` or `clear` stores that programs write to, run `verify` in a script, or keep `tsvz serve`

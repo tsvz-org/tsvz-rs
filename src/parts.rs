@@ -492,7 +492,7 @@ pub(crate) fn fine_times(store: &Path) -> bool {
 
 /// What tsvz relies on of the file system a statfs describes: whether it sets a directory's
 /// change time at every name made, renamed or removed in it ([`DirTrust`]), and whether it
-/// overwrites a file's blocks in place, so that the space a rewrite reserves first is really there
+/// overwrites a file's blocks in place, so that new content can go over the old one without room for more
 /// (not a copy-on-write one, which needs new blocks to overwrite). One table, for both: a local
 /// kernel file system it knows; nothing of any other (FUSE, network, overlay, HFS+).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
