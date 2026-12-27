@@ -1349,14 +1349,15 @@ fn snapshot_temp(store: &Path, target: &Path, suffix: Option<&str>) -> PathBuf {
 
 /// `mode` narrowed for a file of group `gid` that holds the rows of parts with `metas`: every
 /// bit but its owner's read and write (they let the owner rewrite it, and scrub again, even
-/// when old parts were made read-only) is no more than in every part; group bits go when the
-/// parts are not all of its group. Group and others can neither read nor write the rows more
-/// than in every part they come from.
+/// when old parts were made read-only) is no more than in every part. Where a part is of another
+/// group, the group bits go, and the others, among whom that group's members then count, get no
+/// more than it had. Group and others can neither read nor write the rows more than in every part
+/// they come from.
 fn closed_mode(mode: u32, metas: &[std::fs::Metadata], gid: u32) -> u32 {
     use std::os::unix::fs::MetadataExt;
     let mut shared = metas.iter().fold(mode & 0o7177, |m, meta| m & meta.mode());
-    if metas.iter().any(|m| m.gid() != gid) {
-        shared &= !0o070;
+    for part in metas.iter().filter(|m| m.gid() != gid) {
+        shared &= !0o070 & (part.mode() >> 3 | !0o007);
     }
     (mode & 0o600) | shared
 }
@@ -3591,6 +3592,24 @@ mod tests {
         assert_eq!(rows(&p), [["a", "2"], ["b", "1"], ["c", "1"]]);
         let names = files(dir.path());
         assert!(names.contains(&"s.tsvz.3.rotated".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn the_others_of_a_new_part_get_no_more_than_a_group_that_is_not_kept() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, "").unwrap();
+        // The mode of a new part for this one, the new part of the same group (0) or of another (1).
+        let new = |mode, other: u32| {
+            fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+            let metas = [fs::metadata(&p).unwrap()];
+            closed_mode(0o666, &metas, metas[0].gid() + other)
+        };
+        assert_eq!(new(0o604, 0), 0o604);
+        // Its group, which may not read it, counts as others of the new part.
+        assert_eq!(new(0o604, 1), 0o600);
+        assert_eq!(new(0o646, 1), 0o604);
     }
 
     #[test]
