@@ -65,7 +65,7 @@ loaded and appends every write, so that many producers share one appender. While
 every acknowledged write durable and stops it. `tsvz stop` waits for what is under way (a `scrub`
 too), and exits 1 where the handler left its pointer file (the store's folder was renamed, it was
 killed, or a Ctrl-C ended a TSVZ.py handler's wait), is still there 30 s after it answered, or lost a
-write it had acknowledged or could not sync one.
+write it had acknowledged (a TSVZ.py handler at most warns of that) or could not sync one.
 
 ```bash
 tsvz serve people.tsvz &              # --x-idle-timeout 600 stops it after 10 idle minutes
@@ -146,48 +146,68 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 
 ## Upgrading to 0.2.14 from 0.2.13
 
-Stores, the handler protocol and the library's documented API need nothing. Restart a running `tsvz serve`
-after upgrading.
+Upgrade if you `scrub` or `clear` stores that programs write to, run `verify` in a script, or keep `tsvz serve`
+running. Stores, the handler protocol and the library's documented API need nothing.
 
-- **`tsvz verify` exits 1 where the store holds damaged data:** zero bytes in a line of a `.tsvz` store, or a
-  compressed member that is cut short or fails its check, in a loose file too. It exited 0, with a warning that `-q`
-  drops. A checksum that does not match is still 4: test for any code but 0. Half of an append under way looks the
-  same, so damage counts once a second look, 10 ms later, finds it at the same place; behind a slow `gzip >>`
+Before: a `scrub` of a store of several parts now exits 1 and writes nothing where a part has an access control list
+(`setfacl`, on Linux) and the parts do not all have the same list and group. Give them one of each, or no list. After:
+restart a running `tsvz serve`, while no `scrub` runs through it (0.2.13's stop cuts off one of more than 5 s).
+
+**Exit codes and output that a script may notice:**
+
+- **`tsvz verify` exits 1 where the store holds damaged data** (zero bytes in a line of a `.tsvz`, `.csvz` or `.psvz`
+  store; a compressed member that is cut short or fails its check, in a loose file too). It exited 0, with a warning. A
+  checksum that does not match is still 4: test for any code but 0. A slow `gzip >>` under way looks like damage:
   verify again. (`Client::verify` returns an error there.)
-- **`gzip s.tsvz` in a store of several parts no longer takes its rows out of every read:** the first part is read
-  under its new name.
-- **`tsvz serve` stops, at the next request, once the store's folder was renamed or `STORE.serve` is gone.** It went
-  on with whatever was at the old name: a `clear` of the renamed store emptied that one. A `get` or `set` then
-  works on the files; a `pop` or `clear` exits 1.
-- **`tsvz serve` keeps its socket in the temporary directory** (`$TMPDIR`, else `/tmp`), not under
-  `$XDG_RUNTIME_DIR`, which goes as its user's last session ends: no command reached the server any more.
-- **SIGTERM or Ctrl-C to `tsvz serve` cuts off nothing that a client asked for before it:** the server makes and answers
-  it first, however long that takes, and says so after a second. A `scrub` that went on for more than 5 s exited 1 though it
-  was done, as did the writes behind it. A Ctrl-C while `serve` still reads its store ends it at once.
-- **A `pop` or `popitem` whose deletion the disk could not sync** (`--sync`, or `#_write_ack_#` `disk`) prints its row
-  and exits 0, with the error, as the row is out of the store. It exited 1, and the row could be gone. `tsvz stop` and
-  `serve` exit 1 then.
-- **`scrub` and `clear` no longer hold other programs back while they read a store, and keep what those append
-  meanwhile.** Writers wait for the rewrite alone. So a row that comes during a `clear` of a `.tsvz` store is there after
-  it (a loose file is still cleared of it), and a `scrub` gets through beside `>>` (at 100 rows a second none of a 3 MB store
-  did). A row that `>>` writes in the very instant of the cut can still be lost ([docs/limitations.md](docs/limitations.md)).
-- **`scrub` and `clear` keep the line that took a store's defaults off** (`#_defaults_#` alone). A `TSVZed` with
-  `defaults=` found none, and wrote its own in again.
-- **Checksum lines that tsvz-rs does not check** (`md5`, `sha1`, `sha512`, which TSVZ.py does) are named: `verify` warns that
-  they are not verified, a `scrub` of one part keeps the part as it was in `PART.damaged-<time>`, and one of several parts
-  refuses them, as it does the others.
-- With `-q`, a command that could not read the whole store says so (exit 1 as before).
-- On a full or over-quota NFS share a write whose refusal comes as the file is closed fails; it was answered with exit 0.
-- A write says once where the rows go to a part whose number looks like a backup's (`cp s.tsvz s.tsvz.1`): such a copy is
-  a part of the store and takes every later row. Name copies `s.tsvz.bak`.
-- **A `scrub` of several parts goes by their access control lists** (`setfacl`, on Linux): the part it writes has the one that
-  all of them share. Where they differ, or only some have one, it is its owner's alone now, with a warning: set its list for
-  whoever is to read the store.
-- The `.damaged-<time>` copy of a part is its owner's alone (mode 0600), as TSVZ.py's: a job that collects them runs as
-  that user, or as root.
-- `popitem first` through `tsvz serve` no longer slows as a long queue is taken; `has` reads as little as `get`;
-  `producer | tsvz set STORE -` asks for the server only once its input has ended; `parts` and `verify` print whole paths on a
-  terminal that says it has no columns.
+- **A `pop` or `popitem` whose deletion could not be synced** (`--sync`, or `#_write_ack_#` `disk`) prints its row and
+  exits 0, with the error, `-q` or not: the row is out of the store. It exited 1. `tsvz stop` and `serve` exit 1 then.
+- With `-q`, a command that could not read the whole store says so (it exits 1, as before).
+- On Linux, a write that a full or over-quota NFS share refuses only as the file is closed fails. It exited 0, as it
+  still does on macOS.
+- A write whose rows go to a part that is numbered like a backup (`cp s.tsvz s.tsvz.1`, `.20261224`) warns, at each
+  command: such a copy is a part of the store and takes every later row. Name copies `s.tsvz.bak`. A store numbered 1,
+  2, 3 on purpose is warned too (`-q` drops it).
+
+**`scrub` and `clear`:**
+
+- **They hold other programs back while they rewrite, no longer while they read** (but for a third and last read,
+  where the store was changed under the two before), and keep what those append meanwhile. So a row that comes during a
+  `clear` of a `.tsvz` store of one part is there after it (of several parts, only a row of a new key is; a loose file is
+  still cleared of it), and a `scrub` gets through beside `>>`. A row that `>>` writes in the very instant of the cut can
+  still be lost, as before, and `>>` without a pause can still stop a `scrub`
+  ([docs/limitations.md](docs/limitations.md)). A served store answers nothing else until its `scrub` or `clear` is
+  done, as before.
+- Checksum lines of a kind that tsvz-rs does not know (`md5`, `sha1`, `sha512`, which TSVZ.py checks) are named:
+  `verify` warns that they are not verified and still exits 0 (`-q` drops the warning: check such a store with TSVZ.py).
+  A `scrub` of one part first copies it to `PART.damaged-<time>`, at every scrub that meets them (nothing removes the
+  copies), and fails where it cannot. One of several parts refuses them, as it does the other checksum lines.
+- A `.damaged-<time>` copy now has mode 0600, as TSVZ.py's, and the part's owner where the scrub runs as that user or
+  as root (else whoever ran it): a job that collects the copies runs as their owner, or as root.
+- Where parts are of different groups, what a `scrub` writes from them lets others do no more than a group that it
+  does not keep could.
+- They keep the line that took a store's defaults off (`#_defaults_#` alone).
+
+**`tsvz serve`:**
+
+- **It stops at the next request once the store's folder was renamed or `STORE.serve` is gone.** It went on with whatever
+  was at the old name: a `clear` of the renamed store emptied that one. The server does not make the request that finds
+  it so: a `get` or `set` then works on the files, a `pop` or `clear` exits 1.
+- **SIGTERM or Ctrl-C cuts off no request that the server has taken up:** it makes and answers each first, however long
+  that takes, and a second signal does not hurry it. (A `scrub` of more than 5 s exited 1 though it was done.) A request
+  still on its way is not made: a `get` or `set` then works on the files, a `pop` exits 1. Give it time before a SIGKILL
+  (systemd's `TimeoutStopSec`), which can leave a `scrub` half done. A Ctrl-C while `serve` still reads its store ends
+  it at once.
+- **Its socket is in the temporary directory** (`$TMPDIR`, else `/tmp`), not under `$XDG_RUNTIME_DIR`, which goes as its
+  user's last session ends: no command reached the server any more.
+- A client that sends to it without a pause can be served up to about a fifth slower (measured: from no difference to a
+  fifth): the server looks for `STORE.serve` before each request.
+
+**Also:** `gzip s.tsvz` in a store of several parts no longer takes its rows out of every read: the first part is read
+under its new name. So is a compressed copy that was left beside such a store (`gzip -k s.tsvz`), once `s.tsvz` is gone:
+its rows are read again where no later part replaces them, and a `scrub` renames it, under `#_rotate_# delete` too. Name
+copies `.bak`. `popitem first` through a server no longer slows as a long queue is taken; `has` reads as little as `get`;
+`set`, `append` and `delete` from standard input (`STORE -`) ask for the server only once the input has ended; `parts`
+and `verify` no longer cut every column down to its header on a terminal that says it has no columns.
 
 ## Upgrading to 0.2.13 from 0.2.12
 
