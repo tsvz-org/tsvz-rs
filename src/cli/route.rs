@@ -6,7 +6,9 @@ use std::time::Instant;
 use crate::cli::output::{Printer, stdout_error};
 use crate::cli::write;
 use crate::cli::{Ctx, NoSigpipe};
-use crate::handler::protocol::{Response, STOPPING, decode, decode_fields, field, setdefault_line};
+use crate::handler::protocol::{
+    ERROR, Response, STOPPING, decode, decode_fields, field, setdefault_line,
+};
 use crate::handler::server::STOP_WAIT;
 use crate::handler::{Client, pointer};
 use crate::ops::{self, Out, protocol_record};
@@ -201,11 +203,13 @@ fn deliver(
     printed
 }
 
-/// Say what the handler said while it answered (its warnings), unless `-q`.
+/// Say what the handler said while it answered: its warnings, unless `-q`, and its errors, which begin as TSVZ.py's do
+/// ([`crate::handler::protocol::ERROR`]).
 fn say(ctx: &Ctx, response: &Response) {
-    if !ctx.args.quiet {
-        for text in &response.diagnostics {
-            diag!("tsvz: {text}");
+    for text in &response.diagnostics {
+        let error = text.strip_prefix(ERROR);
+        if error.is_some() || !ctx.args.quiet {
+            diag!("tsvz: {}", error.unwrap_or(text));
         }
     }
 }

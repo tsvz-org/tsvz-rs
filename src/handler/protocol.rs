@@ -9,6 +9,10 @@ use crate::ops::check_args;
 /// limit).
 pub const LINE_LIMIT: usize = 64 << 20;
 
+/// What a diagnostic (a `#!` line) that is an error and no warning begins with, in TSVZ.py's answers too: its command and this
+/// one show it under `-q`.
+pub const ERROR: &str = "TSVZ error: ";
+
 /// What a handler up to 0.2.13 answers, with status 1, to a request that came as it stopped: not applied. (A later one ends
 /// the connection.)
 pub const STOPPING: &str = "the handler is stopping";

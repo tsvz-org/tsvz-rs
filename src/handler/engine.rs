@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
-use crate::handler::protocol::{Request, Response};
+use crate::handler::protocol::{ERROR, Request, Response};
 use crate::maint::{self, Outcome};
 use crate::name::{self, Format};
 use crate::ops::{self, INCOMPLETE, Out, Plan};
@@ -727,7 +727,8 @@ impl Engine {
                     if let Some(e) = &appended.unsynced {
                         // The row is answered all the same, and the stop says so too (§21.9.2, §21.13.1).
                         let message = format!("fsync failed: {e}");
-                        lock(&st.said).push(message.clone());
+                        let said = format!("{ERROR}{}: {message}", self.path.display());
+                        lock(&st.said).push(said);
                         self.error(message.clone());
                         lock(&self.batcher.queue).lost.get_or_insert(message);
                     }

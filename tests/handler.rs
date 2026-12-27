@@ -1501,14 +1501,20 @@ fn a_pop_whose_deletion_cannot_be_synced_gives_its_row() {
     // The row's deletion is written: its answer is the only copy, and a script that takes the `pop` for failed
     // drops it. The stop and `serve` say that a sync failed, though every later one works.
     let dir = tempfile::tempdir().unwrap();
-    let source = "#include <errno.h>\nint fdatasync(int fd) { static int n; if (n++) return 0; errno = EIO; return -1; }\n";
+    let source = "#include <errno.h>\nint fdatasync(int fd) { static int n; if (n++ > 1) return 0; errno = EIO; return -1; }\n";
     let once = shim(dir.path(), source);
     let rows = "#_write_ack_#\tdisk\na\t1\nb\t2\n";
-    let s = store(dir.path(), rows);
+    let more = format!("{rows}d\t4\n");
+    let s = store(dir.path(), &more);
     let mut served = Served::start_with(&s, &["-q"], &[("LD_PRELOAD", &once)]);
     let taken = ask(&s, "pop\ta");
     assert_eq!((taken.status, &taken.lines[..]), (0, &["a\t1".into()][..]));
-    assert!(taken.diagnostics[0].contains("fsync failed"), "{taken:?}");
+    // (as TSVZ.py says it, whose command shows an error under `-q` too)
+    let said = format!("TSVZ error: {}: fsync failed: ", s.display());
+    assert!(taken.diagnostics[0].starts_with(&said), "{taken:?}");
+    let (code, out, said) = cli(dir.path(), &["-q", "pop", "s.tsvz", "d"], b"");
+    assert_eq!((code, out.as_str()), (0, "d\t4\n"));
+    assert!(said.contains("s.tsvz: fsync failed: "), "{said}");
     assert_eq!(ask(&s, "set\tc\t3").status, 0);
     assert_eq!(ask(&s, "keys").lines, ["b", "c"]);
     let (code, _, said) = cli(dir.path(), &["stop", "s.tsvz"], b"");
