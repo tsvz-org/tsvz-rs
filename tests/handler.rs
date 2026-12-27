@@ -1606,7 +1606,10 @@ fn a_write_that_is_refused_as_its_file_is_closed_fails() {
     let (code, said) = run("/out", &["read", "s.tsvz"], out());
     assert_eq!(code, Some(1), "{said}");
     // Through a handler.
-    let env = [("LD_PRELOAD", so.as_path()), ("REFUSED", Path::new(&s))];
+    let env = [
+        ("LD_PRELOAD", so.as_path()),
+        ("REFUSED", Path::new("/s.tsvz")),
+    ];
     let served = Served::start_with(&s, &["-q"], &env);
     let (code, _, said) = cli(dir.path(), &["set", "s.tsvz", "b", "2"], b"");
     assert_eq!(code, 1, "{said}");
