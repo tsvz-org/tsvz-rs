@@ -381,7 +381,8 @@ impl First {
 
 /// Have `file`, which the caller holds locked and which holds `old`, hold `new`, and behind it what a program that takes no
 /// lock (`>>`) appends meanwhile: only a row that comes between the last look at the file's end and the cut is lost.
-/// `touched` is set before a byte of the old content goes: an error before that has changed nothing.
+/// `touched` is set before a byte of the old content goes, and where a piece of the copy stays behind it: an error before that has
+/// changed nothing.
 ///
 /// Where there is no room for the content twice it goes over the old one at once, and a kill can leave the part half written;
 /// but not where the file system needs room for that too (`overwrites` is false): that is an error.
@@ -435,6 +436,7 @@ fn twice(
     touched: &mut bool,
 ) -> io::Result<Option<u64>> {
     let form = new.form;
+    room(file, *end, new.bytes.len() - at)?;
     let mut came = Vec::new();
     let open = match form.codec {
         Some(codec) => codec::ends_within_line(codec, &old[..], *end)?,
@@ -465,7 +467,8 @@ fn twice(
             let (mut place, start) = first.place(began, new.bytes.len() as u64);
             let len = place.iter().map(|slice| slice.len()).sum();
             meanwhile("looked");
-            let put = room(file, len).and_then(|()| append(file, end, &mut place, &mut came));
+            let put = room(file, *end, len);
+            let put = put.and_then(|()| append(file, end, &mut place, &mut came));
             if let Err(e) = put {
                 if came.is_empty() && ends_at(file, *end) && set_len(file, began).is_ok() {
                     *end = began;
@@ -553,8 +556,9 @@ fn lay(file: &File, form: Form, text: &[u8], at: usize) -> io::Result<()> {
     fill(file, at as u64, &text[at..])
 }
 
-/// [`over`] without a copy, and without the cut: in one write, with blanks in the place of what the old content is longer. All the
-/// room that it needs is taken first.
+/// [`over`] without a copy, and without the cut: in one write, with blanks in the place of what the old content is longer (as far
+/// as a limit on the file's size lets this process write: others can have made it longer). All the room that it needs is taken
+/// first, so that it is not left half written: an error before that has changed nothing.
 fn at_once(
     file: &File,
     new: &mut New,
@@ -562,10 +566,18 @@ fn at_once(
     end: &mut u64,
     touched: &mut bool,
 ) -> io::Result<u64> {
-    if new.bytes.len() as u64 > *end {
+    let longer = new.bytes.len() as u64 > *end;
+    if longer {
         let came = behind(file, *end)?;
         new.bytes.extend_from_slice(&came);
         *end += came.len() as u64;
+    }
+    let limit = limit();
+    if new.bytes.len() as u64 > limit {
+        return Err(io::Error::from_raw_os_error(libc::EFBIG));
+    }
+    unshare(file, at as u64, *end)?;
+    if longer {
         if let Err(e) = write_at(file, &new.bytes[*end as usize..], *end) {
             let _ = set_len(file, *end);
             return Err(e);
@@ -573,7 +585,7 @@ fn at_once(
     }
     *touched = true;
     let mut text = new.bytes[at..].to_vec();
-    text.resize(*end as usize - at, new.form.blank());
+    text.resize((*end).min(limit) as usize - at, new.form.blank());
     write_at(file, &text, at as u64)?;
     synced(file)?;
     Ok((*end).max(new.bytes.len() as u64))
@@ -695,9 +707,12 @@ fn synced(file: &File) -> io::Result<()> {
     sync(file, File::sync_all)
 }
 
-/// An error where the file system of `file` says that it has no `len` bytes free: a write finds that out only once it has taken
-/// all there is, and what other programs write there just then fails.
-fn room(file: &File, len: usize) -> io::Result<()> {
+/// An error where there is no room for `len` bytes more behind `end` in `file`: a write finds that out only once it has taken all
+/// there is. What other programs write there just then fails, and one past a limit on the file's size can end this one.
+fn room(file: &File, end: u64, len: usize) -> io::Result<()> {
+    if end + len as u64 > limit() {
+        return Err(io::Error::from_raw_os_error(libc::EFBIG));
+    }
     // SAFETY: an all-zero statvfs is valid, and fstatvfs only writes to it.
     let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
     let asked = unsafe { libc::fstatvfs(file.as_raw_fd(), &mut fs) };
@@ -707,6 +722,34 @@ fn room(file: &File, len: usize) -> io::Result<()> {
     if asked == 0 && fs.f_blocks > 0 && free < len as u64 {
         return Err(io::Error::from_raw_os_error(libc::ENOSPC));
     }
+    Ok(())
+}
+
+/// How long a file this process may make (`ulimit -f`).
+fn limit() -> u64 {
+    // SAFETY: an all-zero rlimit is valid, and getrlimit only writes to it.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    let asked = unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) };
+    #[allow(clippy::unnecessary_cast)] // (narrower on some systems)
+    let limit = limit.rlim_cur as u64;
+    if asked == 0 { limit } else { u64::MAX }
+}
+
+/// Have the blocks of `file` between `at` and `end` be its own, so that what goes over them takes no more room: those that a copy
+/// shares (`cp` on XFS makes such ones) are copied as they are written. An error where there is no room for that.
+#[cfg(target_os = "linux")]
+fn unshare(file: &File, at: u64, end: u64) -> io::Result<()> {
+    let (at, len) = (at as libc::off_t, (end - at) as libc::off_t);
+    // SAFETY: fallocate only uses the descriptor and the range.
+    let done = unsafe { libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_UNSHARE_RANGE, at, len) };
+    match io::Error::last_os_error() {
+        e if done != 0 && no_room(&e, true) => Err(e),
+        _ => Ok(()), // (most file systems share none, and say that they do not know the question)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unshare(_file: &File, _at: u64, _end: u64) -> io::Result<()> {
     Ok(())
 }
 

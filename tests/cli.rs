@@ -2211,25 +2211,37 @@ fn a_scrub_on_a_disk_too_full_for_a_second_copy_still_compacts() {
 
 #[test]
 fn a_scrub_past_a_limit_on_the_file_s_size_is_made_without_a_second_copy() {
-    // As on a full disk: `ulimit -f` leaves the file room to become shorter, or as long as it is to be, but not to hold its
-    // content twice. Where it leaves no room for the content either, the file stays as it was.
+    // As on a full disk: `ulimit -f` leaves room for the new content, but not for it twice. The file can be longer than the limit, which
+    // other programs need not have. Where there is no room for the content either, the file stays as it was: 14 bytes are
+    // the line that a scrub begins a store with.
     use std::os::unix::process::CommandExt;
     let rows = |n: usize, v: &str| (0..n).map(|i| format!("k{i}\t{v}\n")).collect::<String>();
     let version = "#_version_#\t1\n".to_string();
-    for (text, new, room, done) in [
-        (
-            rows(900, "old") + &rows(900, "new"),
-            rows(900, "new"),
-            0,
-            true,
-        ),
-        (rows(900, "new"), rows(900, "new"), 14, true),
-        (rows(900, "new"), rows(900, "new"), 13, false),
+    let (old, once) = (rows(900, "old"), rows(900, "new"));
+    // (one value that has grown moves the rows behind it further back: half of the new content would go over all of the old one)
+    let long = |c: &str| format!("k0\t{}\n", c.repeat(8000));
+    let (first, others) = once.split_once('\n').unwrap();
+    let grown = format!("{first}\n{others}{}", ["a", "b", "c"].map(long).concat());
+    let grown_to = long("c") + others;
+    for (text, new, limit, done) in [
+        (old.clone() + &once, &once, old.len() + once.len(), true),
+        (old.clone() + &once, &once, once.len() + 14, true),
+        (old.clone() + &once, &once, once.len() + 13, false),
+        (once.clone(), &once, once.len() + 14, true),
+        (once.clone(), &once, once.len() + 13, false),
+        (grown.clone(), &grown_to, grown_to.len() + 14, true),
+        (grown.clone(), &grown_to, grown_to.len() + 13, false),
+        (grown.clone(), &grown_to, 10_000, false),
     ] {
+        let what = format!(
+            "{} bytes, {} of them stay, limit {limit}",
+            text.len(),
+            new.len()
+        );
         let dir = store(&text);
         let limit = libc::rlimit {
-            rlim_cur: (text.len() + room) as libc::rlim_t,
-            rlim_max: (text.len() + room) as libc::rlim_t,
+            rlim_cur: limit as libc::rlim_t,
+            rlim_max: limit as libc::rlim_t,
         };
         let mut scrub = tsvz();
         scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
@@ -2245,12 +2257,12 @@ fn a_scrub_past_a_limit_on_the_file_s_size_is_made_without_a_second_copy() {
         assert_eq!(
             (out.status.success(), err.is_empty()),
             (done, done),
-            "{err}"
+            "{what}: {err}"
         );
         let left = fs::read_to_string(dir.path().join("s.tsvz")).unwrap();
         assert!(
-            left == if done { version.clone() + &new } else { text },
-            "{room}"
+            left == if done { version.clone() + new } else { text },
+            "{what}"
         );
     }
 }

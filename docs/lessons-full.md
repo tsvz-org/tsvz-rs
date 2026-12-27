@@ -898,6 +898,10 @@ entries go last, in the same commit as the change:
 - What is left, in both tools: a file that is longer until its next rewrite, with its keys perhaps in another order; and rare shapes in which a cut
   rewrite shows a row too many or a cell of another row's rules (keys that end in blanks where the strip setting changed on the way, a compressed
   part whose members split a line). Where there is no room for the content twice, the old way.
+- One more thing to know: the space that was reserved before stood for two failures that remain where the content goes over the old one at once. A
+  limit on the file's size (`ulimit -f`) can be below what other programs have made of the file, and a copy (`cp` on XFS) can share its blocks,
+  which then need room as they are written. As first built, a scrub stopped half way there, and rows were gone. So it asks for both before
+  the first byte. When a guard goes, list each failure that it stood for, and run the program against each.
 - Lesson: change a file so that it is right at every step, to readers that know nothing of the change. What needs a mend needs somebody who
   comes to make it.
 

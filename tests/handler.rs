@@ -1457,6 +1457,26 @@ fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
+fn a_scrub_without_room_for_the_blocks_that_a_copy_shares_changes_nothing() {
+    // `cp` on XFS lets a copy share the blocks of the file: on a full disk there is no room for a second copy of the content, nor to
+    // write over the old one, whose blocks have to be copied for that. It stopped half way through the rows. (Where the
+    // file system of the test copies on write itself, there was no such try.)
+    let dir = tempfile::tempdir().unwrap();
+    let full = "#include <errno.h>\n#include <sys/statvfs.h>\nint fstatvfs(int fd, struct statvfs *s) { statvfs(\"/\", s); s->f_bavail = 0; return 0; }\nint fallocate(int fd, int how, long at, long len) { errno = ENOSPC; return -1; }\n";
+    let so = shim(dir.path(), full);
+    let rows = "a\t1\n".repeat(9000);
+    let s = store(dir.path(), &rows);
+    let mut scrub = tsvz();
+    scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
+    let out = scrub.env("LD_PRELOAD", &so).output().unwrap();
+    let said = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("No space left on device"), "{said}");
+    assert!(fs::read_to_string(&s).unwrap() == rows);
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
 fn a_row_put_back_on_the_files_is_synced_before_it_is_said_to_be_back() {
     // As every put-back of a handler's. Here every sync fails, so the row must be printed instead:
     // a power cut could still take it (0.2.5 said "it was put back").
