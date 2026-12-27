@@ -177,9 +177,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   read can then miss rows, says only `ignored N uncommitted bytes`, and exits 0 (5 of 6 kills of a store of 250,001 rows:
   about a tenth of them missing). Such a store is compacted in place where no number is free between its parts (1, 2, 3),
   and, with free numbers (10, 20, 30), where no new part can be had: on a file system without hard links, and in a `scrub`
-  by a user outside the group of parts that have an access control list. A store of one part kept every value in 30 kills,
-  though 6 were half rewritten; another shape could lose rows. A `clear` cut before it was done leaves the rows there. The
-  same whether a handler or the command scrubs.
+  by a user outside the group of the parts before the newest, where those have an access control list. A store of one part
+  kept every value in 30 kills, though 6 were half rewritten; another shape could lose rows. A `clear` cut before it was
+  done leaves the rows there. The same whether a handler or the command scrubs.
 - The way out: the scrub's whole new content lies beside the part, in `PART.scrub-<time>-<pid>-<n>.<ext>`, a store of its
   own that `tsvz read` shows. Take it only where rows are missing: a `scrub` that was cut before it came to the part, by a
   Ctrl-C too, leaves the part whole and that copy beside it, and rows written since the scrub began to read are not in it.
@@ -230,8 +230,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### In a user namespace, a `scrub` of several parts can fail with `Invalid argument`
 - Kind: deferred
-- What the operator sees: in a rootless container, say: the parts have one access control list that names a user or group with no number
-  in the namespace; a `scrub` that writes a new part exits 1, `Invalid argument (os error 22)`, and writes nothing. 0.2.13, which
+- What the operator sees: in a rootless container, say: the parts before the newest have one access control list that names a user or
+  group with no number in the namespace; a `scrub` that writes a new part exits 1, `Invalid argument (os error 22)`, and writes nothing. 0.2.13, which
   did not look at lists, went through. (Run with `unshare -U -r` in a container, 2026-12-27.)
 - The way out: `scrub` outside the namespace, or take the lists away (`setfacl -b`).
 - Why: such an entry reads back without a number, and a list with it cannot be set on the part that is written.
