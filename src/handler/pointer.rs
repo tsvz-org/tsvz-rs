@@ -61,11 +61,51 @@ fn looked_at(file: &File) -> bool {
     }
 }
 
+/// [`try_flock`], tried again for up to a second while only looks hold `file` (§21.2.4): a command that looks
+/// whether a handler holds it locks it for microseconds; on a busy machine, put aside in the middle of its
+/// look, for over 60 ms.
+fn take_flock(file: &File) -> io::Result<bool> {
+    let started = Instant::now();
+    while !try_flock(file)? {
+        if !looked_at(file) || started.elapsed() > Duration::from_secs(1) {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(true)
+}
+
 /// Whether `path` still names the open `file` (no link is followed).
 fn names(path: &Path, file: &File) -> bool {
     match (std::fs::symlink_metadata(path), file.metadata()) {
         (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
         _ => false,
+    }
+}
+
+/// A handler's pointer file as a name: where it is, and which file (its device and inode, which no other file
+/// gets while the handler holds it open).
+#[derive(Clone)]
+pub struct Place {
+    path: PathBuf,
+    file: (u64, u64),
+}
+
+impl Place {
+    /// Whether the path, as the store's was given, still names the handler's file (§21.2.3). Not so where it is
+    /// gone or another is there: the file was removed, or a folder on the path renamed, and the store's own path
+    /// then leads to whatever is at the old name now. A look that fails otherwise says nothing (a mount that is
+    /// away for a moment).
+    pub fn holds(&self) -> bool {
+        use io::ErrorKind::{NotADirectory, NotFound};
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(now) => (now.dev(), now.ino()) == self.file,
+            Err(e) => !matches!(e.kind(), NotFound | NotADirectory),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }
 
@@ -137,10 +177,12 @@ pub struct Info {
     pub owner: u32,
 }
 
-/// The uid owning `store` (its first part), if it has one.
+/// The uid owning `store` (its first part), if it has one. A part 0 under another name than the store's (§20.1.3) does
+/// not say whose store it is.
 fn store_owner(store: &Path) -> Option<u32> {
     let list = parts::list(store).ok()?;
     list.iter()
+        .filter(|p| p.ordinal.is_some() || p.path == store)
         .find_map(|p| std::fs::metadata(&p.path).ok().map(|m| m.uid()))
 }
 
@@ -541,14 +583,8 @@ pub fn take(store: &Path) -> Result<Held, Take> {
                 path.display()
             )));
         }
-        // (a command that looks whether a handler holds it locks it for microseconds; on a busy machine, put
-        // aside in the middle of its look, for over 60 ms)
-        let started = Instant::now();
-        while !try_flock(old).map_err(other)? {
-            if !looked_at(old) || started.elapsed() > Duration::from_secs(1) {
-                return Err(busy(&path));
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        if !take_flock(old).map_err(other)? {
+            return Err(busy(&path));
         }
         if names(&path, old) {
             remove_left(old);
@@ -570,7 +606,7 @@ pub fn take(store: &Path) -> Result<Held, Take> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(busy(&path)),
         Err(e) => return Err(other(e)),
     };
-    match try_flock(&file) {
+    match take_flock(&file) {
         Ok(true) if names(&path, &file) => Ok(Held { file, path }),
         Ok(_) => Err(busy(&path)),
         Err(e) => {
@@ -641,8 +677,8 @@ fn remove_left_of(old: &File, owner: u32, me: u32) {
 
 impl Held {
     /// Write the pointer for a handler at `address` (`unix:PATH`): readable by all, writable
-    /// by its owner only (§21.2.3), and synced.
-    pub fn publish(&mut self, address: &str) -> io::Result<()> {
+    /// by its owner only (§21.2.3), and synced; where it is.
+    pub fn publish(&mut self, address: &str) -> io::Result<Place> {
         let text = format!(
             "{MAGIC}\naddress\t{}\nhost\t{}\npid\t{}\n",
             field(address, false),
@@ -654,11 +690,21 @@ impl Held {
         self.file.set_len(0)?;
         self.file.rewind()?;
         self.file.write_all(text.as_bytes())?;
-        crate::write::sync(&self.file, File::sync_all)
+        crate::write::sync(&self.file, File::sync_all)?;
+        let meta = self.file.metadata()?;
+        Ok(Place {
+            path: self.path.clone(),
+            file: (meta.dev(), meta.ino()),
+        })
     }
 
-    /// Remove the pointer file if its path still names this handler's file, and unlock it.
-    pub fn release(self) {
+    /// Let go of it, as the drop does.
+    pub fn release(self) {}
+}
+
+impl Drop for Held {
+    /// Remove the pointer file if its path still names this handler's file; closing the file unlocks it.
+    fn drop(&mut self) {
         if names(&self.path, &self.file) {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -1045,6 +1091,70 @@ mod tests {
         let started = Instant::now();
         assert!(matches!(take(&s), Err(Take::Busy(_))));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_pointer_file_is_at_its_place_until_its_folder_is_renamed_or_it_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, old) = (dir.path().join("data"), dir.path().join("data.old"));
+        fs::create_dir(&data).unwrap();
+        let s = store(&data);
+        let mut held = take(&s).unwrap();
+        let place = held.publish("unix:/x/s").unwrap();
+        assert!(place.holds());
+        // A look that fails otherwise than by finding nothing says nothing.
+        let mode = |m| fs::set_permissions(&data, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o600);
+        assert!(place.holds());
+        mode(0o700);
+        fs::rename(&data, &old).unwrap();
+        assert!(!place.holds(), "nothing is there");
+        fs::write(&data, "").unwrap();
+        assert!(!place.holds(), "its folder is a file now");
+        fs::remove_file(&data).unwrap();
+        fs::create_dir(&data).unwrap();
+        fs::copy(path_of(&old.join("s.tsvz")), path_of(&s)).unwrap();
+        assert!(!place.holds(), "another file is there");
+        fs::remove_dir_all(&data).unwrap();
+        fs::rename(&old, &data).unwrap();
+        assert!(place.holds(), "back");
+        held.release();
+    }
+
+    #[test]
+    fn a_handler_that_starts_beside_looks_is_not_told_that_the_store_is_served() {
+        // The look of a command can come upon the pointer file that a starting handler has just made, and the
+        // handler took its shared lock for another handler's, and gave up.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _quiet = crate::lock::quiet(); // no child holds a lock dropped here
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    held(&s);
+                }
+            });
+            let started: Vec<_> = (0..2000)
+                .map(|_| take(&s).map(Held::release).is_ok())
+                .collect();
+            done.store(true, Ordering::Relaxed);
+            let refused = started.iter().filter(|ok| !**ok).count();
+            assert_eq!(refused, 0);
+        });
+    }
+
+    #[test]
+    fn a_part_0_under_another_name_than_the_stores_does_not_say_whose_store_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = dir.path().join("s.tsvz");
+        fs::write(dir.path().join("s.tsvz.gz"), "").unwrap();
+        // (a part that leads nowhere has no owner to ask)
+        std::os::unix::fs::symlink("nowhere", dir.path().join("s.tsvz.1")).unwrap();
+        assert_eq!(store_owner(&s), None);
+        fs::write(&s, "").unwrap();
+        assert!(store_owner(&s).is_some(), "under its own name it does");
     }
 
     #[test]

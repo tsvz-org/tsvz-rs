@@ -1,10 +1,10 @@
 //! The writing operations: set, append, delete (with bulk input), pop, popitem, setdefault
 //! (§20.2, §20.3), through `ops`.
 
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read};
 use std::path::Path;
 
-use crate::cli::output::{Printer, stdout_error};
+use crate::cli::output::Printer;
 use crate::cli::{Ctx, NoSigpipe};
 use crate::escape::is_marker_key;
 use crate::maint;
@@ -54,7 +54,7 @@ pub(crate) fn delete(ctx: &mut Ctx) -> Result<i32, Error> {
                 | Record::Marker { key, .. } => crate::loose::name(&key, ctx.format.delimiter),
             })
             .collect();
-        let options = ctx.options(Scope::All, false);
+        let options = ctx.options(Scope::All);
         match maint::delete_loose(&ctx.store, &options, &keys)? {
             maint::LooseDelete::Appended(n) => ctx.info(&format!("appended {n} tombstones")),
             maint::LooseDelete::Rewrote => {
@@ -66,7 +66,7 @@ pub(crate) fn delete(ctx: &mut Ctx) -> Result<i32, Error> {
     }
     let d = ctx.format.delimiter;
     if ops::delete_needs_store(&records, d) {
-        records = match ctx.open(Scope::KeysOnly, false) {
+        records = match ctx.open(Scope::KeysOnly) {
             Ok(store) if store.incomplete() => {
                 diag!(
                     "tsvz: {}: could not read every part of the store; nothing was written",
@@ -87,8 +87,12 @@ pub(crate) fn delete(ctx: &mut Ctx) -> Result<i32, Error> {
 }
 
 /// The records a `set`, `append` or `delete` is given (§20.2): its arguments, or for `-` standard
-/// input, read as records in the store's variant (§20.3.1).
-pub(crate) fn given(ctx: &Ctx) -> Result<Vec<Record>, Error> {
+/// input, read as records in the store's variant (§20.3.1), once: a routed command has read it before it asked for the
+/// handler.
+pub(crate) fn given(ctx: &mut Ctx) -> Result<Vec<Record>, Error> {
+    if let Some(records) = ctx.records.take() {
+        return Ok(records);
+    }
     let delete = ctx.args.op == "delete";
     let args = &ctx.args.args;
     if *args != ["-"] {
@@ -118,7 +122,7 @@ fn print(ctx: &mut Ctx, key: &str, cells: &[String]) -> Result<i32, Error> {
     let mut out = Printer::rows(ctx);
     out.row(key, cells.iter().map(String::as_str))?;
     out.finish()?;
-    ctx.out.flush().map_err(stdout_error).map(|()| 0)
+    ctx.flush().map(|()| 0)
 }
 
 /// Print with `print` a row that is deleted already: a closed pipe fails it, and does not end this
@@ -128,8 +132,7 @@ pub(crate) fn print_taken(
     ctx: &mut Ctx,
     print: impl FnOnce(&mut Ctx) -> Result<i32, Error>,
 ) -> Result<i32, Error> {
-    let printed =
-        print(ctx).and_then(|status| ctx.out.flush().map_err(stdout_error).map(|()| status));
+    let printed = print(ctx).and_then(|status| ctx.flush().map(|()| status));
     if printed.is_err() {
         let unwritten = std::mem::replace(&mut ctx.out, BufWriter::new(std::io::stdout().lock()));
         let _ = unwritten.into_parts();
@@ -162,7 +165,7 @@ fn settle(
     sync: bool,
     plan: &dyn Fn(&Store) -> Plan,
 ) -> Result<(Plan, Store), Error> {
-    let mut followed = ctx.options(scope, false);
+    let mut followed = ctx.options(scope);
     followed.once = false;
     let mut store = Store::open(&ctx.store, followed)?;
     let mut writer = writer(ctx)?;
@@ -172,11 +175,15 @@ fn settle(
         _ => Vec::new(),
     };
     loop {
-        let (mut done, _) = ops::settle(&mut store, &mut writer, sync, plan)?;
+        let (mut done, appended) = ops::settle(&mut store, &mut writer, sync, plan)?;
+        if let Some(e) = appended.and_then(|a| a.unsynced) {
+            // (the row, which is printed all the same: a script that took the `pop` for failed would drop it)
+            diag!("tsvz: fsync failed: {e}");
+        }
         if to_take_out(&done).is_empty() {
             return Ok((done, store));
         }
-        let options = ctx.options(Scope::All, false);
+        let options = ctx.options(Scope::All);
         let taken = maint::take_out(&ctx.store, &options, &mut || {
             store.refresh()?;
             done = plan(&store);

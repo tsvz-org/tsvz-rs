@@ -203,7 +203,6 @@ impl Handler {
     /// a killed handler left.
     fn start(mut command: Command, store: &Path) -> Handler {
         let child = command
-            .env_remove("XDG_RUNTIME_DIR")
             .env("TMPDIR", store.parent().unwrap())
             .stdin(Stdio::null())
             .stdout(Stdio::null())

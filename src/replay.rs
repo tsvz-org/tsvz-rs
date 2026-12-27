@@ -166,15 +166,19 @@ pub struct Replay {
     armed: Vec<(Algo, Accumulator)>,
     pub mismatches: Vec<Mismatch>,
     pub stopped: Option<Damage>,
-    /// The last part in which the read met zero fill, or a member that was cut short or corrupt.
-    pub damaged: Option<PathBuf>,
+    /// Where the read met zero fill, or a member that was cut short or corrupt, last: the part and the offset.
+    pub damaged: Option<(PathBuf, u64)>,
     /// The last part of which a rewrite does not keep all: a damaged one, a strict one with bytes that are not
-    /// UTF-8 (read as U+FFFD), or one whose checksum did not match (its checksum lines go).
+    /// UTF-8 (read as U+FFFD), or one whose checksum did not match or could not be checked (its checksum lines go).
     pub(crate) lossy: Option<PathBuf>,
-    /// The read met a checksum marker of a known algorithm (§15), verified or not.
+    /// The read met a checksum marker (§15), verified or not.
     pub checksums: bool,
     /// The highest spec version a `#_version_#` line declared (1 when none did, §6).
     pub newest: u64,
+    /// The last `#_defaults_#` line of a strict store holds no value: it took the defaults off (§12.1).
+    pub(crate) defaults_reset: bool,
+    /// The algorithms of checksum markers that this crate does not know, met with verification on.
+    unchecked: Vec<String>,
     /// The first committed line of the first part, when it is a comment (§19.2.3c).
     pub header: Option<String>,
     /// The store's width in value columns, which rows are padded to (§3.6 lets a reader pad):
@@ -310,6 +314,8 @@ impl Replay {
             lossy: None,
             checksums: false,
             newest: 1,
+            defaults_reset: false,
+            unchecked: Vec::new(),
             header: None,
             width: None,
             one_column: None,
@@ -367,7 +373,7 @@ impl Replay {
         let mut body = line.text();
         if self.format.strict && self.format.delimiter != 0 {
             if let Some(z) = memchr::memrchr(0, body) {
-                self.damage();
+                self.damage(line.offset);
                 let n = line.number;
                 match self.markers.on_corruption {
                     Policy::Stop => {
@@ -475,10 +481,12 @@ impl Replay {
                     .and_then(|n| n.strip_suffix("_#"))
                 {
                     let algo = Algo::from_name(name);
-                    self.checksums |= algo.is_some();
+                    self.checksums = true;
                     self.feed(line.raw, algo);
-                    if let (Some(algo), true) = (algo, self.verify) {
-                        self.checksum(algo, rest, line.number);
+                    match algo {
+                        _ if !self.verify => {}
+                        Some(algo) => self.checksum(algo, rest, line.number),
+                        None => self.not_checked(name),
                     }
                     return;
                 }
@@ -520,12 +528,26 @@ impl Replay {
         }
     }
 
+    /// A checksum marker of the algorithm `name`, which this crate does not know (§15.3: inert to it; TSVZ.py checks
+    /// all that its Python knows, md5 say): said once for each. A rewrite drops the line, so it keeps a copy.
+    fn not_checked(&mut self, name: &str) {
+        self.lossy = Some(self.part.clone());
+        if !self.unchecked.iter().any(|n| n == name) {
+            self.unchecked.push(name.to_string());
+            self.warn(
+                None,
+                format!("#_checksum_{name}_# not verified: this tsvz does not know that algorithm"),
+            );
+        }
+    }
+
     fn marker(&mut self, key: &str, rest: Option<&str>, line: &Line<'_>) {
         let d = self.format.delimiter;
         let mut fields = rest.into_iter().flat_map(move |r| r.split(d as char));
         if key == "#_defaults_#" {
             self.markers.defaults =
                 Arc::new(fields.map(|f| escape::decode(f, d).into_owned()).collect());
+            self.defaults_reset = self.markers.defaults.iter().all(String::is_empty);
             self.binding = None;
             return;
         }
@@ -697,14 +719,14 @@ impl Replay {
         sink.put(&cells[0], row, &binding);
     }
 
-    fn damage(&mut self) {
-        self.damaged = Some(self.part.clone());
-        self.lossy = self.damaged.clone();
+    fn damage(&mut self, offset: u64) {
+        self.damaged = Some((self.part.clone(), offset));
+        self.lossy = Some(self.part.clone());
     }
 
     /// A member was cut short (§16.6): its whole lines are read.
     pub fn cut_short(&mut self, offset: usize) {
-        self.damage();
+        self.damage(offset as u64);
         self.warn(
             Some(offset as u64),
             format!("the member at byte {offset} is cut short; its whole lines are read"),
@@ -713,7 +735,7 @@ impl Replay {
 
     /// A corrupt member (§16.6): what the policy in force says to do with its output (§4.10).
     pub fn corrupt(&mut self, offset: usize, decoded: usize) -> Policy {
-        self.damage();
+        self.damage(offset as u64);
         let policy = self.markers.on_corruption;
         let message = match policy {
             Policy::Recover => format!(

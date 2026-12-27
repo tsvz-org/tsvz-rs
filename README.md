@@ -28,7 +28,8 @@ tsvz --help
 Every operation of §20 is supported. Stores may be compressed (gzip, bzip2, xz, zstd) and split
 into parts; all four digests (crc32, crc32c, sha256, blake3) are verified. `scrub` compacts a
 one-part store in place. In a multi-part store it writes the parts before the active one as a
-new snapshot part, linked in whole (with no ordinal free, it compacts them in place), then
+new snapshot part, linked in whole (it compacts them in place with no ordinal free, where that part
+cannot be linked in, or where they have an access control list and it cannot be given their group), then
 applies the store's `#_rotate_#`; writers keep appending throughout. A read begins at the last
 snapshot part (§19.10.3) and does not open the parts before it; `verify` reads every part.
 `scrub` and `clear` refuse parts that declare a spec version newer than tsvz implements (§6.3). A
@@ -63,9 +64,9 @@ loaded and appends every write, so that many producers share one appender. While
 `tsvz` command on that store goes through it and prints what it would print on the files;
 `--x-direct` works on the files instead. `tsvz stop STORE` (or Ctrl-C, SIGTERM, SIGHUP) makes
 every acknowledged write durable and stops it. `tsvz stop` waits for what is under way (a `scrub`
-too), and exits 1 where the handler left its pointer file (it was killed, or a Ctrl-C ended a
-TSVZ.py handler's wait), is still there 30 s after it answered, or lost a write it had
-acknowledged (a TSVZ.py handler at most warns of that).
+too), and exits 1 where the handler left its pointer file (the store's folder was renamed, it was
+killed, or a Ctrl-C ended a TSVZ.py handler's wait), is still there 30 s after it answered, or lost a
+write it had acknowledged (a TSVZ.py handler at most warns of that) or could not sync one.
 
 ```bash
 tsvz serve people.tsvz &              # --x-idle-timeout 600 stops it after 10 idle minutes
@@ -143,6 +144,74 @@ against TSVZ.py on random stores, with and without its handler. Rust and Python 
 share a store: their file locks exclude each other. Where the specification leaves a choice open,
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
+
+## Upgrading to 0.2.14 from 0.2.13
+
+Upgrade if you `scrub` or `clear` stores that programs write to, run `verify` in a script, or keep `tsvz serve`
+running. The store format, the handler protocol and the library's documented API are as before.
+
+**Before you upgrade:**
+
+- Move away a compressed copy (`s.tsvz.gz`) kept beside numbered parts (`s.tsvz.1`) where there is no `s.tsvz`: it is
+  read as the first part now, and rows that no later part replaces come back. One that the user cannot read makes most
+  commands exit 1.
+- A `scrub` of a store of several parts now exits 1 and writes nothing where a part before the newest holds `md5`, `sha1`
+  or `sha512` checksum lines. So it does where one of the parts before the newest has an access control list (`setfacl`,
+  Linux) and those parts do not all have the same list and group: give them one of each, or no list. A part that 0.2.13's
+  `scrub` wrote may lack the others' list and, where it ran as a user outside their group, their group. As root:
+  `chgrp --reference=GOOD THAT_PART`, then `getfacl GOOD | setfacl --set-file=- THAT_PART`.
+- A job that collects `.damaged-` copies must run as their owner, or as root: their mode is 0600 now.
+
+**After:** restart a running `tsvz serve` with `tsvz stop`, not a signal: on a signal 0.2.13 cuts off a `scrub` of more
+than 5 s.
+
+**Exit codes and output that a script may notice:**
+
+- **`tsvz verify` exits 1 where the store holds damaged data** (zero bytes in a line of a `.tsvz`, `.csvz` or `.psvz`
+  store; a compressed member that is cut short or fails its check, in a loose file too). It exited 0, with a warning. A
+  checksum that does not match is still 4: test for any code but 0. A slow `gzip >>` under way looks like damage:
+  verify again. (`Client::verify` returns an error on damage.)
+- **A `pop` or `popitem` whose deletion could not be synced** (`--sync`, or `#_write_ack_#` `disk`) prints its row and
+  exits 0, with the error, `-q` or not: the row is out of the store. It exited 1. `tsvz stop` and `serve` exit 1 then.
+- With `-q`, a command that could not read the whole store says so (it exits 1, as before).
+- On Linux, a write that a full or over-quota NFS share refuses only as the file is closed fails. It exited 0, as it
+  still does on macOS.
+- A write whose rows go to a part that is numbered like a backup (`cp s.tsvz s.tsvz.1`, `.20261224`) warns, at each
+  command: such a copy is a part of the store and takes every later row. Name copies `s.tsvz.bak`. A store numbered 1,
+  2, 3 on purpose is warned too (`-q` drops it).
+
+**`scrub` and `clear`:**
+
+- **They hold other programs back while they rewrite, no longer while they first read** (a store that keeps changing
+  under them is held for a later read), and keep what those append meanwhile. So a row that comes during a `clear` of a
+  store of one part is there after it (of several parts, only a row of a new key is; a loose file is still cleared of
+  it), and a `scrub` gets through beside `>>`. A row that `>>` writes in the very instant of the cut can still be lost,
+  and a `scrub` now gets to that instant more often; `>>` without a pause can still stop a `scrub`
+  ([docs/limitations.md](docs/limitations.md)). A served store answers nothing else until its `scrub` or `clear` is
+  done, as before.
+- Checksum lines of a kind that tsvz-rs does not know (`md5`, `sha1`, `sha512`, which TSVZ.py checks) are named:
+  `verify` warns that they are not verified and still exits 0 (`-q` drops the warning: check such a store with TSVZ.py).
+  A `scrub` of one part first copies it to `PART.damaged-<time>`, at every scrub that meets them (nothing removes the
+  copies), and fails where it cannot.
+- Where the parts before the newest have an access control list, a `scrub` by a user outside their group rewrites the
+  last of them in place, where 0.2.13 wrote a new part: that part's older values go, whatever `#_rotate_#` says.
+
+**`tsvz serve`:**
+
+- **It stops at the next request once the store's folder was renamed or `STORE.serve` is gone.** It went on with whatever
+  was at the old name: a `clear` of the renamed store emptied what had taken its old name. The server does not make the
+  request that finds it so: a `get` or `set` then works on the files, a `pop` or `clear` exits 1.
+- **SIGTERM or Ctrl-C cuts off no request that the server has taken up:** it makes and answers each first, however long
+  that takes, and a second signal does not hurry it. A request still on its way is not made: a `get` or `set` then works
+  on the files, a `pop` exits 1. Give it time before a SIGKILL (systemd's `TimeoutStopSec`), which can leave a `scrub`
+  half done. SIGTERM or Ctrl-C while `serve` still reads its store ends it at once.
+- **Its socket is in the temporary directory** (`$TMPDIR`, else `/tmp`), not under `$XDG_RUNTIME_DIR`, which goes as its
+  user's last session ends: no command reached the server any more.
+- A client that sends to it without a pause can be served up to about a fifth slower: the server looks for `STORE.serve`
+  before each request.
+
+**Also:** `gzip s.tsvz` in a store of several parts no longer takes its rows out of every read: the first part is read
+under its new name, and a `scrub` under `#_rotate_# delete` renames it instead of deleting it.
 
 ## Upgrading to 0.2.13 from 0.2.12
 

@@ -749,3 +749,136 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: the scrub dropped what no reader given the file as UTF-8 needs, and a reading that had to replace
   bytes does not know which lines are one key's.
 - Lesson: where a read replaces what it cannot decode, tell the names apart by their bytes before a rewrite drops a line of one.
+
+## 2026-12-27 `verify` exits 1 where its read met damage
+- Changed: `tsvz verify`, and a handler's `verify`, answer 1 where no digest differs and the read met damaged data (§20.2.3): zero bytes in
+  a line of a store, a compressed member cut short or corrupt, in a loose file too. It counts once a second look, 10 ms later, ends at the
+  same place, since half of an append under way reads alike. One line says why, and `-q` leaves it. The library's `Client::verify` returns
+  an error there.
+- Why we had to change: `tsvz -q verify s.tsvz.gz || alert` never alerted: exit 0, and a warning that `-q` drops. (The user, 2026-12-25:
+  "Exit 1 on damage (Recommended)".)
+- Original design was wrong because: it answered whether a digest differs, where its caller asks whether the store is sound.
+- Lesson: the exit code of a check stands for everything that the check saw: no script hears what only a warning says.
+
+## 2026-12-27 A server looks for its pointer file before each request
+- Changed: before it begins a request, a handler looks whether the path of its pointer file still names the file it holds (§21.2.3). Where
+  it does not, it answers nothing, says so on `serve`'s standard error, and stops; the command finds the handler gone. A starting handler
+  tries again for a moment where only looks hold the pointer file that it has just made, too.
+- Why we had to change: `mv data data.old` and a new `data`: the pointer file had moved along and named the handler, which goes by the
+  store's path. A `clear` of `data.old/s.tsvz` emptied `data/s.tsvz`, with exit 0.
+- Original design was wrong because: the lock on the pointer file says that the handler lives, and was taken to say that it serves the store
+  beside which the file lies.
+- Not taken: the store held open by its folder's descriptor, which would follow the rename: every step that goes by a path (the listing, the
+  recovery copy, the link of a new part) would need a second form.
+- Lesson: who holds a thing by a name asks before each use whether the name still leads to it: a folder is renamed under a running program,
+  and what it opens by path from then on is somebody else's.
+
+## 2026-12-27 The socket goes to the temporary directory
+- Changed: `tsvz serve` makes its socket's folder in the temporary directory, or in `/tmp` where the path would be too long for a socket or
+  none can be made there. Before, a private socket went to `$XDG_RUNTIME_DIR`.
+- Why we had to change: that folder is removed as its user's last session ends. A server that went on after the logout was reached by no
+  command, `tsvz stop` failed, and a new `serve` said that the store is served.
+- Original design was wrong because: the folder was chosen for being private, which the socket's own folder (0700) is as well.
+- Lesson: what has to live as long as a process does not go into a folder that lives as long as a login.
+
+## 2026-12-27 A row whose deletion cannot be synced is answered
+- Changed: a `pop` or `popitem` that is to sync (`--sync`, or `#_write_ack_#` `disk`) does so once its deletion is written and the lock let go
+  of. Where that fails the deletion stands and the row is answered, status 0, with the error (§21.9.2), and `tsvz stop` and `serve` exit 1.
+  Before, the deletion was cut back and the request failed. A server says such an error among its diagnostics as TSVZ.py does, `TSVZ error:
+  PATH: fsync failed: ...`, which both commands show under `-q` too.
+- Why we had to change: on a disk that fails a sync the cut can fail as well. The row was then deleted for every reader, and the error did
+  not name it.
+- Original design was wrong because: it treated the row taken as a write like any other, where "failed" means "try again".
+- Lesson: where an answer is the only copy of a thing, hand it over and say the failure beside it.
+
+## 2026-12-27 A first part that was compressed beside numbered parts is part 0
+- Changed: where the store's own name is gone and numbered parts are there, one unnumbered file under another codec's suffix, or none, is part 0
+  (§20.1.3), for reads, writes and a `scrub`. It was left out, with a warning. Under `#_rotate_# delete` a `scrub` renames it, as it can be a
+  copy that somebody keeps (`gzip -k`), and it does not say whose store it is.
+- Why we had to change: `gzip s.tsvz`, once a store's rows go to numbered parts, took every row in it out of every read. TSVZ 5.31 reads it, and
+  the specification says so.
+- Original design was wrong because: "only the named file is part 0" keeps two copies of one part apart; where there is one, it hid it.
+- Lesson: look for a file under the name that a common tool gives it too (`gzip FILE`), before its rows are said to be nowhere.
+
+## 2026-12-27 A scrub keeps the line that took the defaults off
+- Changed: where the last `#_defaults_#` line of a store holds no value, a `scrub` and a `clear` write one without a value. They wrote none.
+- Why we had to change: a `TSVZed` with `defaults=` writes them into a file that has no line for them. After a scrub by tsvz-rs the
+  defaults that a program had taken off were back, and filled the cells of the rows set since. TSVZ.py keeps the line since 5.29.
+- Original design was wrong because: the state "no defaults" was written as nothing, like the state of a file that says nothing of them; to
+  another program the two differ.
+- Lesson: that something was taken off is a statement like the one that set it: a compaction keeps the last of either.
+
+## 2026-12-27 A checksum that is not checked is named
+- Changed: a `verify` that meets a checksum marker of an algorithm that tsvz-rs does not know (`md5`, `sha1`, `sha512`, which TSVZ.py
+  checks) warns that it is not verified, once for each. A `scrub` of one part keeps a copy of the part then, and one of several parts refuses, as for
+  the kinds it knows. The status of `verify` stays 0, as in TSVZ.py for an algorithm that its Python lacks (§15.3 has such a line inert).
+- Why we had to change: `verify` of a store with a wrong `md5` said nothing and exited 0, and a scrub dropped the lines, the only sign of the
+  damage; one of several parts compacted the lines away between two of them, and TSVZ.py's `verify` then called the healthy store damaged.
+- Original design was wrong because: the line was taken for a marker that means nothing to anybody, when it only means nothing here.
+- Lesson: what your program does not know can be known to another that shares the file: name it, and keep what it says or a copy of it.
+
+## 2026-12-27 A write asks what its close would answer
+- Changed: after a write that is not synced, and after the last of standard output, a copy of the descriptor is closed (not under a classic
+  lock, which that would let go of). An error of it counts as the write's: a write to a part is cut back and fails, and output that was not
+  taken fails the command (a `pop` puts its row back). macOS tells nothing at such a close.
+- Why we had to change: NFS can hold back until the close that a share is full or over its quota. `set` exited 0, and the row was in no file; a
+  `pop` printed to such a file lost its row.
+- Original design was wrong because: a file closes itself in Rust, and an error of that goes nowhere.
+- What it costs: nothing to speak of on a local disk (two system calls); on a network one what the close would cost right after.
+- One more thing to know: by the kernel's source (not run on a share), Linux's NFS client answers every close of a file with the same error until a
+  sync takes it. As first built, one that a server away for a moment had left would have failed every later append to that file from that host.
+  So a sync takes it, and a write that is refused is made once more.
+- Lesson: ask for the last answer that a write can get while you can still undo the write.
+
+## 2026-12-27 A stop waits for what was taken and takes nothing more
+- Changed: once it is to stop, a handler begins no request any more, and makes and answers each one that it has begun, however long that takes
+  (§21.9.3), as TSVZ.py's does. A client that does not read its answer is cut off after 5 s. After a second it says what it waits for.
+- Why we had to change: SIGTERM during a `tsvz scrub` of more than 5 s: the command exited 1 (`may or may not have been applied`), though the
+  handler finished it, and so did the writes that waited behind it, most of them never made.
+- Original design was wrong because: a time limit stood where the question is whether the work is begun. The answer to a `pop` had to be saved
+  from that limit, by a second window, a mark on each connection and an engine that took put-backs alone: about 60 lines for the limit.
+- Lesson: when a server stops, draw the line at what it has begun, not at a time: what is begun is done and answered, and what comes later is
+  ended before it is begun; each case between the two costs a state of its own.
+
+## 2026-12-27 A start that can be stopped has nothing to clean up yet
+- Changed: `tsvz serve` reads its store before it takes the pointer file and blocks the signals, and asks first whether another handler has it.
+- Why we had to change: the signals were blocked before the store was read, and looked at after it: Ctrl-C did nothing for as long as that took.
+- Original design was wrong because: the pointer file came first, so an end in the middle had something to remove, and had to be held back.
+- Lesson: do the long part of a start before the first thing that a stop would have to undo.
+
+## 2026-12-27 A scrub of parts whose access lists differ changes nothing
+- Changed: a part that a `scrub` writes from several parts has their access control list where all have the same one, and one group; where any has
+  one and they do not, the scrub is refused. Where they do and only a new part could not have that group (a scrub by a user outside it), their
+  rows go into the last of them, in place. Where a part is of another group, the others of the new part get no more than that group had. The
+  copy of a damaged part is its owner's alone, whatever the part's mode, as TSVZ.py's since 5.31.
+- Why we had to change: a scrub went by modes, owners and groups, which do not say who may read a file that has a list.
+- Original design was wrong because: it took mode, owner and group for all that says who may read a file.
+- Not taken: a list worked out from lists that differ (the least that each user and group may do in every part): the groups of each user named there
+  would have to be known, and a mistake in it shows to nobody. Nor, as first built, a part left to its owner alone, with a warning: a scrub by
+  another user of the group shut the owner and everybody else out of the store, with exit 0.
+- Lesson: who may read a thing made of several is said by what they have in common; where that cannot be told, change nothing and say so: what
+  stands serves those who read it, and a guess shuts somebody out or lets somebody in.
+
+## 2026-12-27 A scrub keeps what others append while it reads
+- Changed: a `scrub` of a store of one part, and a `clear` of a `.tsvz` one, take no lock for a read any more, but for the last of three.
+  Under the lock for the rewrite they look whether the file still begins with the bytes that were read (both CRCs), and what comes after
+  those goes behind the new content, byte for byte. As TSVZ.py since 5.28. A `clear` of a loose file reads again under the lock, as before.
+- Why we had to change: since 0.2.10 a scrub that a write had overtaken read again with every other writer held back: up to 3.4 s at 160 MB of
+  text, and 3.2 s in a `.gz` (now 1.7 s and 0.08 s, on the same busy host). And a program that takes no lock (`>>`) at 100 rows a second made a
+  third of the scrubs of a 1.5 MB store give up, and all of a 3 MB one.
+- Original design was wrong because: it took every write for one that makes the read worthless. An append takes back nothing of what was read, and
+  a compacted part leaves a reader in the state the old one left it in anyway, since rows are appended after every scrub. A test compares the two
+  byte for byte: rows that come during a scrub, and the same rows after one.
+- What went: the locked second read of a scrub, and the look at the clock for a write that came a moment ago (the bytes say it).
+- What is not kept: a line or a compressed member that is not whole; what comes to a file that held nothing (its first line is a header there); and
+  anything where the file is as long as it was but was written to, as where a program that takes no lock is copying another file over it. The part is
+  read again then. A loose `clear` takes away the lines that say how many columns the file has, so a deletion that is kept would be a row.
+- What to watch: since a scrub now gets to its rewrite beside `>>`, it comes oftener to the instant between the last look at the file's length and
+  the cut, in which such a row is lost: 29 rows in 14,357 scrubs beside 100 to 11,700 rows a second (beside 100 a second, reckoned from that
+  instant, one row in some 5,000 scrubs that have something to cut). The copy of the new content that is there for a rewrite that fails has to
+  hold the kept rows too.
+- Looked at and left out: a checksum line among the kept ones, whose segment can begin in what was compacted: the first one that is read is not
+  verified (§15.3).
+- Lesson: before you shut others out for a step, ask what their change takes back of the work done. What only adds is taken over in the short step
+  that is locked anyway. (For a `scrub`, and a `clear` of a `.tsvz`, the lock of 2026-12-24 is held for the third and last read alone, no
+  longer for the second.)

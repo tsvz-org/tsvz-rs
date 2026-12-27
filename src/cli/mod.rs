@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::name::{self, Format};
-use crate::{Error, Options, Scope, Store, WarnFn, Warning};
+use crate::{Error, Options, Record, Scope, Store, WarnFn, Warning, ops};
 use args::{Args, OutputFormat, Parsed};
 
 pub const USAGE: &str = "\
@@ -44,7 +44,8 @@ operations:
   scrub STORE                  compact the store: a one-part store in place; the older parts of
                                a multi-part store into a new part before the active one (§19.2),
                                or into the last of them when no ordinal is free there
-  verify STORE                 check #_checksum_<algo>_# segments (exit 4 on a mismatch)
+  verify STORE                 check #_checksum_<algo>_# segments (exit 4 on a mismatch, 1 on
+                               damaged data)
   parts STORE                  list the parts of the store
   has STORE KEY                exit 0 if KEY is live, 3 if not
   len STORE                    print the number of live keys
@@ -160,6 +161,8 @@ pub(crate) struct Ctx {
     pub table: bool,
     pub warn: WarnFn,
     pub out: BufWriter<StdoutLock<'static>>,
+    /// The records of a `set`, `append` or `delete`, once they are read ([`write::given`]).
+    pub records: Option<Vec<Record>>,
 }
 
 impl Ctx {
@@ -198,13 +201,13 @@ impl Ctx {
             table,
             warn,
             out: BufWriter::with_capacity(1 << 16, std::io::stdout().lock()),
+            records: None,
         })
     }
 
-    pub(crate) fn options(&self, scope: Scope, verify: bool) -> Options {
+    pub(crate) fn options(&self, scope: Scope) -> Options {
         Options {
             scope,
-            verify,
             delimiter: self.args.delimiter,
             warnings: Some(self.warn.clone()),
             // Print what can be read and exit 1, as a handler answers (§21.8.5, §20.8.1).
@@ -214,8 +217,8 @@ impl Ctx {
         }
     }
 
-    pub(crate) fn open(&self, scope: Scope, verify: bool) -> Result<Store, Error> {
-        Store::open(&self.store, self.options(scope, verify))
+    pub(crate) fn open(&self, scope: Scope) -> Result<Store, Error> {
+        Store::open(&self.store, self.options(scope))
     }
 
     /// An informational message, printed with -v (§20.7.1).
@@ -236,7 +239,7 @@ impl Ctx {
 
     /// Run the operation on the files (§20.2).
     fn on_files(&mut self) -> Result<i32, Error> {
-        match self.args.op.as_str() {
+        let done = match self.args.op.as_str() {
             "read" => read::read(self),
             "get" => read::get(self),
             "has" => read::has(self),
@@ -257,7 +260,15 @@ impl Ctx {
                 diag!("tsvz: unknown operation {other}");
                 Ok(2)
             }
+        };
+        // Status 1 with no error of its own is a read that missed something ([`ops::status`]): said as a handler
+        // says it, an error, since what a read warns of is hidden by `-q`.
+        if let (Ok(1), "read" | "get" | "has" | "len" | "keys" | "pop" | "popitem" | "setdefault") =
+            (&done, self.args.op.as_str())
+        {
+            diag!("tsvz: {}: {}", self.store.display(), ops::INCOMPLETE);
         }
+        done
     }
 
     /// Report an error once and flush what was printed: the exit status.
@@ -269,12 +280,21 @@ impl Ctx {
                 return 1;
             }
         };
-        if let Err(e) = self.out.flush() {
-            if e.kind() != std::io::ErrorKind::BrokenPipe {
-                diag!("tsvz: stdout: {e}");
+        if let Err(e) = self.flush() {
+            if !matches!(&e, Error::Io { source, .. } if source.kind() == std::io::ErrorKind::BrokenPipe)
+            {
+                diag!("tsvz: {e}");
             }
             return 1;
         }
         code
+    }
+
+    /// Have standard output take what was printed; an error where a file on a network file system refuses it as
+    /// it is closed, too.
+    pub(crate) fn flush(&mut self) -> Result<(), Error> {
+        let flushed = self.out.flush();
+        let taken = flushed.and_then(|()| crate::write::taken(&std::io::stdout()));
+        taken.map_err(output::stdout_error)
     }
 }

@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use crate::escape::{self, is_marker_key};
 use crate::frame::Framer;
@@ -13,10 +14,15 @@ use crate::name::Format;
 use crate::replay::Cells;
 use crate::store::Row;
 use crate::write::{
-    Appended, Batch, Record, Writer, encode, encode_record, name_key, resolve, strippable,
-    tombstones,
+    Appended, Batch, HOLD_STILL, Record, Writer, encode, encode_record, name_key, resolve,
+    strippable, tombstones,
 };
-use crate::{Error, Store, WarnFn, Warning, parts};
+use crate::{Error, Options, Scope, Store, WarnFn, Warning, parts};
+
+/// Why a read that skipped a part or stopped at damaged data fails (§21.8.5).
+pub const INCOMPLETE: &str = "could not read every part of the store";
+/// Why a `verify` that met damaged data and no digest that differs fails (§20.2.3; TSVZ.py's words).
+pub const DAMAGED: &str = "the store holds damaged data, which reads pass over";
 
 /// Where an operation's output goes: the command line's records or table, or the lines of a
 /// handler's response.
@@ -119,14 +125,66 @@ pub fn keys(store: &Store, out: &mut impl Out) -> Result<i32, Error> {
     Ok(status(store, 0))
 }
 
-/// `verify` of a store read with `verify` on: one line per mismatch (§15.3); 4 when any.
-pub fn verify(store: &Store, out: &mut impl Out) -> Result<i32, Error> {
+/// `verify` of the store at `path`: one line per mismatch (§15.3), the exit status, and for status 1 why
+/// (§20.2.3). It is 4 where a digest differs, and else 1 where the read met damaged data. `options` say how it is
+/// read, but for what a check needs.
+///
+/// A member that is cut short at the end can be an append under way, which nothing holds back while it is read:
+/// damage alone counts once a look a moment later finds the last of it at the same place, and only what that look
+/// says is said.
+pub fn verify(
+    path: &Path,
+    options: &Options,
+    out: &mut impl Out,
+) -> Result<(i32, &'static str), Error> {
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let hear = said.clone();
+    let hear: WarnFn = Arc::new(move |w: &Warning| {
+        hear.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(w.clone());
+    });
+    let looking = Options {
+        scope: Scope::KeysOnly,
+        verify: true,
+        warnings: options.warnings.as_ref().map(|_| hear),
+        ..options.clone()
+    };
+    let mut found = None;
+    let read = loop {
+        let read = Store::open(path, looking.clone());
+        let damage = match &read {
+            Ok(store) if store.mismatches().is_empty() && !store.incomplete() => store.damage(),
+            _ => None,
+        };
+        if damage.is_none() || damage == found.as_ref() {
+            break read;
+        }
+        found = damage.cloned();
+        drop(read);
+        std::thread::sleep(HOLD_STILL);
+        #[cfg(test)]
+        tests::act();
+        said.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    };
+    if let Some(warn) = &options.warnings {
+        let said = std::mem::take(&mut *said.lock().unwrap_or_else(|e| e.into_inner()));
+        said.iter().for_each(|w| warn(w));
+    }
+    let store = read?;
     for m in store.mismatches() {
         let part = m.part.display().to_string();
         out.fields(&[&part, &m.line.to_string(), m.algo, &m.expected, &m.computed])?;
     }
-    let code = if store.mismatches().is_empty() { 0 } else { 4 };
-    Ok(status(store, code))
+    Ok(if store.incomplete() {
+        (1, INCOMPLETE)
+    } else if !store.mismatches().is_empty() {
+        (4, "")
+    } else if store.damaged() {
+        (1, DAMAGED)
+    } else {
+        (0, "")
+    })
 }
 
 /// `parts`: index, the ordinal as written, path, and the flags `active` and the codec name.
@@ -197,6 +255,9 @@ impl Plan {
 /// that read would drop, without it until the store held still. That read is by name, so where
 /// another file was put in the locked one's place, or a part begun after it, it begins again. What
 /// was decided last, and where its records went.
+///
+/// The deletion of a row taken stands where its sync fails ([`Appended::unsynced`]), as the row is in no file then
+/// and its answer is its only copy (§21.9.2); any other record is cut back, and the error returned.
 pub(crate) fn settle(
     store: &mut Store,
     writer: &mut Writer,
@@ -211,8 +272,8 @@ pub(crate) fn settle(
         if now.records().is_empty() && !store.overtaken() {
             return Ok((now, None));
         }
-        let mut settled = None;
-        let appended = writer.append_decided(&mut |lock| {
+        let (mut settled, mut sync_after) = (None, false);
+        let mut appended = writer.append_decided(&mut |lock| {
             #[cfg(test)]
             tests::act();
             settled = None; // (asked again, where the file did not hold still: what it said is void)
@@ -230,13 +291,21 @@ pub(crate) fn settle(
                 return Ok(None);
             }
             let markers = store.markers();
+            let durable = sync || markers.write_ack == "disk";
+            sync_after = durable && matches!(now, Plan::Take { .. });
             Ok(Some(Batch {
                 payload: encode(now.records(), format)?.into_bytes().into(),
                 member_size: markers.member_size,
-                fsync: sync || markers.write_ack == "disk",
+                fsync: durable && !sync_after,
             }))
         })?;
         if let Some(plan) = settled {
+            if let (true, Some(appended)) = (sync_after, &mut appended) {
+                match crate::write::sync(&appended.file, std::fs::File::sync_data) {
+                    Ok(()) => appended.synced = true,
+                    Err(e) => appended.unsynced = Some(Error::io(&appended.part, e)),
+                }
+            }
             return Ok((plan, appended));
         }
         store.refresh()?;
@@ -542,7 +611,7 @@ mod tests {
     use std::fs;
     use std::sync::{Arc, Mutex};
 
-    use crate::{Options, Scope};
+    use crate::Options;
 
     /// Output as protocol-style lines, for checking what an operation emits.
     #[derive(Default)]
@@ -639,14 +708,9 @@ mod tests {
         let (d, s) = open("#_checksum_crc32_#\na\tx\n#_checksum_crc32_#\t00000000\n");
         drop(s);
         let p = d.path().join("s.tsvz");
-        let verifying = Options {
-            scope: Scope::KeysOnly,
-            verify: true,
-            ..Options::default()
-        };
-        let s = Store::open(&p, verifying).unwrap();
         let mut out = Lines::default();
-        assert_eq!(verify(&s, &mut out).unwrap(), 4);
+        let done = verify(&p, &Options::default(), &mut out);
+        assert_eq!(done.unwrap(), (4, ""));
         assert_eq!(out.0.len(), 1);
         assert!(
             out.0[0].ends_with("\t3\tcrc32\t00000000\taa3c6e15"),
@@ -715,6 +779,99 @@ mod tests {
             Some(codec) => crate::codec::encode_member(codec, text.as_bytes()).unwrap(),
             None => text.into(),
         }
+    }
+
+    /// What `verify` of the file `p` comes to: its status and why, its lines, and how many warnings it gave.
+    fn verified(p: &Path) -> (i32, &'static str, usize, usize) {
+        let warned = Arc::new(Mutex::new(0));
+        let count = warned.clone();
+        let options = Options {
+            warnings: Some(Arc::new(move |_: &Warning| *count.lock().unwrap() += 1)),
+            skip_unreadable: true,
+            ..Options::default()
+        };
+        let mut out = Lines::default();
+        let (code, why) = verify(p, &options, &mut out).unwrap();
+        let warned = *warned.lock().unwrap();
+        (code, why, out.0.len(), warned)
+    }
+
+    #[test]
+    fn verify_fails_where_the_read_met_damage() {
+        // (0.2.13 exited 0 but for a stop)
+        let dir = tempfile::tempdir().unwrap();
+        let check = |name: &str, bytes: &[u8]| {
+            let p = dir.path().join(name);
+            fs::write(&p, bytes).unwrap();
+            verified(&p)
+        };
+        let zeros = "a\t1\n\0\0\nb\t2\n";
+        for policy in ["recover", "skip"] {
+            let text = format!("#_on_corruption_#\t{policy}\n{zeros}");
+            assert_eq!(check("s.tsvz", text.as_bytes()), (1, DAMAGED, 0, 1));
+        }
+        let stops = format!("#_on_corruption_#\tstop\n{zeros}");
+        assert_eq!(check("s.tsvz", stops.as_bytes()), (1, INCOMPLETE, 0, 1));
+        // A digest that differs says more.
+        let text = format!("#_checksum_crc32_#\n{zeros}#_checksum_crc32_#\t00000000\n");
+        assert_eq!(check("s.tsvz", text.as_bytes()), (4, "", 1, 1));
+        // No damage: a line not committed yet, bytes that are not UTF-8.
+        assert_eq!(check("s.tsvz", b"a\t\xff\nb\t2\nc"), (0, "", 0, 2));
+        // A loose file is not looked at for zeros, a compressed one for its members.
+        assert_eq!(check("s.tsv", zeros.as_bytes()), (0, "", 0, 0));
+        for ext in ["gz", "bz2", "xz", "zst"] {
+            for name in [format!("{ext}.tsvz.{ext}"), format!("{ext}.tsv.{ext}")] {
+                if crate::name::split_codec(&name)
+                    .1
+                    .is_some_and(|c| !c.supported())
+                {
+                    continue; // (a build without the C libraries)
+                }
+                let whole = stored(&name, "a\t1\n");
+                assert_eq!(check(&name, &whole), (0, "", 0, 0), "{name}");
+                let cut = [&whole[..], &whole[..whole.len() - 1]].concat();
+                assert_eq!(check(&name, &cut), (1, DAMAGED, 0, 1), "{name}");
+                let mut bad = [&whole[..], &whole[..]].concat();
+                bad[whole.len() / 2] ^= 0xff;
+                let (code, why, ..) = check(&name, &bad);
+                assert_eq!((code, why), (1, DAMAGED), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn verify_does_not_take_an_append_under_way_for_damage() {
+        // Nothing holds an append back while a reader reads, so half a member can be there.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz.gz");
+        let member = stored("s.tsvz.gz", "a\t1\n");
+        let append = |bytes: &[u8]| -> Box<dyn FnOnce()> {
+            use std::io::Write;
+            let (p, bytes) = (p.clone(), bytes.to_vec());
+            Box::new(move || {
+                let file = fs::OpenOptions::new().append(true).open(p);
+                file.unwrap().write_all(&bytes).unwrap();
+            })
+        };
+        let (half, rest) = member.split_at(member.len() / 2);
+        let begun = || fs::write(&p, [&member[..], half].concat()).unwrap();
+        // It is whole at the second look; or another has begun by then, whose rest is there at the third.
+        begun();
+        meanwhile(vec![append(rest)]);
+        assert_eq!(verified(&p), (0, "", 0, 0));
+        begun();
+        meanwhile(vec![append(&[rest, half].concat()), append(rest)]);
+        assert_eq!(verified(&p), (0, "", 0, 0));
+        // One that stays cut short is said, once.
+        begun();
+        assert_eq!(verified(&p), (1, DAMAGED, 0, 1));
+        // Damage before it is found again when that append is done.
+        begun();
+        let mut bytes = fs::read(&p).unwrap();
+        bytes[member.len() - 1] ^= 0xff;
+        fs::write(&p, &bytes).unwrap();
+        meanwhile(vec![append(rest)]);
+        assert_eq!(verified(&p), (1, DAMAGED, 0, 1));
     }
 
     fn popped(done: (Plan, Option<Appended>)) -> (String, Appended) {

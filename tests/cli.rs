@@ -102,6 +102,65 @@ fn verify_and_parts() {
         records(d.path(), &["parts", "s.tsvz"]).1,
         "0\t\ts.tsvz\t\n1\ta\ts.tsvz.a.gz\tactive,gzip\n"
     );
+    // Damage without a digest that differs: 1, and a word that `-q` leaves (0.2.13: 0, and none).
+    fs::write(d.path().join("s.tsvz"), "a\tx\n\0\0\n").unwrap();
+    let (code, out, err) = records(d.path(), &["-q", "verify", "s.tsvz"]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(
+        err,
+        "tsvz: s.tsvz: the store holds damaged data, which reads pass over\n"
+    );
+}
+
+#[test]
+fn a_terminal_that_says_it_has_no_columns_cuts_no_path() {
+    // As `script` gives one with no terminal of its own: `parts` printed each path as `/t..`.
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let d = store("a\t1\n");
+    let store = d.path().join("s.tsvz");
+    let (mut main, mut end) = (0, 0);
+    let null = std::ptr::null_mut();
+    // SAFETY: openpty writes the two descriptors, of a terminal of 0 rows and columns where it is given no size.
+    assert_eq!(
+        unsafe { libc::openpty(&mut main, &mut end, null, null.cast(), null.cast()) },
+        0
+    );
+    // SAFETY: both are new, and nothing else owns them.
+    let (main, end) = unsafe { (OwnedFd::from_raw_fd(main), OwnedFd::from_raw_fd(end)) };
+    let mut parts = tsvz();
+    parts.arg("parts").arg(&store).env_remove("COLUMNS");
+    let status = parts.stdout(end).status().unwrap();
+    assert!(status.success());
+    let mut page = [0; 4096];
+    let n = std::io::Read::read(&mut fs::File::from(main), &mut page).unwrap();
+    let said = String::from_utf8_lossy(&page[..n]);
+    assert!(said.contains(store.to_str().unwrap()), "{said}");
+}
+
+#[test]
+fn a_first_part_that_was_compressed_beside_numbered_parts_is_read_and_scrubbed() {
+    // `gzip s.tsvz` in a store of several parts took its rows out of every read.
+    let old: String = (0..200).map(|i| format!("a\t{}\n", i * i)).collect(); // (something to compact)
+    let d = store(&format!("#_rotate_#\trename\n{old}a\t1\nb\t2\n"));
+    let at = |name: &str| d.path().join(name);
+    let gz = tsvz::codec::encode_member(tsvz::Codec::Gzip, &fs::read(at("s.tsvz")).unwrap());
+    fs::write(at("s.tsvz.gz"), gz.unwrap()).unwrap();
+    fs::remove_file(at("s.tsvz")).unwrap();
+    fs::write(at("s.tsvz.5"), "b\nc\t3\n").unwrap();
+    let rows = (0, "a\t1\nc\t3\n".to_string(), String::new());
+    assert_eq!(records(d.path(), &["read", "s.tsvz"]), rows);
+    assert_eq!(records(d.path(), &["set", "s.tsvz", "a", "9"]).0, 0);
+    let last = fs::read_to_string(at("s.tsvz.5")).unwrap();
+    assert_eq!(last, "b\nc\t3\na\t9\n", "appended to the last part");
+    assert_eq!(records(d.path(), &["scrub", "s.tsvz"]).0, 0);
+    let mut names: Vec<_> = fs::read_dir(d.path())
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["s.tsvz.0.rotated.gz", "s.tsvz.2.gz", "s.tsvz.5"]);
+    let rows = (0, "a\t9\nc\t3\n".to_string(), String::new());
+    assert_eq!(records(d.path(), &["read", "s.tsvz"]), rows);
 }
 
 #[test]
@@ -166,6 +225,22 @@ fn a_part_that_cannot_be_read_is_skipped_and_the_read_fails() {
         let (code, out, _) = records(d.path(), change);
         assert_eq!((code, out.as_str()), (1, ""), "{change:?}");
         assert_eq!(fs::read_to_string(&last).unwrap(), "b\t2\n", "{change:?}");
+    }
+    // `-q` leaves errors: one line says why it is 1, as through a handler.
+    for op in [
+        &["read"][..],
+        &["get", "b"],
+        &["has", "b"],
+        &["len"],
+        &["keys"],
+        &["pop", "b"],
+        &["popitem"],
+        &["setdefault", "c", "3"],
+    ] {
+        let args = [&["-q", op[0], "s.tsvz"], &op[1..]].concat();
+        let (code, _, err) = records(d.path(), &args);
+        let why = "tsvz: s.tsvz: could not read every part of the store\n";
+        assert_eq!((code, err.as_str()), (1, why), "{op:?}");
     }
 }
 
@@ -1885,38 +1960,20 @@ fn a_directory_at_the_stores_name_leaves_its_numbered_parts_the_store() {
 }
 
 #[test]
-fn a_backup_left_in_another_group_loses_its_group_bits() {
+fn a_copy_of_a_damaged_part_is_its_owner_s_alone() {
+    // As TSVZ.py's since 5.31: it holds what the part held.
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    // Needs a user who may give the copy neither the part's owner nor its group: root runs
-    // the scrub as nobody, on a part of root's that nobody can write.
-    // SAFETY: geteuid only reads the process's user id.
-    if unsafe { libc::geteuid() } != 0 {
-        eprintln!("skipped: needs root to run the scrub as nobody");
-        return;
-    }
-    let d = store("#_on_corruption_#\tstop\na\t1\n\0\0c\t3\n");
-    fs::set_permissions(d.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    let d = store("a\t1\n\0\0c\t3\n");
     let part = d.path().join("s.tsvz");
     fs::set_permissions(&part, fs::Permissions::from_mode(0o666)).unwrap();
-    let ran = Command::new("setpriv")
-        .args(["--reuid=65534", "--regid=65534", "--clear-groups", "--"])
-        .arg(env!("CARGO_BIN_EXE_tsvz"))
-        .args(["-q", "scrub"])
-        .arg(&part)
-        .output();
-    let Ok(out) = ran else {
-        eprintln!("skipped: no setpriv");
-        return;
-    };
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(records(d.path(), &["-q", "scrub", "s.tsvz"]).0, 0);
     let copy = fs::read_dir(d.path())
         .unwrap()
         .map(|e| e.unwrap().path())
         .find(|p| p.to_string_lossy().contains(".damaged-"))
-        .expect("no backup");
-    let meta = fs::metadata(&copy).unwrap();
-    assert_ne!(meta.gid(), 0, "nobody cannot give the copy root's group");
-    assert_eq!(meta.mode() & 0o070, 0, "mode {:o}", meta.mode() & 0o7777);
+        .expect("no copy");
+    assert_eq!(fs::metadata(&copy).unwrap().mode() & 0o7777, 0o600);
+    assert_eq!(fs::metadata(&part).unwrap().mode() & 0o7777, 0o666);
 }
 
 #[test]

@@ -1,10 +1,12 @@
 //! Appending records (§13.3, §16.4, §16.7, §17.7, §18.2).
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::escape::{self, is_marker_key};
@@ -235,6 +237,8 @@ pub struct Appended {
     pub file: File,
     /// What was written is synced.
     pub synced: bool,
+    /// Why it is not, where it was to be and what was written stands all the same: a row taken ([`crate::ops::settle`]).
+    pub(crate) unsynced: Option<Error>,
 }
 
 /// Encoded records to append.
@@ -291,6 +295,29 @@ pub(crate) fn names(path: &Path, file: &File) -> bool {
     named.dev() == open.dev() && named.ino() == open.ino()
 }
 
+/// A word on `part`, to which rows of `store` went, where its number is one that a backup is given (`cp s.tsvz
+/// s.tsvz.1`): such a copy is a part of the store by its name, and takes every row from then on. Once for each store
+/// in a program, as TSVZ.py says it.
+fn rows_go_to_a_copy(store: &Path, part: &parts::Part) -> Option<Warning> {
+    static SAID: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    if !part.ordinal.as_deref().is_some_and(parts::given_by_hand)
+        || !SAID
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(store.into())
+    {
+        return None;
+    }
+    let base = name::split_codec(store.to_str()?).0;
+    Some(Warning {
+        part: part.path.clone(),
+        offset: None,
+        message: format!(
+            "rows are written to this file, which is a part of the store {base} by its name (§17). If it is a backup, do not remove it: it holds what is written from now on. Name the next one {base}.bak"
+        ),
+    })
+}
+
 /// Sync `file` with `how` (`File::sync_data`, `File::sync_all`). Done where it cannot be synced and what was
 /// written stands all the same: EINVAL (a device, say), ENOTSUP and EOPNOTSUPP (some FUSE and network file
 /// systems). Not EROFS, which TSVZ.py takes so too: a file system answers it that a disk error made read-only
@@ -314,6 +341,31 @@ pub(crate) fn sync(file: &File, how: fn(&File) -> io::Result<()>) -> io::Result<
     }
     let e = io::Error::last_os_error();
     if cannot(&e) { Ok(()) } else { Err(e) }
+}
+
+/// What closing `file` would answer, with `file` still open and as locked as it was: NFS can hold a refusal of what
+/// was written back until then (a full share, a quota), and the bytes are lost. A copy of the descriptor is closed
+/// for it, which has a network or FUSE file system send what it holds, as the close that follows would; others do
+/// nothing. A file system that knows no such question says so with the errors of [`CANNOT_SYNC`]. An error is told once:
+/// NFS goes on answering every close with it until a sync has taken it, that of an old write (a server that was away for a
+/// moment) too, and each later one would be refused for it (read from the kernel's source, not run on a share). So
+/// [`Writer::write_batch`] writes what is refused once more. (macOS asks a file system only as the last descriptor goes:
+/// nothing is learnt there.)
+pub(crate) fn taken(file: &impl std::os::fd::AsRawFd) -> io::Result<()> {
+    // SAFETY: fcntl makes a new descriptor of the one that `file` keeps open, and close closes that one alone.
+    unsafe {
+        let copy = libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0);
+        if copy < 0 || libc::close(copy) == 0 {
+            return Ok(()); // (no descriptor to spare says nothing of the file)
+        }
+    }
+    let e = io::Error::last_os_error();
+    // SAFETY: fsync only uses the descriptor.
+    unsafe { libc::fsync(file.as_raw_fd()) };
+    match e.raw_os_error() {
+        Some(code) if CANNOT_SYNC.contains(&code) => Ok(()),
+        _ => Err(e),
+    }
 }
 
 /// What a sync fails with where a file cannot be synced ([`sync`]).
@@ -359,7 +411,7 @@ fn last_line(file: &File) -> io::Result<End> {
 /// for that to be how the name is ([`Writer::append_batch`]): no shorter than a tick of the clock that file
 /// times are taken from (10 ms at most; a file system that keeps whole seconds is not covered), so that a
 /// file put at the name since shows a newer time.
-const HOLD_STILL: Duration = Duration::from_millis(10);
+pub(crate) const HOLD_STILL: Duration = Duration::from_millis(10);
 
 /// How a turn of an append ended ([`Writer::append_batch`]).
 enum Turn {
@@ -701,7 +753,7 @@ impl Writer {
                     _ => {
                         let d = self.format.delimiter;
                         let rows = loose::as_wide(&batch.payload, d, || {
-                            first_count(&file, start, part.codec, d).map_err(io)
+                            first_count(&file, start, part.codec, d, true).map_err(io)
                         })?;
                         // (In a file that this append creates, above, that newline is line 1, empty,
                         // as TSVZ.py writes it: a program that reads the file with a header takes
@@ -712,7 +764,8 @@ impl Writer {
                         stored(text, batch, &part)?
                     }
                 };
-                Writer::write_batch(&file, path, &bytes, start, batch.fsync)?;
+                let ask = !guard.classic(); // (closing a copy of the descriptor would let go of that lock)
+                Writer::write_batch(&file, path, &bytes, start, batch.fsync, ask)?;
                 // The part's stamp is this append's only where the part grew by that and nothing else:
                 // a program that takes no lock (`cp` over it) can come in the time a sync takes. Else,
                 // as where this look fails, the one before, which the next look finds moved.
@@ -728,7 +781,10 @@ impl Writer {
                 message,
             });
             if let Some(w) = &self.warn {
-                started.chain(cut).for_each(|warning| w(&warning));
+                let written = matches!(locked, Ok(Turn::Written(..)));
+                let backup = written.then(|| rows_go_to_a_copy(&self.store, &part));
+                let all = started.chain(cut).chain(backup.flatten());
+                all.for_each(|warning| w(&warning));
             }
             match locked? {
                 Turn::Written(before, after, synced) => {
@@ -738,6 +794,7 @@ impl Writer {
                         after,
                         file,
                         synced,
+                        unsynced: None,
                     }));
                 }
                 Turn::Nothing => return Ok(None),
@@ -751,7 +808,7 @@ impl Writer {
     }
 
     /// Write `bytes` at the end of `file` (which ends at `start`), synced with `fsync`, all or
-    /// nothing: a batch that fails part-way (a full disk, a size limit, a failed sync) is cut
+    /// nothing: a batch that fails part-way (a full disk, a size limit, a failed sync; with `ask`, what [`taken`] says) is cut
     /// back to `start` before the error is returned, so that a write answered as failed is not
     /// partly made. When even that fails, the error says the part may hold part of the batch.
     fn write_batch(
@@ -760,12 +817,19 @@ impl Writer {
         bytes: &[u8],
         start: u64,
         fsync: bool,
+        ask: bool,
     ) -> Result<(), Error> {
         let synced = |()| match fsync {
             true => sync(file, File::sync_data),
+            false if ask => taken(file),
             false => Ok(()),
         };
-        let Err(e) = (&*file).write_all(bytes).and_then(synced) else {
+        let put = || (&*file).write_all(bytes).and_then(synced);
+        let mut done = put();
+        if done.is_err() && ask && !fsync && file.set_len(start).and_then(synced).is_ok() {
+            done = put(); // (what an old write was refused for is told no more: see `taken`)
+        }
+        let Err(e) = done else {
             return Ok(());
         };
         let undone = file.set_len(start).and_then(synced);
@@ -2292,6 +2356,65 @@ mod tests {
             "stripping is off"
         );
         assert_eq!(name_key("k\t", b'\t', true, live), "k\t");
+    }
+
+    #[test]
+    fn a_row_behind_an_open_last_line_is_as_wide_as_that_line_is_once_it_ends() {
+        // In a `.nsv` file the NULs at the end of a last line without a newline are none of its cells; the append
+        // ends that line, and they are: TSVZ.py's strict reader then left the row out, one cell too short.
+        let dir = tempfile::tempdir().unwrap();
+        for (name, line, row) in [
+            ("s.nsv", "#_defaults_#\0\r\0", "k\0v\0\n"),
+            ("t.nsv", "h\0\0\0", "k\0v\0\0\n"),
+            ("u.tsv", "h\tx\0\0", "k\tv\n"),
+            ("v.nsv", "", "k\0v\n"),
+        ] {
+            let p = dir.path().join(name);
+            fs::write(&p, line).unwrap();
+            let mut w = Writer::open(&p).unwrap();
+            w.append(&[Record::from_args("k", &["v".into()])]).unwrap();
+            let end = if line.is_empty() { "" } else { "\n" };
+            let left = fs::read_to_string(&p).unwrap();
+            assert_eq!(left, format!("{line}{end}{row}"), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_copy_that_takes_the_rows_is_said_once_for_each_store() {
+        // `cp s.tsvz s.tsvz.1` as a backup is a part of the store by its name, and nothing said so.
+        let dir = tempfile::tempdir().unwrap();
+        let said = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = said.clone();
+        let warn: WarnFn =
+            std::sync::Arc::new(move |w: &Warning| sink.lock().unwrap().push(w.clone()));
+        let set = |store: &Path| {
+            let mut w = Writer::open(store).unwrap().warnings(Some(warn.clone()));
+            w.append(&[Record::from_args("k", &["v".into()])]).unwrap();
+        };
+        let warned = |ordinal: &str| {
+            let store = dir.path().join(format!("s{ordinal}.tsvz"));
+            fs::write(&store, "a\t1\n").unwrap();
+            fs::write(dir.path().join(format!("s{ordinal}.tsvz.{ordinal}")), "").unwrap();
+            set(&store);
+            set(&store);
+            let said = std::mem::take(&mut *said.lock().unwrap());
+            for w in &said {
+                let next = format!("Name the next one {}.bak", store.display());
+                assert!(w.message.ends_with(&next), "{}", w.message);
+            }
+            said.len()
+        };
+        // A count, a date, `date +%s`.
+        for ordinal in ["1", "02", "0", "20261224", "1798000000", "20261224101500"] {
+            assert_eq!(warned(ordinal), 1, "{ordinal}");
+        }
+        // A time as a program gives it (§17.6): the seconds in hexadecimal, a UUIDv7.
+        for ordinal in ["6b2af180", "67F00000", "0192f3c0000070008000000000000000"] {
+            assert_eq!(warned(ordinal), 0, "{ordinal}");
+        }
+        // A store with no numbered part is its own file.
+        set(&dir.path().join("t.tsvz"));
+        assert!(said.lock().unwrap().is_empty());
     }
 }
 

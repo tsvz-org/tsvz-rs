@@ -6,8 +6,9 @@ use std::time::Instant;
 use crate::cli::output::{Printer, stdout_error};
 use crate::cli::write;
 use crate::cli::{Ctx, NoSigpipe};
-use crate::handler::engine::STOPPING;
-use crate::handler::protocol::{Response, decode, decode_fields, field, setdefault_line};
+use crate::handler::protocol::{
+    ERROR, Response, STOPPING, decode, decode_fields, field, setdefault_line,
+};
 use crate::handler::server::STOP_WAIT;
 use crate::handler::{Client, pointer};
 use crate::ops::{self, Out, protocol_record};
@@ -50,6 +51,15 @@ pub(crate) fn route(ctx: &mut Ctx) -> Option<Result<i32, Error>> {
     if ctx.args.direct || !ctx.format.strict || !ROUTED.contains(&op.as_str()) {
         return None;
     }
+    let writes = matches!(op.as_str(), "set" | "append" | "delete");
+    if writes {
+        // Before the handler is asked for: a slow producer would hold a connection all along, and what a handler
+        // that stops meanwhile was never sent would fail with it.
+        match write::given(ctx) {
+            Ok(records) => ctx.records = Some(records),
+            Err(e) => return Some(Err(e)),
+        }
+    }
     let info = match pointer::lookup(&ctx.store) {
         Ok(Some(info)) => info,
         Ok(None) => return None,
@@ -83,7 +93,6 @@ pub(crate) fn route(ctx: &mut Ctx) -> Option<Result<i32, Error>> {
         info.address, info.pid
     ));
     let mut client = Client::over(stream, &ctx.store).ok()?;
-    let writes = matches!(op.as_str(), "set" | "append" | "delete");
     // A write is answered once written, so that one that fails exits 1 as on the files.
     let mut line = String::from(if writes { "--x-written\t" } else { "" });
     line.push_str(&op);
@@ -91,14 +100,7 @@ pub(crate) fn route(ctx: &mut Ctx) -> Option<Result<i32, Error>> {
         line.push('\t');
         line.push_str(&field(arg, false)); // the arguments are literal (§20.2)
     }
-    let records = if writes {
-        match write::given(ctx) {
-            Ok(records) => records,
-            Err(e) => return Some(Err(e)),
-        }
-    } else {
-        Vec::new()
-    };
+    let records = ctx.records.take().unwrap_or_default();
     let bulk = if writes && ctx.args.args == ["-"] {
         let lines = records.iter().map(protocol_record);
         match lines.collect::<Result<Vec<_>, _>>() {
@@ -201,11 +203,13 @@ fn deliver(
     printed
 }
 
-/// Say what the handler said while it answered (its warnings), unless `-q`.
+/// Say what the handler said while it answered: its warnings, unless `-q`, and its errors, which begin as TSVZ.py's do
+/// ([`crate::handler::protocol::ERROR`]).
 fn say(ctx: &Ctx, response: &Response) {
-    if !ctx.args.quiet {
-        for text in &response.diagnostics {
-            diag!("tsvz: {text}");
+    for text in &response.diagnostics {
+        let error = text.strip_prefix(ERROR);
+        if error.is_some() || !ctx.args.quiet {
+            diag!("tsvz: {}", error.unwrap_or(text));
         }
     }
 }

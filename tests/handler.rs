@@ -42,7 +42,6 @@ impl Served {
         serve
             .arg("serve")
             .arg(store)
-            .env_remove("XDG_RUNTIME_DIR")
             .env("TMPDIR", store.parent().unwrap())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -265,40 +264,132 @@ fn stop_ends_the_connections_still_open() {
     assert_eq!(idle.read(&mut byte).unwrap_or(0), 0, "closed");
 }
 
-#[test]
-fn a_socket_path_too_long_to_bind_fails_cleanly() {
-    let dir = tempfile::tempdir().unwrap();
-    let s = store(dir.path(), "k\tv\n");
-    let deep = dir.path().join("d".repeat(120));
-    fs::create_dir(&deep).unwrap();
-    // --x-mode puts the socket under the temporary directory, here one too deep to bind in.
-    let out = tsvz()
-        .current_dir(dir.path())
-        .env("TMPDIR", &deep)
-        // It ends, should it serve: so do the other two starts that are to be refused.
-        .args([
-            "--x-idle-timeout",
-            "5",
-            "serve",
-            "s.tsvz",
-            "--x-mode",
-            "600",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
-    assert!(!text(&out.stderr).is_empty());
-    assert!(
-        !pointer::path_of(&s).exists(),
-        "no pointer file is left behind"
-    );
-    assert_eq!(
-        fs::read_dir(&deep).unwrap().count(),
-        0,
-        "nor a socket directory"
-    );
+/// The socket that the pointer file of `store` names.
+fn socket_of(store: &Path) -> PathBuf {
+    let info = pointer::lookup(store).unwrap().unwrap();
+    PathBuf::from(&info.address["unix:".len()..])
 }
 
+#[test]
+fn a_socket_goes_to_the_temporary_directory_or_to_tmp() {
+    // Under `$XDG_RUNTIME_DIR`, where 0.2.13 made it, it went as its user's last session ended.
+    // (a short path: the socket in it has to be short enough, whatever `$TMPDIR` the tests run with)
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let s = store(dir.path(), "k\tv\n");
+    let run = dir.path().join("run");
+    let deep = dir.path().join("d".repeat(120));
+    fs::create_dir(&run).unwrap();
+    fs::create_dir(&deep).unwrap();
+    let place = |tmp: &Path| {
+        let env = [("XDG_RUNTIME_DIR", run.as_path()), ("TMPDIR", tmp)];
+        let mut served = Served::start_with(&s, &[], &env);
+        let socket = socket_of(&s);
+        assert_eq!(ask(&s, "stop").status, 0);
+        assert_eq!(served.wait(), 0);
+        assert!(!socket.parent().unwrap().exists(), "{}", socket.display());
+        socket.parent().unwrap().parent().unwrap().to_path_buf()
+    };
+    assert_eq!(place(dir.path()), dir.path());
+    // Where its path would be too long there, and where that directory is not there.
+    assert_eq!(place(&deep), Path::new("/tmp"));
+    assert_eq!(place(&dir.path().join("none")), Path::new("/tmp"));
+    for unused in [&run, &deep] {
+        assert_eq!(fs::read_dir(unused).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn a_serve_that_cannot_make_its_socket_leaves_nothing_behind() {
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let s = store(dir.path(), "k\tv\n");
+    let tmp = dir.path().join("tmp");
+    fs::create_dir(&tmp).unwrap();
+    // No file of this process may hold a byte, so that the pointer file is not written once the socket is bound (it
+    // ends, should it serve).
+    let args = ["--x-idle-timeout", "5", "serve", "s.tsvz"];
+    let mut serve = tsvz();
+    serve.current_dir(dir.path()).env("TMPDIR", &tmp).args(args);
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        serve.pre_exec(|| {
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            match libc::setrlimit(libc::RLIMIT_FSIZE, &none) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
+    let out = serve.output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(!text(&out.stderr).is_empty());
+    assert!(!pointer::path_of(&s).exists(), "no pointer file is left");
+    assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0, "nor a directory");
+}
+
+#[test]
+fn a_server_whose_folder_was_renamed_stops_at_its_next_request() {
+    // The pointer file moves along and goes on naming the server, which goes by the store's path as it was given:
+    // a `clear` of the renamed store emptied the one that is at the old name now, and exited 0.
+    let dir = tempfile::tempdir().unwrap();
+    let (data, old) = (dir.path().join("data"), dir.path().join("data.old"));
+    let tmp = [("TMPDIR", dir.path())];
+    for (args, code) in [
+        (&["clear", "s.tsvz"][..], 1),
+        (&["set", "s.tsvz", "k", "v"], 0),
+        (&["get", "s.tsvz", "a"], 0),
+        (&["stop", "s.tsvz"], 1),
+    ] {
+        fs::create_dir(&data).unwrap();
+        let s = store(&data, "a\t1\n");
+        let mut served = Served::start_with(&s, &["-q"], &tmp);
+        fs::rename(&data, &old).unwrap();
+        fs::create_dir(&data).unwrap();
+        let new = store(&data, "b\t2\n");
+        let (status, out, err) = cli(&old, args, b"");
+        assert_eq!(status, code, "{args:?}: {err}");
+        assert_eq!(fs::read(&new).unwrap(), b"b\t2\n", "{args:?}");
+        let moved = fs::read_to_string(old.join("s.tsvz")).unwrap();
+        match args[0] {
+            "set" => assert_eq!(moved, "a\t1\nk\tv\n", "made on the files"),
+            "get" => assert_eq!(out, "a\t1\n"),
+            _ => assert_eq!(moved, "a\t1\n", "{args:?}"),
+        }
+        if args[0] == "stop" {
+            assert!(err.contains("the folder of the store was renamed"), "{err}");
+        }
+        assert_eq!(served.wait(), 0);
+        let said = fs::read_to_string(old.join("s.serve-stderr")).unwrap();
+        assert!(
+            said.contains("s.tsvz.serve is gone or was replaced; stopping"),
+            "{said}"
+        );
+        assert_eq!(said.lines().count(), 1, "{said}");
+        fs::remove_dir_all(&old).unwrap();
+        fs::remove_dir_all(&data).unwrap();
+    }
+}
+
+#[test]
+fn a_server_whose_pointer_file_was_removed_answers_nothing_more() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "a\t1\n");
+    let mut served = Served::start(&s, &[]);
+    let mut conn = connect(&s).unwrap();
+    assert_eq!(send(&mut conn, b"get\ta\n").lines, ["a\t1"]);
+    fs::remove_file(pointer::path_of(&s)).unwrap();
+    // Another server can take the store then: both would answer.
+    conn.write_all(b"--x-written\tset\tb\t2\n").unwrap();
+    let mut answer = Vec::new();
+    let _ = conn.read_to_end(&mut answer); // the end of the connection, or a reset
+    assert_eq!(text(&answer), "");
+    assert_eq!(served.wait(), 0);
+    assert_eq!(fs::read(&s).unwrap(), b"a\t1\n");
+}
 #[test]
 fn serve_answers_until_stop_and_leaves_nothing_behind() {
     let dir = tempfile::tempdir().unwrap();
@@ -825,6 +916,45 @@ fn a_pop_whose_write_outlasts_the_stop_s_window_still_gets_its_row() {
 }
 
 #[test]
+fn what_a_handler_has_taken_is_done_and_answered_however_long_its_stop_takes() {
+    // A signal cut off work of over 5 s: `tsvz scrub` exited 1, "may or may not have been applied", though the
+    // handler finished it, and so did a `set` that waited behind it. Here both wait for the part's lock.
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "a\t1\na\t2\n");
+    let mut served = Served::start(&s, &[]);
+    let part = fs::OpenOptions::new().append(true).open(&s).unwrap();
+    let held = tsvz::lock::lock(&part).unwrap();
+    let ask = |args: &[&str]| {
+        tsvz()
+            .current_dir(dir.path())
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let scrub = ask(&["scrub", "s.tsvz"]);
+    wait_for_a_writer_on(&s);
+    let set = ask(&["set", "s.tsvz", "b", "3"]);
+    std::thread::sleep(Duration::from_secs(2)); // (it is taken, and waits behind the scrub)
+    served.signal(libc::SIGTERM);
+    std::thread::sleep(tsvz::handler::server::FINISH + Duration::from_secs(1));
+    drop(held);
+    for done in [scrub, set] {
+        let out = done.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert_eq!(text(&out.stderr), "", "through the handler");
+    }
+    assert_eq!(served.wait(), 0);
+    let left = fs::read_to_string(&s).unwrap();
+    assert_eq!(left, "#_version_#\t1\na\t2\nb\t3\n");
+    let said = served.stderr();
+    let waits = "stopping once the requests under way are done";
+    assert_eq!(said.matches(waits).count(), 1, "{said}");
+}
+
+#[test]
 fn a_second_signal_during_a_stop_does_not_end_serve() {
     // The stop waits for a write (here the part's lock, held past the signals); the operator
     // presses Ctrl-C again, or sends HUP after TERM. Each is taken and changes nothing: left
@@ -1033,7 +1163,6 @@ fn a_connection_a_stopping_handler_closes_sends_reads_to_the_files() {
     assert_eq!(code, 0);
     let (listener, held) = stand_in_handler(dir.path(), &s);
     let (part, at) = (s.clone(), pointer::path_of(&s));
-    let (closed, sent) = std::sync::mpsc::channel();
     let handler = std::thread::spawn(move || {
         let _held = held;
         // The read's connection: closed once its request came, unanswered.
@@ -1041,11 +1170,10 @@ fn a_connection_a_stopping_handler_closes_sends_reads_to_the_files() {
         let mut request = String::new();
         BufReader::new(&conn).read_line(&mut request).unwrap();
         drop(conn);
-        // The write's: closed before its request comes; and nobody listens any more, so that a
+        // The write's: closed unread; and nobody listens any more, so that a
         // write made on the files too soon lands before the queue.
         drop(accept_within_10s(&listener));
         drop(listener);
-        closed.send(()).unwrap();
         std::thread::sleep(Duration::from_millis(500)); // writing its queue
         let mut file = fs::OpenOptions::new().append(true).open(part).unwrap();
         file.write_all(b"k\t9\n").unwrap();
@@ -1054,24 +1182,16 @@ fn a_connection_a_stopping_handler_closes_sends_reads_to_the_files() {
     let (code, out, err) = cli(dir.path(), &["get", "s.tsvz", "k"], b"");
     assert_eq!((code, out.as_str()), (0, direct.as_str()), "{err}");
     assert!(err.contains("using the files directly"), "{err}");
-    // `set -` sends once its input ends: here after its connection was closed.
-    let mut child = tsvz()
-        .current_dir(dir.path())
-        .args(["set", "s.tsvz", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    sent.recv().unwrap();
-    child.stdin.take().unwrap().write_all(b"k\tw\n").unwrap();
-    let out = child.wait_with_output().unwrap();
+    // (more than a socket takes at once: the client is still sending as the stand-in drops the connection)
+    let row = format!("k\t{}\n", "w".repeat(4 << 20));
+    let out = run(dir.path(), &["set", "s.tsvz", "-"], row.as_bytes());
     handler.join().unwrap();
     let said = text(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{said}");
     assert!(said.contains("lost the handler"), "{said}");
     assert!(said.contains("using the files directly"), "{said}");
-    assert_eq!(fs::read_to_string(&s).unwrap(), "k\tv\nk\t9\nk\tw\n");
+    let left = fs::read_to_string(&s).unwrap();
+    assert!(left == format!("k\tv\nk\t9\n{row}"), "{} bytes", left.len());
 }
 
 #[test]
@@ -1235,7 +1355,7 @@ fn a_row_taken_and_not_printed_is_put_back_on_the_files_only_once_a_stopping_han
         let mut request = String::new();
         BufReader::new(&conn).read_line(&mut request).unwrap();
         assert!(request.starts_with("setdefault\ta\t1"), "{request:?}");
-        let said = format!("#1\t{}\n", tsvz::handler::engine::STOPPING);
+        let said = format!("#1\t{}\n", tsvz::handler::protocol::STOPPING);
         (&conn).write_all(said.as_bytes()).unwrap();
         std::thread::sleep(Duration::from_millis(500));
         let untouched = fs::read_to_string(part).unwrap();
@@ -1389,11 +1509,216 @@ fn a_write_made_on_the_files_for_a_lost_handler_is_synced() {
     assert_eq!(out.status.code(), Some(1), "{said}");
 }
 
-/// A shim for `LD_PRELOAD`: an open of a path that ends in `.serve` creates the file `HANG_MARK`
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_pop_whose_deletion_cannot_be_synced_gives_its_row() {
+    // The row's deletion is written: its answer is the only copy, and a script that takes the `pop` for failed
+    // drops it. The stop and `serve` say that a sync failed, though every later one works.
+    let dir = tempfile::tempdir().unwrap();
+    let source = "#include <errno.h>\nint fdatasync(int fd) { static int n; if (n++ > 1) return 0; errno = EIO; return -1; }\n";
+    let once = shim(dir.path(), source);
+    let rows = "#_write_ack_#\tdisk\na\t1\nb\t2\n";
+    let more = format!("{rows}d\t4\n");
+    let s = store(dir.path(), &more);
+    let mut served = Served::start_with(&s, &["-q"], &[("LD_PRELOAD", &once)]);
+    let taken = ask(&s, "pop\ta");
+    assert_eq!((taken.status, &taken.lines[..]), (0, &["a\t1".into()][..]));
+    // (as TSVZ.py says it, whose command shows an error under `-q` too)
+    let said = format!("TSVZ error: {}: fsync failed: ", s.display());
+    assert!(taken.diagnostics[0].starts_with(&said), "{taken:?}");
+    let (code, out, said) = cli(dir.path(), &["-q", "pop", "s.tsvz", "d"], b"");
+    assert_eq!((code, out.as_str()), (0, "d\t4\n"));
+    assert!(said.contains("s.tsvz: fsync failed: "), "{said}");
+    assert_eq!(ask(&s, "set\tc\t3").status, 0);
+    assert_eq!(ask(&s, "keys").lines, ["b", "c"]);
+    let (code, _, said) = cli(dir.path(), &["stop", "s.tsvz"], b"");
+    assert_eq!(code, 1, "{said}");
+    assert!(
+        said.contains("the handler stopped, but fsync failed"),
+        "{said}"
+    );
+    assert_eq!(served.wait(), 1);
+    assert!(served.stderr().contains("fsync failed"));
+    // On the files too, where each sync fails; a `setdefault` whose sync fails is not made.
+    let so = shim(dir.path(), NO_SYNC);
+    fs::write(&s, rows).unwrap();
+    let run = |args: &[&str]| {
+        let mut command = tsvz();
+        command.current_dir(dir.path()).env("LD_PRELOAD", &so);
+        let out = command.args(args).output().unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let (code, out, said) = run(&["-q", "pop", "s.tsvz", "a"]);
+    assert_eq!((code, out.as_str()), (Some(0), "a\t1\n"), "{said}");
+    assert!(said.contains("fsync failed"), "{said}");
+    let (code, out, _) = run(&["popitem", "s.tsvz"]);
+    assert_eq!((code, out.as_str()), (Some(0), "b\t2\n"));
+    let (code, out, said) = run(&["setdefault", "s.tsvz", "n", "1"]);
+    assert_eq!((code, out.as_str()), (Some(1), ""), "{said}");
+    let left = fs::read_to_string(&s).unwrap();
+    assert_eq!(left, format!("{rows}a\nb\n"));
+}
+
+/// A shim for `LD_PRELOAD`: what was written to a file that `REFUSED` names (a path, or the end of one) is refused as
+/// the file is closed, as on a full NFS share.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const REFUSED_AT_CLOSE: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int close(int fd) {
+    static int (*real)(int);
+    if (!real) real = (int (*)(int))dlsym(RTLD_NEXT, "close");
+    char link[64], at[4096];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, at, sizeof at - 1);
+    at[n > 0 ? n : 0] = 0;
+    int done = real(fd);
+    const char *refused = getenv("REFUSED");
+    size_t end = refused ? strlen(refused) : 0;
+    if (done || !end || strlen(at) < end || strcmp(at + strlen(at) - end, refused)) return done;
+    errno = ENOSPC;
+    return -1;
+}
+"#;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_write_that_is_refused_as_its_file_is_closed_fails() {
+    // On a full or over-quota NFS share: `set` exited 0, and the row was in no file.
+    let dir = tempfile::tempdir().unwrap();
+    let so = shim(dir.path(), REFUSED_AT_CLOSE);
+    let s = store(dir.path(), "a\t1\n");
+    let run = |refused: &str, args: &[&str], out: Stdio| {
+        let mut command = tsvz();
+        command.current_dir(dir.path()).stdout(out).args(args);
+        command.env("LD_PRELOAD", &so).env("REFUSED", refused);
+        let done = command.output().unwrap();
+        (done.status.code(), text(&done.stderr))
+    };
+    for args in [
+        &["set", "s.tsvz", "b", "2"][..],
+        &["pop", "s.tsvz", "a"],
+        &["set", "new.tsvz", "b", "2"],
+    ] {
+        let (code, said) = run(args[1], args, Stdio::piped());
+        assert_eq!(code, Some(1), "{args:?}: {said}");
+        assert!(said.contains("No space left on device"), "{said}");
+    }
+    assert_eq!(fs::read(&s).unwrap(), b"a\t1\n");
+    assert_eq!(fs::read(dir.path().join("new.tsvz")).unwrap(), b"");
+    // Nor is a row lost, or a whole output taken for one, that goes to a file there.
+    let out = || Stdio::from(fs::File::create(dir.path().join("out")).unwrap());
+    let (code, said) = run("/out", &["pop", "s.tsvz", "a"], out());
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("it was put back"), "{said}");
+    assert_eq!(cli(dir.path(), &["get", "s.tsvz", "a"], b"").1, "a\t1\n");
+    let (code, said) = run("/out", &["read", "s.tsvz"], out());
+    assert_eq!(code, Some(1), "{said}");
+    // Through a handler.
+    let env = [
+        ("LD_PRELOAD", so.as_path()),
+        ("REFUSED", Path::new("/s.tsvz")),
+    ];
+    let served = Served::start_with(&s, &["-q"], &env);
+    let (code, _, said) = cli(dir.path(), &["set", "s.tsvz", "b", "2"], b"");
+    assert_eq!(code, 1, "{said}");
+    assert!(served.stderr().contains("No space left on device"));
+    assert_eq!(ask(&s, "keys").lines, ["a"]);
+}
+
+/// A shim for `LD_PRELOAD`: every close of the file that `REFUSED` names (the end of its path) answers with the error of a
+/// write that the server refused, the first `REFUSALS` that come to it, until a sync has taken it, as Linux's NFS client
+/// does.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const REFUSED_UNTIL_SYNCED: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static int named(int fd) {
+    char link[64], at[4096];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, at, sizeof at - 1);
+    at[n > 0 ? n : 0] = 0;
+    const char *refused = getenv("REFUSED");
+    size_t end = refused ? strlen(refused) : 0;
+    return end && strlen(at) >= end && !strcmp(at + strlen(at) - end, refused);
+}
+static int left = -1, unseen;
+static int refuse(void) {
+    if (left < 0) left = atoi(getenv("REFUSALS")), unseen = left > 0;
+    return unseen;
+}
+ssize_t write(int fd, const void *bytes, size_t n) {
+    static ssize_t (*real)(int, const void *, size_t);
+    if (!real) real = (ssize_t (*)(int, const void *, size_t))dlsym(RTLD_NEXT, "write");
+    if (named(fd) && !refuse() && left > 0) unseen = 1;
+    return real(fd, bytes, n);
+}
+int fsync(int fd) {
+    if (named(fd) && refuse()) { unseen = 0, left--; errno = EIO; return -1; }
+    return 0;
+}
+int fdatasync(int fd) { return fsync(fd); }
+int close(int fd) {
+    static int (*real)(int);
+    if (!real) real = (int (*)(int))dlsym(RTLD_NEXT, "close");
+    int refused = named(fd) && refuse();
+    int done = real(fd);
+    if (done || !refused) return done;
+    errno = EIO;
+    return -1;
+}
+"#;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn an_old_refusal_of_a_network_share_fails_no_later_write() {
+    // A share whose server was away for a moment goes on answering every close with the error of what it lost then,
+    // until a sync has taken it: each `set` from that host was cut back, and those that a server had answered too.
+    let dir = tempfile::tempdir().unwrap();
+    let so = shim(dir.path(), REFUSED_UNTIL_SYNCED);
+    let run = |refusals: &str, key: &str| {
+        let mut command = tsvz();
+        command.current_dir(dir.path());
+        command.args(["set", "s.tsvz", key, "1"]);
+        command.env("LD_PRELOAD", &so).env("REFUSED", "/s.tsvz");
+        let done = command.env("REFUSALS", refusals).output().unwrap();
+        (done.status.code(), text(&done.stderr))
+    };
+    let s = store(dir.path(), "a\t1\n");
+    assert_eq!(run("1", "b"), (Some(0), String::new()), "an old one");
+    // One of this write fails it, and no more is said than that: it was cut back.
+    let (code, said) = run("2", "c");
+    assert_eq!(code, Some(1), "{said}");
+    assert!(!said.contains("could not be cut back"), "{said}");
+    assert_eq!(fs::read(&s).unwrap(), b"a\t1\nb\t1\n");
+    let env = [
+        ("LD_PRELOAD", so.as_path()),
+        ("REFUSED", Path::new("/s.tsvz")),
+        ("REFUSALS", Path::new("1")),
+    ];
+    let served = Served::start_with(&s, &["-q"], &env);
+    assert_eq!(ask(&s, "set\td\t1").status, 0);
+    let (code, _, said) = cli(dir.path(), &["stop", "s.tsvz"], b"");
+    assert_eq!((code, said.as_str()), (0, ""));
+    assert_eq!(served.stderr(), "");
+    assert_eq!(fs::read(&s).unwrap(), b"a\t1\nb\t1\nd\t1\n");
+}
+
+/// A shim for `LD_PRELOAD`: an open of a path that ends in `HANG_AT` creates the file `HANG_MARK`
 /// names, then waits for a signal, as an open on a hard-mounted file system whose server is down
 /// waits (a signal whose default action ends the process ends it; a blocked one does not).
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-const HANG_ON_THE_POINTER_FILE: &str = r#"
+const HANG_AT_AN_OPEN: &str = r#"
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -1401,10 +1726,12 @@ const HANG_ON_THE_POINTER_FILE: &str = r#"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-static void hang(const char *path) {
-    size_t n = strlen(path);
+static void hang(const char *path, int flags) {
+    const char *end = getenv("HANG_AT");
+    size_t n = strlen(path), e = end ? strlen(end) : 0;
     const char *mark = getenv("HANG_MARK");
-    if (mark && n >= 6 && strcmp(path + n - 6, ".serve") == 0) {
+    if (getenv("HANG_WRITE") && (flags & O_ACCMODE) == O_RDONLY) return;
+    if (mark && e && n >= e && strcmp(path + n - e, end) == 0) {
         close(creat(mark, 0600));
         for (;;) pause();
     }
@@ -1413,7 +1740,7 @@ static void hang(const char *path) {
     static int (*real)(const char *, int, ...); \
     if (!real) real = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, #name); \
     va_list ap; va_start(ap, flags); int mode = va_arg(ap, int); va_end(ap); \
-    hang(path); \
+    hang(path, flags); \
     return real(path, flags, mode); \
 }
 HOOK(open)
@@ -1422,14 +1749,22 @@ HOOK(open64)
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
-fn a_serve_whose_first_open_of_the_pointer_file_hangs_still_ends_on_a_signal() {
-    // No signal is blocked before the pointer file is taken, on the command line's path too: a
-    // `serve` whose first access to it hangs ends on SIGTERM (0.2.2's second fix round blocked
-    // them in the command line, and the whole suite passed). std opens files through glibc's
-    // `open64`.
+fn a_serve_that_has_not_begun_to_serve_ends_on_a_signal() {
+    // No signal is blocked before the pointer file is taken, on the command line's path too: a `serve` whose
+    // first access to it hangs ends on SIGTERM (0.2.2's second fix round blocked them in the command line, and
+    // the whole suite passed). Nor while it reads its store, which took seconds for a large one, in which a Ctrl-C
+    // did nothing: it is read before. std opens files through glibc's `open64`.
+    // At `.serve`: at the look at the pointer file, and at the first open to write it, which is the take of it.
+    for (at, write) in [(".serve", false), (".serve", true), ("s.tsvz", false)] {
+        ends_on_a_signal_while_it_hangs(at, write);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn ends_on_a_signal_while_it_hangs(at: &str, write: bool) {
     use std::os::unix::process::ExitStatusExt;
     let dir = tempfile::tempdir().unwrap();
-    let so = shim(dir.path(), HANG_ON_THE_POINTER_FILE);
+    let so = shim(dir.path(), HANG_AT_AN_OPEN);
     let s = store(dir.path(), "a\t1\n");
     let mark = dir.path().join("hanging");
     let stderr = dir.path().join("serve-stderr");
@@ -1438,6 +1773,8 @@ fn a_serve_whose_first_open_of_the_pointer_file_hangs_still_ends_on_a_signal() {
         .arg(&s)
         .env("LD_PRELOAD", &so)
         .env("HANG_MARK", &mark)
+        .env("HANG_AT", at)
+        .envs(write.then_some(("HANG_WRITE", "1")))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(fs::File::create(&stderr).unwrap())
@@ -1451,7 +1788,7 @@ fn a_serve_whose_first_open_of_the_pointer_file_hangs_still_ends_on_a_signal() {
         }
         assert!(
             Instant::now() < deadline,
-            "serve never opened its pointer file through open or open64"
+            "serve never opened {at} through open or open64"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1470,7 +1807,11 @@ fn a_serve_whose_first_open_of_the_pointer_file_hangs_still_ends_on_a_signal() {
     assert_eq!(
         status.map(|s| s.signal()),
         Some(Some(libc::SIGTERM)),
-        "SIGTERM was blocked while the first open hung"
+        "SIGTERM was blocked while the open of {at} hung"
+    );
+    assert!(
+        !pointer::path_of(&s).exists(),
+        "{at}: nothing is left behind"
     );
 }
 
@@ -2323,6 +2664,31 @@ fn a_handler_that_hangs_up_sends_a_read_and_a_set_to_the_files() {
 }
 
 #[test]
+fn a_bulk_command_holds_no_connection_while_its_input_comes() {
+    // `producer | tsvz set s.tsvz -` was a client of the server from its start: it kept an idle one from stopping,
+    // and where the server was stopped meanwhile, input with a marker line failed though none of it was sent.
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "a\t1\n");
+    let mut served = Served::start(&s, &["--x-idle-timeout", "1"]);
+    let mut set = tsvz()
+        .current_dir(dir.path())
+        .args(["set", "s.tsvz", "-"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = set.stdin.take().unwrap();
+    input.write_all(b"b\t2\n").unwrap();
+    assert_eq!(served.wait(), 0, "idle, for all it knows");
+    input.write_all(b"#_defaults_#\td\nc\n").unwrap();
+    drop(input);
+    let out = set.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let left = fs::read_to_string(&s).unwrap();
+    assert_eq!(left, "a\t1\nb\t2\n#_defaults_#\td\nc\n");
+}
+
+#[test]
 fn a_copy_of_a_served_stores_directory_is_a_store_of_its_own() {
     // `cp -r` copies the pointer file too, which names the original's handler: a `clear` of the copy
     // emptied the original, a `get` gave the original's rows.
@@ -2403,7 +2769,6 @@ fn a_handler_whose_standard_error_is_closed_keeps_serving() {
     let child = tsvz()
         .args(["-v", "serve"])
         .arg(&s)
-        .env_remove("XDG_RUNTIME_DIR")
         .env("TMPDIR", dir.path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2440,7 +2805,6 @@ fn a_handler_whose_socket_directory_was_removed_still_stops() {
     let mut child = tsvz()
         .arg("serve")
         .arg(&s)
-        .env_remove("XDG_RUNTIME_DIR")
         .env("TMPDIR", tmp.path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
