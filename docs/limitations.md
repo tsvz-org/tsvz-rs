@@ -32,8 +32,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: TSVZ.py leaves one too (run, 2026-12-27). To remove it can cost another program a row: one that opened the file meanwhile and waits for
   its lock writes into a file that has no name any more, and TSVZ.py's append does not look at that. An empty file that is there gets its
   first row on line 1 from TSVZ.py as well.
-- Revisit when: TSVZ.py's append looks, once it has the lock, whether the name still leads to its file; or somebody's row was taken for a
-  header.
+- Revisit when: 0.2.15.
 - Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
 
 ### A loose `scrub` does not follow the strict library reads of TSVZ.py 5.4 and older
@@ -45,7 +44,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - The way out: read with TSVZ.py 5.5 or newer.
 - Why: such a read leaves out a row that is not as wide as its file; the scrub keeps the rows that the reads of 5.5 and newer take. It would be
   two readers more for each scrub to follow, for versions that get no fixes any more.
-- Revisit when: someone reads loose files with TSVZ.py 5.4 or older that tsvz-rs scrubs.
+- Revisit when: 0.2.15.
 - Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
 
 ### Where neither file lock exists, a multi-threaded process can lose its write lock for a moment
@@ -160,7 +159,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   in place. A `clear` cut before it was done leaves the rows there. The same whether a handler or the command scrubs.
 - The way out: the scrub's whole new content lies beside the part, in `PART.scrub-<time>-<pid>-<n>.<ext>`, a store of its
   own that `tsvz read` shows. Take it only where rows are missing: a `scrub` that was cut before it came to the part, by a
-  Ctrl-C too, leaves the part whole and that copy beside it, and rows written since are not in the copy.
+  Ctrl-C too, leaves the part whole and that copy beside it, and rows written since the scrub began to read are not in it.
   Stop the programs that write to the store and put that content in the part's place, with
   the part's owner and mode. The copy is never compressed: for a compressed part compress it first (`zstd < COPY > PART`),
   or the store reads as empty there. A `scrub` of a store of one part on a full disk, or in a directory that takes no file from
@@ -174,15 +173,48 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   scrub was cut". Widened by a directory that takes no file, and the way out with its warning: chief's decision C1427,
   2026-12-25; to undo: "tsvz-rs Q18 again".
 
+### A `clear` of a store of several parts deletes a new value of an old key that comes while it reads
+- Kind: deferred
+- What the operator sees: a store of several parts holds `k`; a `tsvz set STORE k new` answers 0 while a `clear` of the store reads it,
+  and after the `clear` `k` is gone. A row of a key that the store did not hold stays. 0.2.13 does the same. A `clear` of a store of
+  one part keeps the new value (since 0.2.14).
+- The way out: set the value again after the `clear`, or let no program write while it runs.
+- Why: such a `clear` appends a deletion for each key that it read, behind whatever was appended meanwhile.
+- Revisit when: 0.2.15.
+- Noted: 2026-12-27, found by the review of 0.2.14; a deferral, not asked.
+
+### A `scrub` beside a program that appends with `>>` without a pause gives up
+- Kind: deferred
+- What the operator sees: exit 1, `the store kept changing`, and nothing is rewritten, as long as a program appends to the store with
+  `>>` without a pause (0.2.14: 146 of 152 tries; TSVZ.py 5.32: none).
+- The way out: stop that program for the `scrub`, or have it write with `tsvz set` or `append`, which wait for the rewrite.
+- Why: a row that comes while the new content is written has the old content put back and the store read again. TSVZ.py moves such rows up
+  behind the new content and then cuts.
+- Revisit when: 0.2.15: move the late rows up and then cut, as TSVZ.py does, together with the crash-safe rewrite (the entry "A `scrub`
+  killed while it rewrites a part in place", C1131).
+- Noted: 2026-12-27, found by the review of 0.2.14; a deferral, not asked.
+
+### From a Mac, a write to a full or over-quota NFS share can be answered and never stored
+- Kind: deferred
+- What the operator sees: `set`, `append` or `delete` exits 0 though the server refused the bytes as the file was closed; a `pop` prints a
+  row that stays in the store, or loses one whose output went to a file on such a share. (On Linux such a write fails since 0.2.14.)
+- The way out: keep the store, and what a `pop` prints, on a local disk, or on a share with room.
+- Why: macOS asks the file system for that answer only as the last descriptor of the open file goes. The lock is let go of by then, so
+  that the write could not be taken back. (Not run on a Mac.)
+- Revisit when: somebody keeps a store on an NFS share that a Mac writes to.
+- Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
+
 ### A `scrub` or `clear` beside a program whose writes no lock holds back can give up, or lose a row
 - Kind: known limitation
 - What the operator sees: nothing holds back a program that takes no lock (`>>`). What it appends while a `scrub` or `clear` reads
-  a store of one part stays (since 0.2.14). What it appends while the file is rewritten counts as a try: where that happens
-  three times, both exit 1 (`the store kept changing`) and rewrite nothing, as beside two programs that append without a pause.
-  A row that comes in the instant between the last look at the file's size and the cut is lost: 1 of 11,000 rows in 7,500
-  scrubs beside 100 rows a second, none of 1,800 in 6,300 beside 20. On macOS one that comes while a rewrite makes the file
-  longer can be too. In a loose file a `clear`, and a `delete` where it has one column, count every row that comes while they
-  read as a try, on a cifs (SMB) mount of a Linux client before 7.0 those of `tsvz set` too.
+  a store of one part stays (since 0.2.14; not for a `clear` of a loose file, below). What it appends while the file is rewritten
+  stays, and counts as a try: where that happens three times, both exit 1 (`the store kept changing`) and rewrite nothing.
+  A row that comes in the instant between the last look at the file's size and the cut is lost. That is 2 µs, as before 0.2.14
+  (TSVZ.py 5.32: 3 µs): 29 rows in 14,357 scrubs beside 100 to 11,700 rows a second; beside 100 a second one row in some 5,000
+  scrubs that have something to cut. A `scrub` now gets to that instant more often than 0.2.13's, which often gave up first. On
+  macOS one that comes while a rewrite makes the file longer can be lost too. In a loose file a `clear`, and a `delete` where it
+  has one column, count every row that comes while they read as a try, on a cifs (SMB) mount of a Linux client before 7.0 those of
+  `tsvz set` too.
 - The way out: write with `tsvz set` or `append`; on such a mount, or with `>>`, stop the writers for the scrub.
 - Why: a rewrite in place cannot hold back an append that takes no lock.
 - Revisit when: somebody's nightly `scrub` fails this way, or loses a row.
