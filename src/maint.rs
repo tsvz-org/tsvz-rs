@@ -356,6 +356,7 @@ fn rewrite(
                 let part = file.metadata().map_err(io)?;
                 *kept = Some(copy_damaged(path, &part, &old)?);
             }
+            ahead();
             if file.metadata().map_err(io)?.len() != old.len() as u64 {
                 return Ok(false); // (a longer content would go over what a program without the lock appended)
             }
@@ -450,6 +451,17 @@ pub(crate) fn uninterrupted<T>(act: impl FnOnce() -> T) -> T {
 thread_local! {
     /// What a program that takes no lock does in the middle of this thread's next rewrite.
     static WITHIN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+    /// And what one does once the part is found as it was read, before anything is written to it.
+    static AHEAD: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+/// In a rewrite, before it looks at the length a last time and writes: where a test lets another program act
+/// ([`AHEAD`]).
+fn ahead() {
+    #[cfg(test)]
+    if let Some(act) = AHEAD.take() {
+        act();
+    }
 }
 
 /// In a rewrite, the new bytes written and the file not yet cut to them: where a test lets another program
@@ -3243,6 +3255,19 @@ mod tests {
             let rest = [b"x\n", now.get(read.len()..).unwrap_or_default()].concat();
             assert_eq!(fs::read(&p).unwrap(), if kept { rest } else { now });
         }
+    }
+
+    #[test]
+    fn a_rewrite_that_would_write_over_a_row_appended_meanwhile_writes_nothing() {
+        // A `>>` comes once the part was found as it was read, before the write: a longer content would go over it.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, "a\t1\n").unwrap();
+        let read = took(&p);
+        AHEAD.set(Some(unlocked(&p, "b\t3\n")));
+        let got = rewrite(&p, "a\t2\nc\t4\n".into(), &read, How::default()).unwrap();
+        assert_eq!(got, None, "to be read again");
+        assert_eq!(fs::read_to_string(&p).unwrap(), "a\t1\nb\t3\n");
     }
 
     #[test]
