@@ -3190,7 +3190,11 @@ mod tests {
         let held = lock::lock(&holder).unwrap();
         let rewriting = {
             let p = p.clone();
-            std::thread::spawn(move || rewrite(&p, "a\t2\n".into(), &before, How::default()))
+            let how = How {
+                keep: true,
+                ..How::default()
+            };
+            std::thread::spawn(move || rewrite(&p, "a\t2\n".into(), &before, how))
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         while lock::waiters_on(&p) == 0 {
@@ -3200,11 +3204,12 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+        unlocked(&p, "b\t3\n")(); // (its new time and length alone do not have it read again)
         let rotated = dir.path().join("s.tsvz.0.rotated");
         fs::rename(&p, &rotated).unwrap();
         drop(held);
         assert_eq!(rewriting.join().unwrap().unwrap(), None);
-        assert_eq!(fs::read_to_string(&rotated).unwrap(), "a\t1\na\t2\n");
+        assert_eq!(fs::read_to_string(&rotated).unwrap(), "a\t1\na\t2\nb\t3\n");
     }
 
     #[test]
