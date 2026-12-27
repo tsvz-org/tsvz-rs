@@ -346,7 +346,10 @@ pub(crate) fn sync(file: &File, how: fn(&File) -> io::Result<()>) -> io::Result<
 /// What closing `file` would answer, with `file` still open and as locked as it was: NFS can hold a refusal of what
 /// was written back until then (a full share, a quota), and the bytes are lost. A copy of the descriptor is closed
 /// for it, which has a network or FUSE file system send what it holds, as the close that follows would; others do
-/// nothing. A file system that knows no such question says so with the errors of [`CANNOT_SYNC`].
+/// nothing. A file system that knows no such question says so with the errors of [`CANNOT_SYNC`]. An error is told once:
+/// NFS goes on answering every close with it until a sync has taken it, that of an old write (a server that was away for a
+/// moment) too, and each later one was refused for it. So [`Writer::write_batch`] writes what is refused once more. (macOS asks a
+/// file system only as the last descriptor goes: nothing is learnt there.)
 pub(crate) fn taken(file: &impl std::os::fd::AsRawFd) -> io::Result<()> {
     // SAFETY: fcntl makes a new descriptor of the one that `file` keeps open, and close closes that one alone.
     unsafe {
@@ -356,6 +359,8 @@ pub(crate) fn taken(file: &impl std::os::fd::AsRawFd) -> io::Result<()> {
         }
     }
     let e = io::Error::last_os_error();
+    // SAFETY: fsync only uses the descriptor.
+    unsafe { libc::fsync(file.as_raw_fd()) };
     match e.raw_os_error() {
         Some(code) if CANNOT_SYNC.contains(&code) => Ok(()),
         _ => Err(e),
@@ -818,7 +823,12 @@ impl Writer {
             false if ask => taken(file),
             false => Ok(()),
         };
-        let Err(e) = (&*file).write_all(bytes).and_then(synced) else {
+        let put = || (&*file).write_all(bytes).and_then(synced);
+        let mut done = put();
+        if done.is_err() && ask && !fsync && file.set_len(start).and_then(synced).is_ok() {
+            done = put(); // (what an old write was refused for is told no more: see `taken`)
+        }
+        let Err(e) = done else {
             return Ok(());
         };
         let undone = file.set_len(start).and_then(synced);

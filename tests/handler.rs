@@ -1614,6 +1614,89 @@ fn a_write_that_is_refused_as_its_file_is_closed_fails() {
     assert_eq!(ask(&s, "keys").lines, ["a"]);
 }
 
+/// A shim for `LD_PRELOAD`: every close of the file that `REFUSED` names (the end of its path) answers with the error of a
+/// write that the server refused, the first `REFUSALS` that come to it, until a sync has taken it, as Linux's NFS client
+/// does.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const REFUSED_UNTIL_SYNCED: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static int named(int fd) {
+    char link[64], at[4096];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, at, sizeof at - 1);
+    at[n > 0 ? n : 0] = 0;
+    const char *refused = getenv("REFUSED");
+    size_t end = refused ? strlen(refused) : 0;
+    return end && strlen(at) >= end && !strcmp(at + strlen(at) - end, refused);
+}
+static int left = -1, unseen;
+static int refuse(void) {
+    if (left < 0) left = atoi(getenv("REFUSALS")), unseen = left > 0;
+    return unseen;
+}
+ssize_t write(int fd, const void *bytes, size_t n) {
+    static ssize_t (*real)(int, const void *, size_t);
+    if (!real) real = (ssize_t (*)(int, const void *, size_t))dlsym(RTLD_NEXT, "write");
+    if (named(fd) && !refuse() && left > 0) unseen = 1;
+    return real(fd, bytes, n);
+}
+int fsync(int fd) {
+    if (named(fd) && refuse()) { unseen = 0, left--; errno = EIO; return -1; }
+    return 0;
+}
+int fdatasync(int fd) { return fsync(fd); }
+int close(int fd) {
+    static int (*real)(int);
+    if (!real) real = (int (*)(int))dlsym(RTLD_NEXT, "close");
+    int refused = named(fd) && refuse();
+    int done = real(fd);
+    if (done || !refused) return done;
+    errno = EIO;
+    return -1;
+}
+"#;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn an_old_refusal_of_a_network_share_fails_no_later_write() {
+    // A share whose server was away for a moment goes on answering every close with the error of what it lost then,
+    // until a sync has taken it: each `set` from that host was cut back, and those that a server had answered too.
+    let dir = tempfile::tempdir().unwrap();
+    let so = shim(dir.path(), REFUSED_UNTIL_SYNCED);
+    let run = |refusals: &str, key: &str| {
+        let mut command = tsvz();
+        command.current_dir(dir.path());
+        command.args(["set", "s.tsvz", key, "1"]);
+        command.env("LD_PRELOAD", &so).env("REFUSED", "/s.tsvz");
+        let done = command.env("REFUSALS", refusals).output().unwrap();
+        (done.status.code(), text(&done.stderr))
+    };
+    let s = store(dir.path(), "a\t1\n");
+    assert_eq!(run("1", "b"), (Some(0), String::new()), "an old one");
+    // One of this write fails it, and no more is said than that: it was cut back.
+    let (code, said) = run("2", "c");
+    assert_eq!(code, Some(1), "{said}");
+    assert!(!said.contains("could not be cut back"), "{said}");
+    assert_eq!(fs::read(&s).unwrap(), b"a\t1\nb\t1\n");
+    let env = [
+        ("LD_PRELOAD", so.as_path()),
+        ("REFUSED", Path::new("/s.tsvz")),
+        ("REFUSALS", Path::new("1")),
+    ];
+    let served = Served::start_with(&s, &["-q"], &env);
+    assert_eq!(ask(&s, "set\td\t1").status, 0);
+    let (code, _, said) = cli(dir.path(), &["stop", "s.tsvz"], b"");
+    assert_eq!((code, said.as_str()), (0, ""));
+    assert_eq!(served.stderr(), "");
+    assert_eq!(fs::read(&s).unwrap(), b"a\t1\nb\t1\nd\t1\n");
+}
+
 /// A shim for `LD_PRELOAD`: an open of a path that ends in `HANG_AT` creates the file `HANG_MARK`
 /// names, then waits for a signal, as an open on a hard-mounted file system whose server is down
 /// waits (a signal whose default action ends the process ends it; a blocked one does not).
