@@ -490,70 +490,85 @@ pub(crate) fn fine_times(store: &Path) -> bool {
     fine
 }
 
-/// What tsvz relies on of the file system a statfs describes: whether it sets a directory's
-/// change time at every name made, renamed or removed in it ([`DirTrust`]), and whether it
-/// overwrites a file's blocks in place, so that new content can go over the old one without room for more
-/// (not a copy-on-write one, which needs new blocks to overwrite). One table, for both: a local
-/// kernel file system it knows; nothing of any other (FUSE, network, overlay, HFS+).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Fs {
-    pub(crate) dir_times: bool,
-    pub(crate) in_place: bool,
-}
-
+/// Whether a directory of the file system that `fs` describes gets a new change time at every name made, renamed or removed in it
+/// ([`DirTrust`]): a local kernel file system that is known to, and none else (FUSE, network, overlay, HFS+).
 #[cfg(target_os = "linux")]
-fn fs_of(fs: &libc::statfs) -> Fs {
-    const EXT: u32 = 0xEF53;
-    const XFS: u32 = 0x5846_5342;
-    const BTRFS: u32 = 0x9123_683E;
-    const ZFS: u32 = 0x2FC1_2FC1;
-    const F2FS: u32 = 0xF2F5_2010;
-    const TMPFS: u32 = 0x0102_1994;
-    // As 32 bits: the field is narrower, and signed, on some 32-bit systems.
-    match fs.f_type as u32 {
-        EXT | XFS | F2FS | TMPFS => Fs {
-            dir_times: true,
-            in_place: true,
-        },
-        BTRFS | ZFS => Fs {
-            dir_times: true,
-            in_place: false,
-        },
-        _ => Fs::default(),
-    }
+fn kept(fs: &libc::statfs) -> bool {
+    // ext2/3/4, XFS, F2FS, tmpfs, btrfs, ZFS. (As 32 bits: the field is narrower, and signed, on some 32-bit systems.)
+    matches!(
+        fs.f_type as u32,
+        0xEF53 | 0x5846_5342 | 0xF2F5_2010 | 0x0102_1994 | 0x9123_683E | 0x2FC1_2FC1
+    )
 }
 
 #[cfg(target_vendor = "apple")]
-fn fs_of(fs: &libc::statfs) -> Fs {
+fn kept(fs: &libc::statfs) -> bool {
     // SAFETY: f_fstypename is a NUL-terminated name within its array.
     let name = unsafe { std::ffi::CStr::from_ptr(fs.f_fstypename.as_ptr()) };
-    Fs {
-        dir_times: name.to_bytes() == b"apfs",
-        in_place: false, // APFS copies on write
-    }
+    name.to_bytes() == b"apfs"
 }
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-fn fs_of(_fs: &libc::statfs) -> Fs {
-    Fs::default()
+fn kept(_fs: &libc::statfs) -> bool {
+    false
 }
 
-fn kept(fs: &libc::statfs) -> bool {
-    fs_of(fs).dir_times
-}
+/// The file systems that write each block anew, or may do so out of sight, at a server; by the number that statfs(2) gives. A write over
+/// old content needs room there as well: on a full disk it stops half way, and the old content cannot be put back either. On every other
+/// one it goes over the blocks that are there. (Both tools are to have this one list.)
+#[cfg(target_os = "linux")]
+const WRITES_ANEW: &[u32] = &[
+    0x9123_683E, // btrfs
+    0x2FC1_2FC1, // ZFS
+    0xCA45_1A4E, // bcachefs (but where `nocow` is set)
+    0x0000_6969, // NFS
+    0xFF53_4D42, // CIFS: SMB 1
+    0xFE53_4D42, // SMB 2 and 3
+    0x0BD0_0BD0, // Lustre
+    0x4750_4653, // GPFS
+    0x1983_0326, // BeeGFS
+    0x00C3_6400, // Ceph
+    0x5346_414F, // AFS: OpenAFS
+    0x6B41_4653, // AFS: the kernel's
+    0x0102_1997, // 9p
+];
+/// Every FUSE file system has one number. The type of its mount tells the two of a network that a site is likely to have.
+#[cfg(target_os = "linux")]
+const FUSE: u32 = 0x6573_5546;
+#[cfg(target_os = "linux")]
+const FUSE_ANEW: &[&str] = &["fuse.sshfs", "fuse.glusterfs"];
 
-/// The file system holding `path` ([`Fs`]); nothing known when it cannot be asked.
-pub(crate) fn fs_at(path: &Path) -> Fs {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return Fs::default();
-    };
-    // SAFETY: statfs reads the NUL-terminated path and writes the struct it is given.
+/// Whether `file` can be written over without room for more: not where [`WRITES_ANEW`] names its file system.
+#[cfg(target_os = "linux")]
+pub(crate) fn overwrites(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: an all-zero statfs is valid, and fstatfs reads the open descriptor and writes that.
     let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statfs(c.as_ptr(), &mut fs) } != 0 {
-        return Fs::default();
-    }
-    fs_of(&fs)
+    let asked = unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } == 0;
+    let anew = |mounts: String| {
+        let dev = file.metadata().map_or(0, |meta| meta.dev());
+        mount_type(&mounts, dev).is_some_and(|name| FUSE_ANEW.contains(&name))
+    };
+    !(asked
+        && match fs.f_type as u32 {
+            FUSE => std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(anew),
+            number => WRITES_ANEW.contains(&number),
+        })
+}
+
+/// APFS writes each block anew; of others nothing is known.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn overwrites(_file: &std::fs::File) -> bool {
+    false
+}
+
+/// The type of the mount of the device `dev`, of those that `mounts` (/proc/self/mountinfo) lists.
+#[cfg(target_os = "linux")]
+fn mount_type(mounts: &str, dev: u64) -> Option<&str> {
+    let dev = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    let mut lines = mounts.lines();
+    let line = lines.find(|line| line.split(' ').nth(2) == Some(&dev))?;
+    line.split_once(" - ")?.1.split(' ').next()
 }
 
 /// How many times this thread listed a store's parts: for tests.
@@ -1214,20 +1229,32 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn one_table_says_what_each_file_system_keeps() {
+    fn the_file_systems_whose_directories_keep_their_times_are_named() {
         let of = |f_type: u32| {
             // SAFETY: an all-zero statfs is valid.
             let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
             fs.f_type = f_type as _;
-            let fs = fs_of(&fs);
-            (fs.dir_times, fs.in_place)
+            kept(&fs)
         };
-        assert_eq!(of(0xEF53), (true, true), "ext4");
-        assert_eq!(of(0x0102_1994), (true, true), "tmpfs");
-        assert_eq!(of(0x9123_683E), (true, false), "btrfs copies on write");
-        assert_eq!(of(0x2FC1_2FC1), (true, false), "ZFS copies on write");
-        assert_eq!(of(0x6573_5546), (false, false), "FUSE");
-        assert_eq!(of(0xFE53_4D42), (false, false), "SMB2");
+        assert!(
+            of(0xEF53) && of(0x0102_1994) && of(0x9123_683E),
+            "ext4, tmpfs, btrfs"
+        );
+        assert!(!of(0x6573_5546) && !of(0xFE53_4D42), "FUSE, SMB");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_type_of_a_mount_is_found_by_its_device() {
+        // (a mount point can have " - " in its name only with its blanks as \\040)
+        let mounts = "22 1 8:2 / / rw shared:1 - ext4 /dev/sda2 rw\n36 22 0:31 / /a\\040-\\040b rw master:3 master:4 - fuse.sshfs h:/x rw\n";
+        let of = |major, minor| mount_type(mounts, libc::makedev(major, minor));
+        assert_eq!(of(8, 2), Some("ext4"));
+        assert_eq!(of(0, 31), Some("fuse.sshfs"));
+        assert_eq!(of(0, 3), None);
+        let own = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let dev = std::fs::metadata("/proc/self").unwrap().dev();
+        assert_eq!(mount_type(&own, dev), Some("proc"));
     }
 
     #[test]

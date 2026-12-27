@@ -1460,7 +1460,7 @@ fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
 }
 
 /// A shim for `LD_PRELOAD`: of the writes and syncs of a rewrite the one numbered `SHIM_BAD` fails with `SHIM_ERRNO`, and with
-/// `SHIM_MORE` each one behind it. The file system says that it is ext4, or the one that `SHIM_FS` numbers, and with `SHIM_PAGES`
+/// `SHIM_MORE` each one behind it. The file system says that it is ext4, or the one that `SHIM_FS` numbers (`SHIM_MOUNTS`: a list of mounts), and with `SHIM_PAGES`
 /// that no block is free: then nothing goes into the file behind so many pages, as on a full disk where a copy shares its blocks
 /// (`cp` on XFS makes such ones). With `SHIM_ROW` another program appends that just before the place of the first copy, of which only a
 /// piece goes in then. With `SHIM_ROOT` only the blocks are free that are kept back for root, which the command runs as where that is 1.
@@ -1469,9 +1469,11 @@ const BAD_WRITE: &str = r#"#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/uio.h>
 #include <sys/vfs.h>
@@ -1501,7 +1503,21 @@ ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) {
 	return real(fd, b, most >= 0 && at + (off64_t)n > most ? most - at : n, at);
 }
 int fsync(int fd) { return bad() ? -1 : 0; }
-int statfs(const char *p, struct statfs *s) { memset(s, 0, sizeof *s); s->f_type = set("SHIM_FS") < 0 ? 0xEF53 : set("SHIM_FS"); return 0; }
+int fstatfs(int fd, struct statfs *s) {
+	int (*real)(int, struct statfs *) = dlsym(RTLD_NEXT, "fstatfs"), r = real(fd, s);
+	struct stat file;
+	if (!r && !fstat(fd, &file) && S_ISREG(file.st_mode)) s->f_type = set("SHIM_FS") < 0 ? 0xEF53 : set("SHIM_FS");
+	return r;
+}
+int open64(const char *p, int flags, ...) {
+	int (*real)(const char *, int, ...) = dlsym(RTLD_NEXT, "open64");
+	char *mounts = getenv("SHIM_MOUNTS");
+	va_list more;
+	va_start(more, flags);
+	int mode = va_arg(more, int);
+	va_end(more);
+	return real(mounts && !strcmp(p, "/proc/self/mountinfo") ? mounts : p, flags, mode);
+}
 uid_t geteuid(void) { uid_t (*real)(void) = dlsym(RTLD_NEXT, "geteuid"); return set("SHIM_ROOT") < 0 ? real() : !set("SHIM_ROOT"); }
 int fstatvfs(int fd, struct statvfs *s) {
 	memset(s, 0, sizeof *s);
@@ -1642,73 +1658,74 @@ fn without_room_nothing_is_written_over_where_the_old_bytes_may_not_go_back() {
     let so = shim(tools.path(), BAD_WRITE);
     let rows: String = (0..3000).map(|i| format!("k{}\t{i}\n", i % 1000)).collect();
     let jobs: String = (0..1500).map(|i| format!("job{i}\n")).collect();
-    let (btrfs, ext4) = (0x9123_683E_u32, 0xEF53);
-    // (some shells count blocks of 512 bytes: 20 or 40 KiB, for a content of 10 behind an old one of 32)
-    let limit = "ulimit -f 40; exec \"$@\"";
-    for (name, begun, sh, args, fs_, full, code) in [
-        (
-            "s.tsvz",
-            &rows,
-            "exec \"$@\"",
-            &["scrub", "s.tsvz"][..],
-            btrfs,
-            true,
-            1,
-        ),
-        (
-            "s.tsvz",
-            &rows,
-            "exec \"$@\"",
-            &["scrub", "s.tsvz"][..],
-            ext4,
-            true,
-            0,
-        ),
-        ("s.tsvz", &rows, limit, &["scrub", "s.tsvz"], btrfs, true, 1),
-        (
-            "s.tsvz",
-            &rows,
-            limit,
-            &["scrub", "s.tsvz"],
-            btrfs,
-            false,
-            0,
-        ),
-        (
-            "jobs.tsv",
-            &jobs,
-            "exec \"$@\"",
-            &["popitem", "jobs.tsv", "first"],
-            btrfs,
-            true,
-            1,
-        ),
-        (
-            "jobs.tsv",
-            &jobs,
-            "exec \"$@\"",
-            &["popitem", "jobs.tsv", "first"],
-            ext4,
-            true,
-            0,
-        ),
-    ] {
+    // `args` on `begun` where the file system has the number `fs_`, and the mount the type `mount`, and is full or not; whether it goes through.
+    let run = |sh: &str, args: &[&str], begun: &str, fs_: u32, mount: &str, full: bool| {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join(name);
+        let file = dir.path().join(args[1]);
         fs::write(&file, begun).unwrap();
+        let dev = fs::metadata(&file).unwrap().dev();
+        let (major, minor) = (libc::major(dev), libc::minor(dev));
+        let mounts = tools.path().join("mounts");
+        let line = format!(
+            "21 1 8:1 / / rw - xfs a rw\n36 21 {major}:{minor} / /m rw master:1 - {mount} b rw\n"
+        );
+        fs::write(&mounts, line).unwrap();
         let mut run = Command::new("sh");
         run.current_dir(dir.path()).args(["-c", sh, "sh"]);
         run.arg(env!("CARGO_BIN_EXE_tsvz")).args(args);
         run.env("LD_PRELOAD", &so).env("SHIM_FS", fs_.to_string());
+        run.env("SHIM_MOUNTS", &mounts);
         if full {
             run.env("SHIM_PAGES", "9999");
         }
         let out = run.output().unwrap();
-        let what = format!("{args:?} {fs_:x} {full} {sh}: {}", text(&out.stderr));
-        assert_eq!(out.status.code(), Some(code), "{what}");
+        let what = format!(
+            "{args:?} {fs_:x} {mount} {full} {sh}: {}",
+            text(&out.stderr)
+        );
         assert!(!what.contains("was not given"), "{what}");
         let same = fs::read_to_string(&file).unwrap() == *begun;
-        assert_eq!(same, code == 1, "{what}");
+        assert_eq!(out.status.code(), Some(i32::from(same)), "{what}");
+        !same
+    };
+    let (btrfs, ext4, fuse) = (0x9123_683E, 0xEF53, 0x6573_5546);
+    let (plain, scrub) = ("exec \"$@\"", &["scrub", "s.tsvz"]);
+    // (some shells count blocks of 512 bytes: 20 or 40 KiB, for a content of 10 behind an old one of 32)
+    let limit = "ulimit -f 40; exec \"$@\"";
+    assert!(!run(limit, scrub, &rows, btrfs, "", true));
+    assert!(run(limit, scrub, &rows, btrfs, "", false));
+    let pop = &["popitem", "jobs.tsv", "first"];
+    assert!(!run(plain, pop, &jobs, btrfs, "", true));
+    assert!(run(plain, pop, &jobs, ext4, "", true));
+    // btrfs, ZFS, bcachefs, NFS, SMB 1 and later, Lustre, GPFS, BeeGFS, Ceph, AFS (two), 9p
+    for fs_ in [
+        btrfs,
+        0x2FC1_2FC1,
+        0xCA45_1A4E,
+        0x6969,
+        0xFF53_4D42,
+        0xFE53_4D42,
+        0x0BD0_0BD0,
+        0x4750_4653,
+        0x1983_0326,
+        0x00C3_6400,
+        0x5346_414F,
+        0x6B41_4653,
+        0x0102_1997,
+    ] {
+        assert!(!run(plain, scrub, &rows, fs_, "", true), "{fs_:x}");
+    }
+    // ext4, XFS, tmpfs, overlayfs, and one that nobody knows
+    for fs_ in [ext4, 0x5846_5342, 0x0102_1994, 0x794C_7630, 0x1234_5678] {
+        assert!(run(plain, scrub, &rows, fs_, "", true), "{fs_:x}");
+    }
+    for (mount, over) in [
+        ("fuse.mergerfs", true),
+        ("fuseblk", true),
+        ("fuse.sshfs", false),
+        ("fuse.glusterfs", false),
+    ] {
+        assert_eq!(run(plain, scrub, &rows, fuse, mount, true), over, "{mount}");
     }
 }
 

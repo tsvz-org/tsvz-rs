@@ -316,8 +316,8 @@ struct How<'a> {
 /// Make `new` a part's bytes in place, keeping the file (§18.7, §19.8: [`inplace::over`]), under the write lock, for which
 /// other writers wait no longer than this takes: the part was read without it (but for a later try's read), and `took` tells
 /// what they have done to it since.
-/// Ok(None): it is to be read again ([`held_now`]), or a program appends to it without a gap; Ok(Some(false)): it already held these
-/// bytes.
+/// Ok(None): it is to be read again ([`held_now`]), or a program appends to it without a pause ([`inplace::streams`]);
+/// Ok(Some(false)): it already held these bytes.
 fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Option<bool>, Error> {
     let io = |e: io::Error| Error::io(path, e);
     let opened;
@@ -330,7 +330,10 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
     };
     let file = held.file();
     let old = match held_now(path, file, took)? {
-        Some(now) if now.appended.is_empty() || how.keep => {
+        // (nobody appends to it where nothing has come since the read)
+        Some(now)
+            if now.appended.is_empty() || how.keep && !inplace::streams(file).map_err(io)? =>
+        {
             let since = &now.bytes[took.stamp.size as usize..];
             new.add(since, &now.appended);
             now.bytes
@@ -351,13 +354,12 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
                 *kept = Some(copy_damaged(path, &part, &old)?);
             }
             let alone = how.rows_of.is_empty();
-            let overwrites = parts::fs_at(path).in_place;
-            inplace::over(file, old, new, alone, overwrites, touched).map_err(io)
+            inplace::over(file, old, new, alone, touched).map_err(io)
         })();
-        if let (Some(mode), false, Err(_) | Ok(false)) = (narrowed, *touched, &written) {
+        if let (Some(mode), false, Err(_)) = (narrowed, *touched, &written) {
             let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
         }
-        Ok(written?.then_some(true))
+        written.map(|()| Some(true))
     })
 }
 
@@ -3101,22 +3103,10 @@ mod tests {
 
     #[cfg(feature = "cli")]
     #[test]
-    fn a_part_that_a_program_begins_to_append_to_without_a_gap_is_not_cut() {
-        // The cut would take a row that comes between the last look and it. So what is between the new content and the rows that came is
-        // passed over, and goes at the next rewrite.
+    fn a_part_that_a_program_goes_on_appending_to_is_cut_and_keeps_its_rows() {
         for name in ["s.tsvz", "s.tsvz.gz", "s.tsvz.zst", "s.tsv", "jobs.tsv"] {
-            let plain = !name.contains("z.");
-            // (`gap`: with one first, so that it is cut)
-            let (gap, none) = (usize::MAX - 1, usize::MAX);
-            // (of 30000 rows what is not cut is longer than what is written at a time)
-            for (rows, times) in [
-                (3, 3),
-                (3, none),
-                (900, 3),
-                (900, gap),
-                (900, none),
-                (30000, none),
-            ] {
+            // (one row, some, and one at each look: then it is cut after a while all the same)
+            for (rows, times) in [(3, 1), (3, 3), (3, usize::MAX), (900, 3), (900, usize::MAX)] {
                 let what = format!("{name} {rows} {times}");
                 let dir = tempfile::tempdir().unwrap();
                 let p = dir.path().join(name);
@@ -3125,71 +3115,75 @@ mod tests {
                 let all = |v: &'static str| (0..rows).map(move |i| line(format!("k{i}"), v));
                 let old: String = all("\told").chain(all("\tnew")).collect();
                 fs::write(&p, bytes_of(name, &old)).unwrap();
-                // (it comes as the content is written, and at each look then)
                 let (file, came) = (p.clone(), std::rc::Rc::new(std::cell::Cell::new(0)));
                 let count = came.clone();
                 let row = move |n: usize| bytes_of(name, &line(format!("w{n}"), "\t1"));
-                let mut waited = false;
                 crate::write::another_program(move |at| {
                     let n = count.get();
-                    if times == gap && at == "waits" && !waited {
-                        waited = true;
-                    } else if n < times && ["written", "waits"].contains(&at) {
+                    if n < times && ["written", "cuts"].contains(&at) {
                         unlocked(&file, row(n))();
                         count.set(n + 1);
                     }
                 });
-                if one {
+                let left = if one {
                     let mut keys = || Ok(vec![format!("k{}", rows - 1)]);
                     let done = take_out(&p, &opts(), &mut false, &mut keys).unwrap();
                     assert_eq!(done, Some(LooseDelete::Rewrote), "{what}");
+                    rows - 1
                 } else {
                     assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written, "{what}");
-                }
-                let came = came.get();
-                assert!(
-                    came > 0 && (came == times) == (times == 3),
-                    "{what}: {came}"
-                );
-                let rows = rows - usize::from(one);
-                let kept = |p: &Path| {
-                    let read = self::rows(p);
-                    assert_eq!(read.len(), rows + came, "{what}");
-                    let of = |i: usize| match i.checked_sub(rows) {
-                        None => line(format!("k{i}"), "\tnew"),
-                        Some(n) => line(format!("w{n}"), "\t1"),
-                    };
-                    let same = |(i, row): (usize, &Vec<String>)| row.join("\t") + "\n" == of(i);
-                    assert!(read.iter().enumerate().all(same), "{what}: {read:?}");
+                    rows
                 };
-                kept(&p);
-                // Whether lines are left that are passed over.
-                let long = |p: &Path| {
-                    let text = fs::read(p).unwrap();
-                    let mut lines = text.trim_ascii_end().split(|b| *b == b'\n');
-                    lines.any(|line| line.is_empty() || line.starts_with(b"#_r"))
-                };
-                assert!(long(&p) == (times == none) || !plain, "{what}");
                 crate::write::another_program(|_| ());
-                scrub(&p, &opts()).unwrap();
-                kept(&p);
-                assert!(!long(&p) || !plain, "{what}");
+                let came = came.get();
+                assert!(came > 3 || came == times, "{what}: {came}");
+                let read = self::rows(&p);
+                assert_eq!(read.len(), left + came, "{what}");
+                let of = |i: usize| match i.checked_sub(left) {
+                    None => line(format!("k{i}"), "\tnew"),
+                    Some(n) => line(format!("w{n}"), "\t1"),
+                };
+                let same = |(i, row): (usize, &Vec<String>)| row.join("\t") + "\n" == of(i);
+                assert!(read.iter().enumerate().all(same), "{what}: {read:?}");
+                let text = fs::read(&p).unwrap();
+                let odd = |line: &[u8]| {
+                    line.is_empty() || line.starts_with(b"#_r") || line.starts_with(b"##")
+                };
+                let long = text.trim_ascii_end().split(|b| *b == b'\n').any(odd);
+                assert!(!long || name.contains("z."), "{what}");
             }
         }
-        // One that has begun before is waited for as another writer is, and then left alone: each scrub would make the file longer.
+    }
+
+    #[test]
+    fn beside_a_program_that_appends_without_a_pause_nothing_is_rewritten() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
         fs::write(&p, "a\t1\na\t2\n").unwrap();
+        // (at each of the three reads one has come before the lock)
+        let row = || unlocked(&p, "w\t1\n");
+        let comes = || vec![nothing(), row(), nothing(), row(), nothing(), row()];
         let file = p.clone();
         crate::write::another_program(move |at| {
-            if ["begun", "waits"].contains(&at) {
+            assert!(at != "written", "it is rewritten");
+            if at == "waits" {
                 unlocked(&file, "w\t1\n")();
             }
         });
+        meanwhile(comes());
         let e = scrub(&p, &opts()).unwrap_err().to_string();
         assert!(e.contains("kept changing"), "{e}");
         let left = fs::read_to_string(&p).unwrap();
         assert_eq!(left.replace("w\t1\n", ""), "a\t1\na\t2\n");
+        // One that pauses is waited for once, and nobody where nothing has come since the read.
+        crate::write::another_program(|_| ());
+        meanwhile(vec![nothing(), row()]);
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        assert_eq!(rows(&p), [["a", "2"], ["w", "1"]]);
+        fs::write(&p, "a\t1\na\t2\n").unwrap();
+        crate::write::another_program(|at| assert!(at != "waits", "nobody appends"));
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        crate::write::another_program(|_| ());
     }
 
     #[test]
@@ -4519,28 +4513,6 @@ mod tests {
             fs::read_to_string(dir.path().join("s.tsvz.1")).unwrap(),
             "z\t9\n"
         );
-    }
-
-    #[test]
-    fn a_rewrite_without_a_copy_is_only_for_file_systems_that_overwrite_in_place() {
-        // A copy-on-write file system (btrfs, ZFS, APFS) needs new blocks even to overwrite:
-        // there a full disk can leave a rewrite half done, so it is refused.
-        let dir = tempfile::tempdir().unwrap();
-        let overwrites = |path: &Path| parts::fs_at(path).in_place;
-        let tmpfs = {
-            let _alone = lock::forking();
-            std::process::Command::new("stat")
-                .args(["-f", "-c", "%T"])
-                .arg(dir.path())
-                .output()
-        };
-        let kind = tmpfs.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-        if let Ok(kind) = kind {
-            let expected = matches!(kind.as_str(), "tmpfs" | "ext2/ext3" | "xfs" | "f2fs");
-            assert_eq!(overwrites(dir.path()), expected, "{kind}");
-        }
-        assert!(!overwrites(Path::new("/proc")), "procfs");
-        assert!(!overwrites(Path::new("/no/such/dir")), "unknown");
     }
 
     #[test]
