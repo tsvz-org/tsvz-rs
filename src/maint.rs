@@ -329,11 +329,11 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
         }
     };
     let file = held.file();
+    if inplace::streams(file).map_err(io)? {
+        return Ok(None);
+    }
     let old = match held_now(path, file, took)? {
-        // (nobody appends to it where nothing has come since the read)
-        Some(now)
-            if now.appended.is_empty() || how.keep && !inplace::streams(file).map_err(io)? =>
-        {
+        Some(now) if now.appended.is_empty() || how.keep => {
             let since = &now.bytes[took.stamp.size as usize..];
             new.add(since, &now.appended);
             now.bytes
@@ -3160,9 +3160,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
         fs::write(&p, "a\t1\na\t2\n").unwrap();
-        // (at each of the three reads one has come before the lock)
-        let row = || unlocked(&p, "w\t1\n");
-        let comes = || vec![nothing(), row(), nothing(), row(), nothing(), row()];
         let file = p.clone();
         crate::write::another_program(move |at| {
             assert!(at != "written", "it is rewritten");
@@ -3170,20 +3167,13 @@ mod tests {
                 unlocked(&file, "w\t1\n")();
             }
         });
-        meanwhile(comes());
         let e = scrub(&p, &opts()).unwrap_err().to_string();
         assert!(e.contains("kept changing"), "{e}");
         let left = fs::read_to_string(&p).unwrap();
         assert_eq!(left.replace("w\t1\n", ""), "a\t1\na\t2\n");
-        // One that pauses is waited for once, and nobody where nothing has come since the read.
         crate::write::another_program(|_| ());
-        meanwhile(vec![nothing(), row()]);
         assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
         assert_eq!(rows(&p), [["a", "2"], ["w", "1"]]);
-        fs::write(&p, "a\t1\na\t2\n").unwrap();
-        crate::write::another_program(|at| assert!(at != "waits", "nobody appends"));
-        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
-        crate::write::another_program(|_| ());
     }
 
     #[test]

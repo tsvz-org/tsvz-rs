@@ -639,16 +639,17 @@ fn at_once(file: &File, new: &mut New, now: &mut Ends) -> io::Result<bool> {
 }
 
 /// How long nothing may have come from a program that appends (`>>`) before the cut, which takes what comes between the last look at the length and
-/// itself, some 4 µs. Beside programs that append row after row, 8 of 1,000 pauses that had lasted so long ended in the next 5 µs, and 23 to 450 of
-/// those that had lasted 30 µs; beside 1,000 rows a second nearly every row has so long a one behind it.
-const PAUSE: Duration = Duration::from_micros(200);
+/// itself, some 4 µs. Beside programs that append row after row, 2 of 1,000 pauses that had lasted so long ended in the next 5 µs, 8 of those that had
+/// lasted 0.2 ms, and 23 to 450 of those of 30 µs: that long such a program waits for our own writes. Beside 1,000 rows a second there is one behind
+/// nearly every row.
+const PAUSE: Duration = Duration::from_micros(500);
 
-/// How long the cut waits for one, as other writers wait for it. (On a busy host the programs above made one every 3 ms or so.)
+/// How long the cut waits for one, as other writers wait for it. (On a busy host the programs above made one every 5 ms or so.)
 const LONGEST: Duration = Duration::from_millis(100);
 
 /// Whether a program appends row after row to `file` without a [`PAUSE`]: the cut would have to take some. Sixteen rows are looked at: at 1,000 a
-/// second the first one has it, at 10,000 one of them more often than not. Ten looks have to fit in, too: where each asks a server (a network mount without its
-/// cache), what comes in one is lost, and 16 times 10 of 0.6 ms are the 100 ms that others wait.
+/// second nearly each has it. Ten looks have to fit in, too: where each asks a server (a network mount without its cache), what comes in one is
+/// lost, and 16 times 10 of 0.6 ms are the 100 ms that others wait. (To be asked before the file is read: such a program waits for that, too.)
 pub(crate) fn streams(file: &File) -> io::Result<bool> {
     let mut size = file.metadata()?.len();
     for _ in 0..16 {
