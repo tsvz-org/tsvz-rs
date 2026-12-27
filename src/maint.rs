@@ -3289,6 +3289,26 @@ mod tests {
     }
 
     #[test]
+    fn a_compressed_part_is_compared_by_the_bytes_that_were_decoded() {
+        // Hashed by one read and decoded by another, a part that another rewrite changed in between, and then put
+        // back with a row behind it, was compacted from what was never in it.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz.gz");
+        let was = bytes_of("s.tsvz.gz", "a\t1\nb\t2\n");
+        fs::write(&p, &was).unwrap();
+        let (q, other) = (p.clone(), bytes_of("s.tsvz.gz", "z\t9\n"));
+        crate::store::PACKED.set(Some(Box::new(move || fs::write(q, other).unwrap())));
+        let q = p.clone();
+        let back = move || {
+            let row = bytes_of("s.tsvz.gz", "w\t1\n");
+            fs::write(q, [was, row].concat()).unwrap();
+        };
+        meanwhile(vec![nothing(), Box::new(back)]);
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        assert_eq!(rows(&p), [["a", "1"], ["b", "2"], ["w", "1"]]);
+    }
+
+    #[test]
     #[cfg(feature = "cli")]
     fn a_loose_delete_that_loses_its_race_backs_the_damaged_file_up_once() {
         // A damaged one-column file whose rewrite is overtaken by another writer's append: the

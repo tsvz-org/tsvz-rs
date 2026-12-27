@@ -452,6 +452,8 @@ thread_local! {
     pub(crate) static TORN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many times this thread compared what was read of a part ([`begins_with`]): for tests.
     pub(crate) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// What another program does once a compressed part is read for a rewrite and before it is decoded: for tests.
+    pub(crate) static PACKED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 /// What `Store::refresh` did.
@@ -1106,19 +1108,21 @@ impl Store {
         let (looks, takes) = (last && limit.is_none(), last && limit.is_some());
         let closer = looks && (self.again || stamp.lately());
         let mut known = (last && (!self.options.once || closer || takes)).then(Known::default);
-        let upto = limit.unwrap_or(u64::MAX);
         let before = match part.codec {
-            Some(_) if closer || takes => {
-                Known::of(&file, stamp.size.min(upto)).map_err(|e| Error::io(&part.path, e))?
+            Some(_) if closer => {
+                Known::of(&file, stamp.size).map_err(|e| Error::io(&part.path, e))?
             }
             _ => None,
         };
+        let upto = limit.unwrap_or(u64::MAX);
+        // The bytes of a compressed part that is read for a rewrite: the ones that are decoded are the ones that the
+        // rewrite compares, whatever comes to the file meanwhile.
+        let mut packed = Vec::new();
         // Whether what was read ends within a line, or within a member.
         let mut open = false;
         match part.codec {
             Some(codec) => {
-                let bytes = codec::Upto(&file, upto);
-                got = codec::read_items(codec, &bytes, &mut |item| match item {
+                let each = &mut |item: Item<'_>| match item {
                     Item::Data(out) => {
                         open = false;
                         framer.push(&out, &mut |l| feed.line(l))
@@ -1143,8 +1147,21 @@ impl Store {
                         framer.brk();
                         true
                     }
-                })
-                .map_err(|e| Error::io(&part.path, e))?;
+                };
+                let read = if takes {
+                    let whole = (&file).take(upto).read_to_end(&mut packed);
+                    whole.and_then(|_| {
+                        known.iter_mut().for_each(|known| known.update(&packed));
+                        #[cfg(test)]
+                        if let Some(act) = PACKED.take() {
+                            act();
+                        }
+                        codec::read_items(codec, &packed[..], each)
+                    })
+                } else {
+                    codec::read_items(codec, &file, each)
+                };
+                got = read.map_err(|e| Error::io(&part.path, e))?;
             }
             None => {
                 let mut buf = vec![0u8; 1 << 20];
@@ -1183,10 +1200,8 @@ impl Store {
         }
         if takes {
             let codec = part.codec;
-            let read = match codec {
-                Some(_) => before,
-                None => known.clone().filter(|_| got == stamp.size),
-            };
+            let all = codec.map_or(got, |_| packed.len() as u64) == stamp.size;
+            let read = known.clone().filter(|_| all);
             let open = open || codec.is_some() && !framer.tail().is_empty();
             self.took = read.map(|known| Took {
                 stamp,
