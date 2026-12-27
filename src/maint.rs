@@ -1040,11 +1040,11 @@ fn attempt(
         use std::os::unix::fs::MetadataExt;
         let metas = read!(metas(prefix), Step::Again);
         let own = &metas[metas.len() - 1];
-        if let Some((part, uid)) = unreadable_to(own.uid(), others, &metas) {
-            return Ok(Step::Refused(kept_from(own.uid(), &part, uid)));
-        }
         if let Err(why) = read!(opening(0, own.gid(), prefix, &metas), Step::Again) {
             return Ok(Step::Refused(why));
+        }
+        if let Some((part, uid)) = unreadable_to(own.uid(), others, &metas) {
+            return Ok(Step::Refused(kept_from(own.uid(), &part, uid)));
         }
     }
     // The parts left before the one compacted into, read whole: what it must undo.
@@ -1295,16 +1295,16 @@ fn snapshot_part(
     owners_checked(&tmp);
     let filled = (|| {
         use std::os::unix::fs::MetadataExt;
-        if let Some((part, uid)) = unreadable_to(own.uid(), prefix, &metas) {
-            let why = kept_from(own.uid(), &part, uid);
-            return Ok(Some(Snapshotted::Refused(why)));
-        }
         let Ok(opening) = opening(0o666, own.gid(), prefix, &metas)? else {
             // (The last of the parts has a list and a group already: where they all have the same, their rows go
             // there, and else it is refused there. A user whom the list lets write need not be in that group.)
             let why = "a new part cannot be given the access control list and group of the parts";
             return Ok(Some(Snapshotted::InPlace(why.into())));
         };
+        if let Some((part, uid)) = unreadable_to(own.uid(), prefix, &metas) {
+            let why = kept_from(own.uid(), &part, uid);
+            return Ok(Some(Snapshotted::Refused(why)));
+        }
         fill_snapshot(file, &tmp, &bytes, &opening).map(|()| None)
     })();
     if !matches!(filled, Ok(None)) {
@@ -4500,14 +4500,14 @@ mod tests {
                 return;
             }
         }
-        // One list and two groups: refused, whoever scrubs.
-        std::os::unix::fs::chown(at("s.tsvz"), None, Some(1)).unwrap();
+        // One list and two groups: refused, whoever scrubs, and for that, also where the owner of the last could not read the first.
+        std::os::unix::fs::chown(at("s.tsvz"), Some(12345), Some(1)).unwrap();
         let was = files_of(dir.path());
         let e = scrub(&at("s.tsvz"), &opts()).unwrap_err().to_string();
         let two = "s.tsvz.2 do not have the same access control list and group";
         assert!(e.contains(two), "{e}");
         assert_eq!(files_of(dir.path()), was);
-        std::os::unix::fs::chown(at("s.tsvz"), None, Some(65534)).unwrap();
+        std::os::unix::fs::chown(at("s.tsvz"), Some(65534), Some(65534)).unwrap();
         let p = at("s.tsvz");
         let scrubbed = std::thread::spawn(move || {
             // SAFETY: the system calls themselves, which make this one thread that user (libc's functions would make

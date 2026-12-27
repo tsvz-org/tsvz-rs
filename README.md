@@ -158,7 +158,8 @@ running. The store format, the handler protocol and the library's documented API
 - A `scrub` of a store of several parts now exits 1 and writes nothing where a part before the newest holds `md5`, `sha1`
   or `sha512` checksum lines. So it does where one of the parts before the newest has an access control list (`setfacl`,
   Linux) and those parts do not all have the same list and group: give them one of each, or no list. A part that 0.2.13's
-  `scrub` wrote does not have a list that you set by hand: give it one (`getfacl GOOD | setfacl --set-file=- THAT_PART`).
+  `scrub` wrote may lack the others' list and, where it ran as a user outside their group, their group. As root:
+  `chgrp --reference=GOOD THAT_PART`, then `getfacl GOOD | setfacl --set-file=- THAT_PART`.
 - A job that collects `.damaged-` copies must run as their owner, or as root: their mode is 0600 now.
 
 **After:** restart a running `tsvz serve` with `tsvz stop`, not a signal: on a signal 0.2.13 cuts off a `scrub` of more
@@ -192,6 +193,8 @@ than 5 s.
   `verify` warns that they are not verified and still exits 0 (`-q` drops the warning: check such a store with TSVZ.py).
   A `scrub` of one part first copies it to `PART.damaged-<time>`, at every scrub that meets them (nothing removes the
   copies), and fails where it cannot.
+- Where the parts before the newest have an access control list, a `scrub` by a user outside their group rewrites the
+  last of them in place, where 0.2.13 wrote a new part: that part's older values go, whatever `#_rotate_#` says.
 
 **`tsvz serve`:**
 
