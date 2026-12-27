@@ -28,8 +28,8 @@ tsvz --help
 Every operation of §20 is supported. Stores may be compressed (gzip, bzip2, xz, zstd) and split
 into parts; all four digests (crc32, crc32c, sha256, blake3) are verified. `scrub` compacts a
 one-part store in place. In a multi-part store it writes the parts before the active one as a
-new snapshot part, linked in whole (with no ordinal free, or where that part cannot be linked in or
-given their group, it compacts them in place), then
+new snapshot part, linked in whole (it compacts them in place with no ordinal free, where that part
+cannot be linked in, or where they have an access control list and it cannot be given their group), then
 applies the store's `#_rotate_#`; writers keep appending throughout. A read begins at the last
 snapshot part (§19.10.3) and does not open the parts before it; `verify` reads every part.
 `scrub` and `clear` refuse parts that declare a spec version newer than tsvz implements (§6.3). A
@@ -148,7 +148,7 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 ## Upgrading to 0.2.14 from 0.2.13
 
 Upgrade if you `scrub` or `clear` stores that programs write to, run `verify` in a script, or keep `tsvz serve`
-running. Stores, the handler protocol and the library's documented API need nothing.
+running. The store format, the handler protocol and the library's documented API are as before.
 
 **Before you upgrade:**
 
