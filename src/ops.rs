@@ -125,9 +125,9 @@ pub fn keys(store: &Store, out: &mut impl Out) -> Result<i32, Error> {
     Ok(status(store, 0))
 }
 
-/// `verify` of the store at `path`: one line per mismatch (§15.3), the exit status, and for status 1 why
-/// (§20.2.3). It is 4 where a digest differs, and else 1 where the read met damaged data. `options` say how it is
-/// read, but for what a check needs.
+/// `verify` of the store at `path`: one line per mismatch (§15.3), the exit status, for status 1 why
+/// (§20.2.3), and those of its warnings that say which checksum lines it did not check. The status is 4 where a digest
+/// differs, and else 1 where the read met damaged data. `options` say how it is read, but for what a check needs.
 ///
 /// A member that is cut short at the end can be an append under way, which nothing holds back while it is read:
 /// damage alone counts once a look a moment later finds the last of it at the same place, and only what that look
@@ -136,7 +136,7 @@ pub fn verify(
     path: &Path,
     options: &Options,
     out: &mut impl Out,
-) -> Result<(i32, &'static str), Error> {
+) -> Result<(i32, &'static str, Vec<Warning>), Error> {
     let said = Arc::new(Mutex::new(Vec::new()));
     let hear = said.clone();
     let hear: WarnFn = Arc::new(move |w: &Warning| {
@@ -176,7 +176,7 @@ pub fn verify(
         let part = m.part.display().to_string();
         out.fields(&[&part, &m.line.to_string(), m.algo, &m.expected, &m.computed])?;
     }
-    Ok(if store.incomplete() {
+    let (code, why) = if store.incomplete() {
         (1, INCOMPLETE)
     } else if !store.mismatches().is_empty() {
         (4, "")
@@ -184,7 +184,8 @@ pub fn verify(
         (1, DAMAGED)
     } else {
         (0, "")
-    })
+    };
+    Ok((code, why, store.unchecked().to_vec()))
 }
 
 /// `parts`: index, the ordinal as written, path, and the flags `active` and the codec name.
@@ -710,7 +711,8 @@ mod tests {
         let p = d.path().join("s.tsvz");
         let mut out = Lines::default();
         let done = verify(&p, &Options::default(), &mut out);
-        assert_eq!(done.unwrap(), (4, ""));
+        let (code, why, unchecked) = done.unwrap();
+        assert_eq!((code, why, unchecked.len()), (4, "", 0));
         assert_eq!(out.0.len(), 1);
         assert!(
             out.0[0].ends_with("\t3\tcrc32\t00000000\taa3c6e15"),
@@ -791,7 +793,7 @@ mod tests {
             ..Options::default()
         };
         let mut out = Lines::default();
-        let (code, why) = verify(p, &options, &mut out).unwrap();
+        let (code, why, _) = verify(p, &options, &mut out).unwrap();
         let warned = *warned.lock().unwrap();
         (code, why, out.0.len(), warned)
     }

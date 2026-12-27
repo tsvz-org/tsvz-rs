@@ -1190,6 +1190,15 @@ fn opening(
     if lists.iter().all(Option::is_none) {
         return Ok(Ok(Opening::Mode(closed_mode(mode, metas, gid))));
     }
+    if let Some(i) = lists
+        .iter()
+        .position(|list| list.as_ref().is_some_and(|list| names_nobody(list)))
+    {
+        return Ok(Err(format!(
+            "the access control list of {} names a user or group that has no number in this user namespace (getfacl), so that nothing says who may read the rows and no part can be given that list; scrub outside the namespace, or take the lists away (setfacl -b), first",
+            parts[i].path.display()
+        )));
+    }
     let last = parts.len() - 1;
     let other = (0..=last).find(|&i| lists[i] != lists[last] || metas[i].gid() != gid);
     Ok(match (other, lists.swap_remove(last)) {
@@ -1200,6 +1209,14 @@ fn opening(
             parts[last].path.display()
         )),
     })
+}
+
+/// Whether the access control list `list` names a user or group that has no number in the user namespace of this process:
+/// it reads as the highest one there, whoever it is. (Behind the version, each entry is a kind, 2 for a user and 8 for a
+/// group, what they may do, and the number.)
+fn names_nobody(list: &[u8]) -> bool {
+    let mut entries = list.get(4..).unwrap_or_default().chunks_exact(8);
+    entries.any(|e| matches!(e[..2], [2 | 8, 0]) && e[4..] == [0xff; 4])
 }
 
 /// The access control list of the file at `path`, as the system keeps it; None where it has none, or its file system
@@ -1694,7 +1711,8 @@ thread_local! {
 
 /// Make the store empty (§20.2 `clear`): rewrite a one-part store keeping its header comment and
 /// markers (§19.8), and what other programs append meanwhile, as [`scrub`] does (a loose file is read
-/// again there, under its lock); append a tombstone for every live key of a multi-part store (§18.8);
+/// again there, under its lock); append a tombstone for every live key of a multi-part store (§18.8) that no other program
+/// has written since it was read;
 /// create a missing store (§20.2.2).
 pub fn clear(store: &Path, options: &Options) -> Result<Outcome, Error> {
     refuse_a_part("clear", store)?;
@@ -1737,23 +1755,37 @@ pub fn clear(store: &Path, options: &Options) -> Result<Outcome, Error> {
         between();
         if s.parts().len() > 1 {
             drop(held); // (a part came since: the one held can be the one appended to)
-            let tombstones = crate::write::tombstones(
-                s.iter().map(|(k, _)| k),
-                s.format().strict && s.markers().strip,
-                s.format().delimiter,
-            );
-            if tombstones.is_empty() {
-                return Ok(Outcome::Unchanged);
-            }
+            let (Some(took), Some(active)) = (s.took(), s.parts().last()) else {
+                continue;
+            };
+            let mut gone = None;
             // Synced as a one-part clear is (rewritten and synced): a clear that answers is
             // durable, whatever #_write_ack_# says (§19.8, §21.9.2).
-            Writer::open(store)?
-                .member_size(s.markers().member_size as usize)
-                .fsync(true)
+            let cleared = Writer::open(store)?
                 .warnings(options.warnings.clone())
-                .delimiter(options.delimiter)
-                .append(&tombstones)?;
-            return Ok(Outcome::Written);
+                .append_decided(&mut |lock| {
+                    let now = held_now(&active.path, lock.file(), took)?;
+                    // No key goes that another program has written since the read.
+                    gone = now.map(|now| {
+                        let since = s.since(&now.appended);
+                        let old = s.iter().map(|(key, _)| key);
+                        let old = old.filter(|key| since.get(key).is_none());
+                        crate::write::tombstones(old, since.markers().strip, s.format().delimiter)
+                    });
+                    let Some(gone) = gone.as_ref().filter(|gone| !gone.is_empty()) else {
+                        return Ok(None);
+                    };
+                    Ok(Some(crate::write::Batch {
+                        payload: crate::write::encode(gone, s.format())?.into_bytes().into(),
+                        member_size: s.markers().member_size,
+                        fsync: true,
+                    }))
+                })?;
+            match (cleared, gone) {
+                (Some(_), _) => return Ok(Outcome::Written),
+                (None, Some(_)) => return Ok(Outcome::Unchanged),
+                (None, None) => continue,
+            }
         }
         let Some(took) = s.took() else { continue };
         if let Some(version) = newer_version(&s) {
@@ -2775,6 +2807,31 @@ mod tests {
         assert_eq!(clear(&loose, &opts()).unwrap(), Outcome::Written);
         assert_eq!(fs::read(&loose).unwrap(), b"\n");
         assert_eq!(clear(&loose, &opts()).unwrap(), Outcome::Unchanged);
+    }
+
+    #[test]
+    fn a_clear_of_several_parts_deletes_no_key_that_was_written_since_it_read_them() {
+        // The new value of `k` went with the old one, though the program that wrote it had been told that it was stored.
+        let new = "k\tnew\nc\n#_strip_trailing_whites_#\tfalse\nb \tnew\n";
+        let row = |k: &str, v: &str| vec![k.to_string(), v.to_string()];
+        for name in ["s.tsvz.1", "s.tsvz.1.gz"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (p, active) = (dir.path().join("s.tsvz"), dir.path().join(name));
+            fs::write(&p, "a\t1\nk\told\nb\t1\n").unwrap();
+            fs::write(&active, bytes_of(name, "c\t1\n")).unwrap();
+            meanwhile(vec![nothing(), unlocked(&active, bytes_of(name, new))]);
+            assert_eq!(clear(&p, &opts()).unwrap(), Outcome::Written);
+            assert_eq!(rows(&p), [row("k", "new"), row("b ", "new")], "{name}");
+            // One that has been written anew since, not only appended to, is read again.
+            let (again, text) = (active.clone(), bytes_of(name, "d\t1\n"));
+            meanwhile(vec![
+                nothing(),
+                Box::new(move || fs::write(again, text).unwrap()),
+            ]);
+            assert_eq!(clear(&p, &opts()).unwrap(), Outcome::Written);
+            assert!(rows(&p).is_empty(), "{name}");
+            assert_eq!(clear(&p, &opts()).unwrap(), Outcome::Unchanged);
+        }
     }
 
     #[test]
@@ -4078,6 +4135,23 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn listed(path: &Path, list: &[u8]) -> bool {
         set_access_list(&File::open(path).unwrap(), Some(list)).is_ok()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_list_that_names_somebody_without_a_number_here_is_known() {
+        const NONE: u32 = u32::MAX;
+        let rest = [(1, 6, NONE), (4, 4, NONE), (0x10, 4, NONE), (0x20, 0, NONE)];
+        for (kind, id, nobody) in [
+            (2, 33, false),
+            (2, NONE, true),
+            (8, 4, false),
+            (8, NONE, true),
+        ] {
+            let list = acl(&[&[(kind, 4, id)][..], &rest].concat());
+            assert_eq!(names_nobody(&list), nobody, "{kind} {id}");
+        }
+        assert!(!names_nobody(&acl(&rest)) && !names_nobody(b""));
     }
 
     #[test]

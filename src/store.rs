@@ -841,6 +841,13 @@ impl Store {
         self
     }
 
+    /// What `lines` alone say, which another program has appended since this read: under the settings that it ended with.
+    pub(crate) fn since(&self, lines: &[u8]) -> Store {
+        let mut since = Store::unread(&self.path, self.format, Options::default());
+        since.replay.markers = self.replay.markers.clone();
+        since.with_part(lines, false)
+    }
+
     /// This read continued with `lines` as if they were appended to the last part: what a reader then
     /// reads, whatever is written there since. The store is not refreshed after it.
     #[cfg(feature = "cli")]
@@ -1485,6 +1492,11 @@ impl Store {
 
     pub fn mismatches(&self) -> &[Mismatch] {
         &self.replay.mismatches
+    }
+
+    /// The warnings of checksum lines that the read did not check, one for each algorithm that this crate does not know.
+    pub(crate) fn unchecked(&self) -> &[Warning] {
+        &self.replay.unchecked
     }
 
     pub fn header(&self) -> Option<&str> {

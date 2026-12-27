@@ -161,6 +161,12 @@ the library's documented API are as before. Restart a running `tsvz serve` after
   older version left can go once the store reads whole.
 - **A `scrub` gets through beside a program that appends with `>>` without a pause;** it gave up with exit 1. A row written in
   the very instant of the cut can still be lost ([docs/limitations.md](docs/limitations.md)).
+- **A `clear` of a store of several parts keeps a row that is written while it reads,** a new value of an old key too: 0.2.14
+  deleted that one.
+- `verify -q` names the checksum lines that it did not check (`md5`, `sha1`, `sha512`). It still exits 0.
+- In a user namespace (a rootless container, say) a `scrub` of several parts whose access control list names a user or group that
+  has no number there exits 1 and says so, also where it compacts them in place.
+- On a Mac, a write to a file on NFS waits for the server's disk: a full share should then fail it (not run).
 - A script that reads the file itself, without `tsvz`, can meet each row twice, and `#_rewriting_#` lines, while a `scrub` runs
   or after a killed one.
 - A `scrub` takes about a tenth to a quarter longer (100 MB: 1.9 s for 1.8), no more memory, and other writers wait up to a

@@ -62,13 +62,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: somebody uses such lines with tsvz-rs.
 - Approved: chief's decision C1601, 2026-12-27, not the user's words. To undo, the user says: "tsvz-rs Q19 again".
 
-### `verify -q` says nothing of checksum lines that it did not check
-- Kind: deferred
-- What the operator sees: `tsvz verify -q` exits 0 without a word on a store whose `md5`, `sha1` or `sha512` lines it did not check.
-- Why: `-q` drops warnings.
-- Revisit when: 0.2.15: say it under `-q` too.
-- Noted: 2026-12-27, found by the review of 0.2.14; a deferral, not asked.
-
 ### Where neither file lock exists, a multi-threaded process can lose its write lock for a moment
 - Kind: known limitation
 - What the operator sees: tsvz-rs takes TSVZ.py's write lock, an open file description lock on Linux and `flock` on
@@ -171,35 +164,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   says: "a pop through tsvz serve must never lose its row to a kill", or "a delete must hold while a popped row is put
   back".
 
-### A `clear` of a store of several parts deletes a new value of an old key that comes while it reads
-- Kind: deferred
-- What the operator sees: a store of several parts holds `k`; a `tsvz set STORE k new` answers 0 while a `clear` of the store reads it,
-  and after the `clear` `k` is gone. A row of a key that the store did not hold stays. 0.2.13 does the same. A `clear` of a store of
-  one part that is not a loose file keeps the new value (since 0.2.14).
-- The way out: set the value again after the `clear`, or let no program write while it runs.
-- Why: such a `clear` appends a deletion for each key that it read, behind whatever was appended meanwhile.
-- Revisit when: 0.2.15: delete no key that was written since the `clear` read the store.
-- Noted: 2026-12-27, found by the review of 0.2.14; a deferral, not asked.
-
 ### From a Mac, a write to a full or over-quota NFS share can be answered and never stored
 - Kind: deferred
 - What the operator sees: `set`, `append` or `delete` exits 0 though the server refused the bytes as the file was closed; a `pop` prints a
-  row that stays in the store, or loses one whose output went to a file on such a share. (On Linux such a write fails since 0.2.14.)
+  row that stays in the store, or loses one whose output went to a file on such a share. Since 0.2.15 such a file is synced before
+  that, which should make the write fail, as on Linux: not run on a Mac.
 - The way out: keep the store, and what a `pop` prints, on a local disk, or on a share with room.
 - Why: macOS asks the file system for that answer only as the last descriptor of the open file goes. The lock is let go of by then, so
-  that the write could not be taken back. (Not run on a Mac.)
-- Revisit when: 0.2.15: try an fsync before the lock goes (not run).
+  that the write could not be taken back.
+- Revisit when: somebody can run it from a Mac on a full share; this entry ends where the write fails there.
 - Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
-
-### In a user namespace, a `scrub` of several parts can fail with `Invalid argument`
-- Kind: deferred
-- What the operator sees: in a rootless container, say: the parts before the newest have one access control list that names a user or
-  group with no number in the namespace; a `scrub` that writes a new part exits 1, `Invalid argument (os error 22)`, and writes nothing. 0.2.13, which
-  did not look at lists, went through. (Run with `unshare -U -r` in a container, 2026-12-27.)
-- The way out: `scrub` outside the namespace, or take the lists away (`setfacl -b`).
-- Why: such an entry reads back without a number, and a list with it cannot be set on the part that is written.
-- Revisit when: 0.2.15: refuse such a `scrub` in words that say this, one that compacts in place too.
-- Noted: 2026-12-27, run for the review of 0.2.14; a deferral, not asked.
 
 ### A `scrub` or `clear` beside a program whose writes no lock holds back can give up, or lose a row
 - Kind: known limitation

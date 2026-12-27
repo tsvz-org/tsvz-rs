@@ -110,6 +110,19 @@ fn verify_and_parts() {
         err,
         "tsvz: s.tsvz: the store holds damaged data, which reads pass over\n"
     );
+    // So do checksum lines that it did not check, `-q` or not: the exit status says nothing of them.
+    fs::write(
+        d.path().join("s.tsvz"),
+        "#_checksum_md5_#\na\tx\n#_checksum_md5_#\tdead\n",
+    )
+    .unwrap();
+    for quiet in ["-q", "-v"] {
+        let (code, out, err) = records(d.path(), &[quiet, "verify", "s.tsvz"]);
+        assert_eq!((code, out.as_str()), (0, ""));
+        let said =
+            "tsvz: s.tsvz: #_checksum_md5_# not verified: this tsvz does not know that algorithm\n";
+        assert_eq!(err.matches(said).count(), 1, "{quiet}: {err}");
+    }
 }
 
 #[test]

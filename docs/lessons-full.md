@@ -900,3 +900,20 @@ entries go last, in the same commit as the change:
   part whose members split a line). Where there is no room for the content twice, the old way.
 - Lesson: change a file so that it is right at every step, to readers that know nothing of the change. What needs a mend needs somebody who
   comes to make it.
+
+## 2026-12-27 A clear of several parts deletes only what it read
+- Changed: a `clear` of a store of several parts writes its deletions once it holds the lock and has looked at what other programs have
+  appended since its read, and deletes no key that they have written since. Where a part was written anew meanwhile it reads the store again, three
+  times in all, then exits 1.
+- Why we had to change: `tsvz set STORE k new` answered 0 while the `clear` read the store, and `k` was gone after it, where a new key
+  stayed. In a store of one part the new value stays (0.2.14).
+- Original design was wrong because: a deletion names a key, not the row that was read: behind a newer row of the key it takes that one.
+- What it costs: the lock is held while the active part is read once more and compared, as a `scrub` of it does. TSVZ.py (5.32) deletes the new value.
+- Lesson: before you write what a read decided, look under the lock at what came since; a deletion by name takes whatever has that name by then.
+
+## 2026-12-27 A quiet check still says what it did not check
+- Changed: `tsvz verify -q` names the checksum lines whose algorithm it does not know (`md5`, `sha1`, `sha512`), in the words of the warning that
+  it gives without `-q`. The exit status stays 0.
+- Why we had to change: a script that ran `verify -q` got 0 and no word for a store of which nothing had been checked.
+- Original design was wrong because: `-q` drops warnings, and this was one. It is no detail of a check that was made, it says that none was.
+- Lesson: what a check left undone is part of its answer, however little the caller wants to hear.

@@ -48,8 +48,14 @@ pub(crate) fn keys(ctx: &mut Ctx) -> Result<i32, Error> {
 pub(crate) fn verify(ctx: &mut Ctx) -> Result<i32, Error> {
     let (store, options) = (ctx.store.clone(), ctx.options(Scope::KeysOnly));
     let mut out = Printer::fields(ctx, &["path", "line", "algorithm", "expected", "computed"]);
-    let (code, why) = ops::verify(&store, &options, &mut out)?;
+    let (code, why, unchecked) = ops::verify(&store, &options, &mut out)?;
     out.finish()?;
+    if ctx.args.quiet {
+        // (else a warning said it; what a check left out is no detail to a script that reads the exit status)
+        for w in unchecked {
+            diag!("tsvz: {}: {}", w.part.display(), w.message);
+        }
+    }
     if !why.is_empty() {
         diag!("tsvz: {}: {why}", store.display()); // (an error: `-q` leaves it)
     }

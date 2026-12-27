@@ -177,8 +177,8 @@ pub struct Replay {
     pub newest: u64,
     /// The last `#_defaults_#` line of a strict store holds no value: it took the defaults off (§12.1).
     pub(crate) defaults_reset: bool,
-    /// The algorithms of checksum markers that this crate does not know, met with verification on.
-    unchecked: Vec<String>,
+    /// What was said of the checksum markers whose algorithm this crate does not know, met with verification on.
+    pub(crate) unchecked: Vec<Warning>,
     /// The first committed line of the first part, when it is a comment (§19.2.3c).
     pub header: Option<String>,
     /// The store's width in value columns, which rows are padded to (§3.6 lets a reader pad):
@@ -532,12 +532,15 @@ impl Replay {
     /// all that its Python knows, md5 say): said once for each. A rewrite drops the line, so it keeps a copy.
     fn not_checked(&mut self, name: &str) {
         self.lossy = Some(self.part.clone());
-        if !self.unchecked.iter().any(|n| n == name) {
-            self.unchecked.push(name.to_string());
-            self.warn(
-                None,
-                format!("#_checksum_{name}_# not verified: this tsvz does not know that algorithm"),
-            );
+        let message =
+            format!("#_checksum_{name}_# not verified: this tsvz does not know that algorithm");
+        if !self.unchecked.iter().any(|w| w.message == message) {
+            self.warn(None, message.clone());
+            self.unchecked.push(Warning {
+                part: self.part.clone(),
+                offset: None,
+                message,
+            });
         }
     }
 
