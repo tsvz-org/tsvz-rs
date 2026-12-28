@@ -365,6 +365,8 @@ impl First {
 /// Have `file`, which the caller holds locked and which holds `old`, hold `new`, and behind it what a program that takes no
 /// lock (`>>`) appends meanwhile: only a row that comes between the last look at the file's end and the cut is lost ([`cut`]).
 ///
+/// `beside`: a program that takes no lock has appended since the file was read ([`cut`]).
+///
 /// Whatever fails, the old content is put back, and the error has changed nothing ([`Ends::back`]). `touched` is set where that fails too, or
 /// where the new content is there and only the cut fails: a row that it does not hold can be out of the file then.
 ///
@@ -377,6 +379,7 @@ pub(crate) fn over(
     old: Vec<u8>,
     mut new: New,
     alone: bool,
+    beside: bool,
     touched: &mut bool,
 ) -> io::Result<()> {
     let form = new.form;
@@ -423,7 +426,7 @@ pub(crate) fn over(
     if cuts? {
         *touched = true;
         meanwhile("written");
-        cut(file, form, new.bytes.len() as u64, now.end)?;
+        cut(file, form, new.bytes.len() as u64, now.end, beside)?;
         synced(file)?;
     }
     Ok(())
@@ -462,7 +465,7 @@ impl Ends {
             now.is_ok_and(|now| now == old) && synced(file).is_ok()
         });
         let end = std::mem::replace(&mut self.end, self.stays);
-        there && (end == self.stays || cut(file, form, self.stays, end).is_ok())
+        there && (end == self.stays || cut(file, form, self.stays, end, false).is_ok())
     }
 }
 
@@ -671,21 +674,29 @@ pub(crate) fn streams(file: &File) -> io::Result<bool> {
 }
 
 /// Cut `file` to its first `stop` bytes, once what has come behind `from` is moved up behind them and nothing more has come for a [`PAUSE`]; or
-/// [`LONGEST`] after what came during the writes before is moved up, whatever comes.
-fn cut(file: &File, form: Form, mut stop: u64, mut from: u64) -> io::Result<()> {
+/// [`LONGEST`] after what came during the writes before is moved up, whatever comes. `beside` a program that appends the pause is one behind a row
+/// that was seen to come, as the next one is the furthest away then. (Of scrubs beside 1,000 rows a second on a busy disk 1 in 60 lost a row without
+/// that; with it 1 in 110, and 7 of 2,608 where the last write is made again as well when it is held up.)
+fn cut(file: &File, form: Form, mut stop: u64, mut from: u64, beside: bool) -> io::Result<()> {
     // (no longer where another program has cut it)
     if stop >= from.min(file.metadata()?.len()) {
         return Ok(());
     }
-    let (mut begun, mut last) = (None::<Instant>, Instant::now());
+    let start = Instant::now();
+    let (mut begun, mut last) = (None::<Instant>, start);
     loop {
-        let still = last.elapsed() > PAUSE;
-        let long = begun.is_some_and(|begun| begun.elapsed() > LONGEST);
+        let beside = beside || begun.is_some();
+        let mut still = last.elapsed() > PAUSE && (begun.is_some() || !beside);
+        let long = begun.unwrap_or(start).elapsed() > LONGEST;
         if still || long {
-            // (a byte as it is: an append at work, which a busy disk can hold up for milliseconds, ends before this one and is seen. The cut would wait
-            // for it, and take its row)
+            // (a byte as it is: an append at work, which a busy disk can hold up for milliseconds, ends before this one and is seen. The cut would
+            // wait for it, and take its row. Where this one is held up itself the next append waits for it, and would come just now)
+            let since = Instant::now();
+            meanwhile("settles");
             let _ = bytes_at(file, 0, 1).and_then(|byte| write_at(file, &byte, 0));
-            meanwhile("settled");
+            if beside && since.elapsed() > PAUSE / 10 {
+                (still, last) = (false, Instant::now());
+            }
         }
         meanwhile("cuts");
         let mut came = behind(file, from)?;
@@ -1163,7 +1174,7 @@ pub(crate) mod tests {
             let act = || {
                 let mut new = strict(&name, &format!("#_version_#\t1\n{rows}"));
                 new.add(&set, rule.as_bytes());
-                over(&opened(&p), begun.clone(), new, true, &mut false).unwrap();
+                over(&opened(&p), begun.clone(), new, true, false, &mut false).unwrap();
             };
             cut_everywhere(&p, &p, &begun, act, &name);
         }
@@ -1188,7 +1199,7 @@ pub(crate) mod tests {
                 }
             });
             let new = strict("s.tsvz", &rows);
-            over(&opened(&p), old.into(), new, true, &mut false).unwrap();
+            over(&opened(&p), old.into(), new, true, false, &mut false).unwrap();
             for p in [p, other] {
                 let read = read(&p, &p, &std::fs::read(&p).unwrap());
                 assert_eq!(read.len(), 900, "{p:?}");
@@ -1253,7 +1264,7 @@ pub(crate) mod tests {
                 let begun = old.clone() + came;
                 let new = strict("s.tsvz", new);
                 let made = recorded(|| {
-                    over(&opened(&p), old.into(), new, true, &mut false).unwrap();
+                    over(&opened(&p), old.into(), new, true, false, &mut false).unwrap();
                 });
                 let whole = came.ends_with('\n');
                 kills(begun.as_bytes(), &made, &mut |state| {
@@ -1303,7 +1314,7 @@ pub(crate) mod tests {
                 let new = strict(&name, &rows);
                 let left = new.bytes.clone();
                 let made = recorded(|| {
-                    let done = over(&opened(&p), begun.clone(), new, true, &mut false);
+                    let done = over(&opened(&p), begun.clone(), new, true, false, &mut false);
                     assert!(done.is_ok(), "{what}: {done:?}");
                 });
                 crate::write::another_program(|_| ());
@@ -1342,6 +1353,7 @@ pub(crate) mod tests {
     fn cut_beside(
         step: &'static str,
         row: &str,
+        beside: bool,
         mut comes: impl FnMut(usize) -> bool + 'static,
     ) -> usize {
         let dir = tempfile::tempdir().unwrap();
@@ -1356,7 +1368,7 @@ pub(crate) mod tests {
                 came.set(came.get() + 1);
             }
         });
-        cut(&opened(&p), strict("s.tsvz", "").form, 4, 100).unwrap();
+        cut(&opened(&p), strict("s.tsvz", "").form, 4, 100, beside).unwrap();
         crate::write::another_program(|_| ());
         let left = std::fs::read_to_string(&p).unwrap();
         assert!(left == "a\t1\n".to_string() + &row.repeat(count.get()));
@@ -1372,7 +1384,7 @@ pub(crate) mod tests {
     fn a_cut_waits_for_a_pause_of_the_program_that_appends() {
         // A row at each second look: it was cut at the first look that found none, and the next row came in that instant.
         assert!(once_in_ten(|| {
-            cut_beside("cuts", "w\t1\n", |look| look % 2 == 1 && look < 40) == 20
+            cut_beside("cuts", "w\t1\n", false, |look| look % 2 == 1 && look < 40) == 20
         }));
         // What came during the writes before can take long to move up, and that is not the time that the cut waits.
         assert!(once_in_ten(|| {
@@ -1382,10 +1394,30 @@ pub(crate) mod tests {
                 }
                 look < 4
             };
-            cut_beside("cuts", "w\t1\n", slow) == 3
+            cut_beside("cuts", "w\t1\n", false, slow) == 3
         }));
         // One that is at work as the pause ends is in the file once it has been waited for.
-        assert_eq!(cut_beside("settled", "w\t1\n", |wait| wait < 4), 3);
+        assert_eq!(cut_beside("settles", "w\t1\n", false, |wait| wait < 4), 3);
+        // One that has appended since the file was read is known by a row, and the pause is one behind that.
+        assert!(once_in_ten(|| {
+            let (start, mut comes) = (Instant::now(), true);
+            let row = move |_| start.elapsed() > PAUSE * 4 && std::mem::take(&mut comes);
+            cut_beside("cuts", "w\t1\n", true, row) == 1
+        }));
+        // Where the wait for one at work is held up itself, the next waits for that: it is made again.
+        let waits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = waits.clone();
+        let held_up = move |wait| {
+            count.set(wait);
+            std::thread::sleep(if (2..4).contains(&wait) {
+                PAUSE
+            } else {
+                Duration::ZERO
+            });
+            wait == 1
+        };
+        assert_eq!(cut_beside("settles", "w\t1\n", false, held_up), 1);
+        assert!(waits.get() >= 4, "{}", waits.get());
     }
 
     #[test]
@@ -1395,7 +1427,7 @@ pub(crate) mod tests {
             ("w\t1\n", 200_000),
             (&format!("w\t{}\n", "v".repeat(5000)), 60_000),
         ] {
-            let rows = cut_beside("cuts", row, move |look| look <= most);
+            let rows = cut_beside("cuts", row, false, move |look| look <= most);
             assert!(rows > 3 && rows < most, "{rows}");
         }
     }

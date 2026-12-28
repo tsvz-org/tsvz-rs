@@ -333,11 +333,11 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
     if how.keep && inplace::streams(file).map_err(io)? {
         return Ok(None);
     }
-    let old = match held_now(path, file, took)? {
+    let (old, beside) = match held_now(path, file, took)? {
         Some(now) if now.appended.is_empty() || how.keep => {
             let since = &now.bytes[took.stamp.size as usize..];
             new.add(since, &now.appended);
-            now.bytes
+            (now.bytes, !now.appended.is_empty())
         }
         _ => return Ok(None),
     };
@@ -355,7 +355,7 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
                 *kept = Some(copy_damaged(path, &part, &old)?);
             }
             let alone = how.rows_of.is_empty();
-            inplace::over(file, old, new, alone, touched).map_err(io)
+            inplace::over(file, old, new, alone, beside, touched).map_err(io)
         })();
         if let (Some(mode), false, Err(_)) = (narrowed, *touched, &written) {
             let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));

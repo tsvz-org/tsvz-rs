@@ -513,50 +513,60 @@ fn kept(_fs: &libc::statfs) -> bool {
     false
 }
 
-/// The file systems that write each block anew, or may do so out of sight, at a server; by the number that statfs(2) gives. A write over
-/// old content needs room there as well: on a full disk it stops half way, and the old content cannot be put back either. On every other
-/// one it goes over the blocks that are there. TSVZ.py has the same list, by the names of the mounts (`_WRITES_ANEW`): change both.
+/// The file systems that write each block anew, or may do so out of sight, at a server, by the type that Linux gives their mounts. A write over old
+/// content needs room there as well: on a full disk it stops half way, and the old content cannot be put back either. On every other one it
+/// goes over the blocks that are there. TSVZ.py has the same list (`_WRITES_ANEW`): change both.
 #[cfg(target_os = "linux")]
-const WRITES_ANEW: &[u32] = &[
-    0x9123_683E, // btrfs
-    0x2FC1_2FC1, // ZFS
-    0xCA45_1A4E, // bcachefs (but where `nocow` is set)
-    0x0000_6969, // NFS
-    0xFF53_4D42, // CIFS: SMB 1
-    0xFE53_4D42, // SMB 2 and 3
-    0x0BD0_0BD0, // Lustre
-    0x4750_4653, // GPFS
-    0x1983_0326, // BeeGFS
-    0x00C3_6400, // Ceph
-    0x5346_414F, // AFS: OpenAFS
-    0x6B41_4653, // AFS: the kernel's
-    0x0102_1997, // 9p
+const WRITES_ANEW: &[&str] = &[
+    "btrfs",
+    "zfs",
+    "bcachefs", // (but where `nocow` is set)
+    "nfs",
+    "nfs4",
+    "cifs",
+    "smb3",
+    "lustre",
+    "gpfs",
+    "beegfs",
+    "ceph",
+    "afs",
+    "9p",
+    "pvfs2", // (OrangeFS)
+    "wekafs",
+    "panfs",
+    "virtiofs",
+    "fuse.sshfs",
+    "fuse.glusterfs",
+    "fuse.ceph-fuse",
 ];
-/// Every FUSE file system has one number; the type of its mount tells those of a network.
-#[cfg(target_os = "linux")]
-const FUSE: u32 = 0x6573_5546;
-#[cfg(target_os = "linux")]
-const FUSE_ANEW: &[&str] = &["fuse.sshfs", "fuse.glusterfs"];
 
-/// Whether `file` can be written over without room for more: not where [`WRITES_ANEW`] names its file system.
+/// Whether `file` can be written over without room for more: not where [`WRITES_ANEW`] names its file system. (One that cannot be found
+/// out is taken for one that can.)
 #[cfg(target_os = "linux")]
 pub(crate) fn overwrites(file: &std::fs::File) -> bool {
     use std::os::fd::AsRawFd;
-    // SAFETY: an all-zero statfs is valid, and fstatfs reads the open descriptor and writes that.
-    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
-    let asked = unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } == 0;
-    let anew = |mounts: String| {
-        let dev = file.metadata().map_or(0, |meta| meta.dev());
-        match mount_type(&mounts, dev) {
-            Some("fuse.mergerfs") => branch(file).is_some_and(|kept| !overwrites(&kept)),
-            name => name.is_some_and(|name| FUSE_ANEW.contains(&name)),
-        }
-    };
-    !(asked
-        && match fs.f_type as u32 {
-            FUSE => std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(anew),
-            number => WRITES_ANEW.contains(&number),
-        })
+    let read =
+        |path: &str| String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned();
+    let info = read(&format!("/proc/self/fdinfo/{}", file.as_raw_fd()));
+    match mount_type(&info, &read("/proc/self/mountinfo")) {
+        Some("fuse.mergerfs") => branch(file).is_none_or(|kept| overwrites(&kept)),
+        kind => !kind.is_some_and(|kind| WRITES_ANEW.contains(&kind)),
+    }
+}
+
+/// The type of the mount that an open file is on, of which `info` is /proc/self/fdinfo's text and `mounts` /proc/self/mountinfo's. (By the mount's
+/// number: a btrfs subvolume has a device number of its own.)
+#[cfg(target_os = "linux")]
+fn mount_type<'m>(info: &str, mounts: &'m str) -> Option<&'m str> {
+    let number = info.lines().find_map(|line| line.strip_prefix("mnt_id:"))?;
+    let of = |line: &&str| line.split(' ').next() == Some(number.trim());
+    mounts
+        .lines()
+        .find(of)?
+        .split_once(" - ")?
+        .1
+        .split(' ')
+        .next()
 }
 
 /// The file that mergerfs, which joins several file systems, keeps `file` in on one of them, as it says itself.
@@ -575,15 +585,6 @@ fn branch(file: &std::fs::File) -> Option<std::fs::File> {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn overwrites(_file: &std::fs::File) -> bool {
     false
-}
-
-/// The type of the mount of the device `dev`, of those that `mounts` (/proc/self/mountinfo) lists.
-#[cfg(target_os = "linux")]
-fn mount_type(mounts: &str, dev: u64) -> Option<&str> {
-    let dev = format!("{}:{}", libc::major(dev), libc::minor(dev));
-    let mut lines = mounts.lines();
-    let line = lines.find(|line| line.split(' ').nth(2) == Some(&dev))?;
-    line.split_once(" - ")?.1.split(' ').next()
 }
 
 /// How many times this thread listed a store's parts: for tests.
@@ -1260,16 +1261,16 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_type_of_a_mount_is_found_by_its_device() {
+    fn the_type_of_a_mount_is_found_by_its_number() {
         // (a mount point can have " - " in its name only with its blanks as \\040)
         let mounts = "22 1 8:2 / / rw shared:1 - ext4 /dev/sda2 rw\n36 22 0:31 / /a\\040-\\040b rw master:3 master:4 - fuse.sshfs h:/x rw\n";
-        let of = |major, minor| mount_type(mounts, libc::makedev(major, minor));
-        assert_eq!(of(8, 2), Some("ext4"));
-        assert_eq!(of(0, 31), Some("fuse.sshfs"));
-        assert_eq!(of(0, 3), None);
-        let own = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
-        let dev = std::fs::metadata("/proc/self").unwrap().dev();
-        assert_eq!(mount_type(&own, dev), Some("proc"));
+        let of = |number| mount_type(&format!("pos:\t0\nflags:\t02\nmnt_id:\t{number}\n"), mounts);
+        assert_eq!(
+            (of(22), of(36), of(3)),
+            (Some("ext4"), Some("fuse.sshfs"), None)
+        );
+        assert_eq!(mount_type("pos:\t0\n", mounts), None);
+        assert!(overwrites(&fs::File::open("/proc/self/stat").unwrap()));
     }
 
     #[test]

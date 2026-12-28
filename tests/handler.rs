@@ -1460,8 +1460,8 @@ fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
 }
 
 /// A shim for `LD_PRELOAD`: of the writes and syncs of a rewrite the one numbered `SHIM_BAD` fails with `SHIM_ERRNO`, and with
-/// `SHIM_MORE` each one behind it. The file system says that it is ext4, or the one that `SHIM_FS` numbers (`SHIM_MOUNTS`: a list of mounts;
-/// `SHIM_BRANCH`: the file that mergerfs keeps it in, on the one that `SHIM_UNDER` numbers), and with `SHIM_PAGES` that no block is free:
+/// `SHIM_MORE` each one behind it. The mounts are those of the list `SHIM_MOUNTS`, or none, and mergerfs says that it
+/// keeps the file in `SHIM_BRANCH`. With `SHIM_PAGES` no block is free:
 /// then nothing goes into the file behind so many pages, as on a full disk where a copy shares its blocks
 /// (`cp` on XFS makes such ones). With `SHIM_ROW` another program appends that just before the place of the first copy, of which only a
 /// piece goes in then. With `SHIM_ROOT` only the blocks are free that are kept back for root, which the command runs as where that is 1.
@@ -1474,10 +1474,8 @@ const BAD_WRITE: &str = r#"#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/uio.h>
-#include <sys/vfs.h>
 #include <unistd.h>
 static long set(const char *name) { char *s = getenv(name); return s ? atol(s) : -1; }
 static int bad(void) { static int n; long at = set("SHIM_BAD"); if (++n < at || at < 1 || (n > at && set("SHIM_MORE") < 0)) return 0; errno = set("SHIM_ERRNO"); return 1; }
@@ -1504,13 +1502,6 @@ ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) {
 	return real(fd, b, most >= 0 && at + (off64_t)n > most ? most - at : n, at);
 }
 int fsync(int fd) { return bad() ? -1 : 0; }
-int fstatfs(int fd, struct statfs *s) {
-	int (*real)(int, struct statfs *) = dlsym(RTLD_NEXT, "fstatfs"), r = real(fd, s);
-	struct stat file, branch;
-	if (!r && !fstat(fd, &file) && S_ISREG(file.st_mode)) s->f_type = set("SHIM_FS") < 0 ? 0xEF53 : set("SHIM_FS");
-	if (!r && getenv("SHIM_BRANCH") && !stat(getenv("SHIM_BRANCH"), &branch) && branch.st_ino == file.st_ino) s->f_type = set("SHIM_UNDER");
-	return r;
-}
 ssize_t fgetxattr(int fd, const char *name, void *to, size_t size) {
 	char *branch = getenv("SHIM_BRANCH");
 	if (!branch || strcmp(name, "user.mergerfs.fullpath") || strlen(branch) > size) { errno = ENODATA; return -1; }
@@ -1519,12 +1510,12 @@ ssize_t fgetxattr(int fd, const char *name, void *to, size_t size) {
 }
 int open64(const char *p, int flags, ...) {
 	int (*real)(const char *, int, ...) = dlsym(RTLD_NEXT, "open64");
-	char *mounts = getenv("SHIM_MOUNTS");
+	char *mounts = getenv("SHIM_MOUNTS") ? getenv("SHIM_MOUNTS") : "/dev/null";
 	va_list more;
 	va_start(more, flags);
 	int mode = va_arg(more, int);
 	va_end(more);
-	return real(mounts && !strcmp(p, "/proc/self/mountinfo") ? mounts : p, flags, mode);
+	return real(strcmp(p, "/proc/self/mountinfo") ? p : mounts, flags, mode);
 }
 uid_t geteuid(void) { uid_t (*real)(void) = dlsym(RTLD_NEXT, "geteuid"); return set("SHIM_ROOT") < 0 ? real() : !set("SHIM_ROOT"); }
 int fstatvfs(int fd, struct statvfs *s) {
@@ -1662,94 +1653,66 @@ fn root_scrubs_several_parts_with_the_blocks_that_are_kept_back_for_it() {
 fn without_room_nothing_is_written_over_where_the_old_bytes_may_not_go_back() {
     // btrfs writes elsewhere than over a block, and so can the server of a network share: on a nearly full disk that stopped half way,
     // the old content did not go back, and half of the rows were lost. Under a limit on the file's size alone there is room.
+    use std::os::fd::AsRawFd;
     let tools = tempfile::tempdir().unwrap();
     let so = shim(tools.path(), BAD_WRITE);
     let rows: String = (0..3000).map(|i| format!("k{}\t{i}\n", i % 1000)).collect();
     let jobs: String = (0..1500).map(|i| format!("job{i}\n")).collect();
-    let branch = tools.path().join("branch");
-    fs::write(&branch, "").unwrap();
-    // `args` on `begun` where the file system has the number `fs_`, and the mount this type, and the file below it that number, if any; full or
-    // not. Whether it goes through.
-    let run = |sh: &str,
-               args: &[&str],
-               begun: &str,
-               fs_: u32,
-               (mount, under): (&str, u32),
-               full: bool| {
+    // (the number of the mount that a file is on)
+    let mount_of = |file: &Path| {
+        let file = fs::File::open(file).unwrap();
+        let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).unwrap();
+        let number = info.lines().find_map(|line| line.strip_prefix("mnt_id:"));
+        number.unwrap().trim().to_string()
+    };
+    let branch = Path::new("/proc/version"); // (on another mount than the store)
+    // `args` on `begun` on a mount of the type `kind`, full or not, for mergerfs with the file on one of the type `under`, if it says so. Whether
+    // it goes through.
+    let run = |sh: &str, args: &[&str], begun: &str, (kind, under): (&str, &str), full: bool| {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(args[1]);
         fs::write(&file, begun).unwrap();
-        let dev = fs::metadata(&file).unwrap().dev();
-        let (major, minor) = (libc::major(dev), libc::minor(dev));
         let mounts = tools.path().join("mounts");
-        let line = format!(
-            "21 1 8:1 / / rw - xfs a rw\n36 21 {major}:{minor} / /m rw master:1 - {mount} b rw\n"
-        );
-        fs::write(&mounts, line).unwrap();
+        let line = |number, kind| format!("{number} 1 0:5 / /m rw master:1 - {kind} a rw\n");
+        let lines = line(mount_of(&file), kind) + &line(mount_of(branch), under);
+        fs::write(&mounts, lines).unwrap();
         let mut run = Command::new("sh");
         run.current_dir(dir.path()).args(["-c", sh, "sh"]);
         run.arg(env!("CARGO_BIN_EXE_tsvz")).args(args);
-        run.env("LD_PRELOAD", &so).env("SHIM_FS", fs_.to_string());
-        run.env("SHIM_MOUNTS", &mounts);
-        if under > 0 {
-            run.env("SHIM_BRANCH", &branch)
-                .env("SHIM_UNDER", under.to_string());
+        run.env("LD_PRELOAD", &so).env("SHIM_MOUNTS", &mounts);
+        if !under.is_empty() {
+            run.env("SHIM_BRANCH", branch);
         }
         if full {
             run.env("SHIM_PAGES", "9999");
         }
         let out = run.output().unwrap();
-        let what = format!(
-            "{args:?} {fs_:x} {mount} {full} {sh}: {}",
-            text(&out.stderr)
-        );
+        let what = format!("{args:?} {kind} {under} {full} {sh}: {}", text(&out.stderr));
         assert!(!what.contains("was not given"), "{what}");
         let same = fs::read_to_string(&file).unwrap() == *begun;
         assert_eq!(out.status.code(), Some(i32::from(same)), "{what}");
         !same
     };
-    let (btrfs, ext4, fuse, none) = (0x9123_683E, 0xEF53, 0x6573_5546, ("", 0));
+    let (btrfs, ext4) = (("btrfs", ""), ("ext4", ""));
     let (plain, scrub) = ("exec \"$@\"", &["scrub", "s.tsvz"]);
     // (some shells count blocks of 512 bytes: 20 or 40 KiB, for a content of 10 behind an old one of 32)
     let limit = "ulimit -f 40; exec \"$@\"";
-    assert!(!run(limit, scrub, &rows, btrfs, none, true));
-    assert!(run(limit, scrub, &rows, btrfs, none, false));
+    assert!(!run(limit, scrub, &rows, btrfs, true));
+    assert!(run(limit, scrub, &rows, btrfs, false));
     let pop = &["popitem", "jobs.tsv", "first"];
-    assert!(!run(plain, pop, &jobs, btrfs, none, true));
-    assert!(run(plain, pop, &jobs, ext4, none, true));
-    // btrfs, ZFS, bcachefs, NFS, SMB 1 and later, Lustre, GPFS, BeeGFS, Ceph, AFS (two), 9p
-    for fs_ in [
-        btrfs,
-        0x2FC1_2FC1,
-        0xCA45_1A4E,
-        0x6969,
-        0xFF53_4D42,
-        0xFE53_4D42,
-        0x0BD0_0BD0,
-        0x4750_4653,
-        0x1983_0326,
-        0x00C3_6400,
-        0x5346_414F,
-        0x6B41_4653,
-        0x0102_1997,
-    ] {
-        assert!(!run(plain, scrub, &rows, fs_, none, true), "{fs_:x}");
+    assert!(!run(plain, pop, &jobs, btrfs, true));
+    assert!(run(plain, pop, &jobs, ext4, true));
+    let anew = "btrfs zfs bcachefs nfs nfs4 cifs smb3 lustre gpfs beegfs ceph afs 9p pvfs2 wekafs panfs virtiofs fuse.sshfs fuse.glusterfs fuse.ceph-fuse";
+    for kind in anew.split(' ') {
+        assert!(!run(plain, scrub, &rows, (kind, ""), true), "{kind}");
     }
-    // ext4, XFS, tmpfs, overlayfs, and one that nobody knows
-    for fs_ in [ext4, 0x5846_5342, 0x0102_1994, 0x794C_7630, 0x1234_5678] {
-        assert!(run(plain, scrub, &rows, fs_, none, true), "{fs_:x}");
+    for kind in ["ext4", "xfs", "tmpfs", "overlay", "fuse.other", "other"] {
+        assert!(run(plain, scrub, &rows, (kind, ""), true), "{kind}");
     }
     // (mergerfs says where it keeps the file; one that does not is written over)
-    for (mount, under, over) in [
-        ("fuse.mergerfs", 0, true),
-        ("fuse.mergerfs", ext4, true),
-        ("fuse.mergerfs", btrfs, false),
-        ("fuseblk", btrfs, true),
-        ("fuse.sshfs", 0, false),
-        ("fuse.glusterfs", 0, false),
-    ] {
-        let done = run(plain, scrub, &rows, fuse, (mount, under), true);
-        assert_eq!(done, over, "{mount} {under:x}");
+    for (under, over) in [("", true), ("xfs", true), ("btrfs", false)] {
+        let done = run(plain, scrub, &rows, ("fuse.mergerfs", under), true);
+        assert_eq!(done, over, "{under}");
     }
 }
 
