@@ -163,19 +163,18 @@ as before. Restart a running `tsvz serve` after upgrading.
   or a deleted one back, an older value or a changed cell, a power cut in a compressed part also a missing row
   ([docs/limitations.md](docs/limitations.md)). A killed `pop` can still lose the row that it took, and a killed `clear` can leave rows.
 - **It needs room for the new content a second time** (up to twice that where rows are 2 KiB or longer). Without it (a full disk,
-  a quota) a store of one part on ext2/3/4, XFS, F2FS or tmpfs is written over at once, without a warning, and a kill can then leave it
-  half written; under `ulimit -f` so on any file system where the new content itself fits. One of several parts, and on a full disk any
-  store on another file system (btrfs, ZFS, NFS, overlayfs, a Mac), is left as it was, exit 1. A write that fails before the cut is undone.
-- **A `scrub` gets through beside a program that appends whole lines with `>>`** if that leaves a gap now and then (some 30 µs);
-  else it exits 1 and changes nothing, as before. If such a stream begins meanwhile, the file stays longer until the next `scrub`
-  (until then a `.bz2`, `.xz` or `.zst` part reads as damaged, with every row in it, and `zcat` stops at that place in a `.gz` one).
-  A row written in the instant of the cut is lost, as before ([docs/limitations.md](docs/limitations.md)).
+  a quota, `ulimit -f`) a store of one part is written over at once, without a warning, and a kill can then leave it half written. One of
+  several parts is left as it was, exit 1; and so, on a full disk, is any store on btrfs, ZFS, bcachefs, a network mount (NFS, SMB, Lustre,
+  GPFS, sshfs and others) or a Mac ([docs/limitations.md](docs/limitations.md)). A write that fails before the cut is undone.
+- **A `scrub` gets through beside a program that appends whole lines with `>>`;** beside one that does so without a pause (several
+  thousand rows a second) it can exit 1 and change nothing, as before. A row written in the instant of the cut is lost, as before
+  ([docs/limitations.md](docs/limitations.md)).
 - **A `clear` of a store of several parts keeps a row that is written after it has read the newest part,** a new value of an old
   key too: 0.2.14 deleted that one.
-- **A script that reads the file itself, without `tsvz`,** can meet empty lines, `#_rewriting_#` lines and each row twice while a
-  `scrub` or `clear`, or a `delete` or `pop` in a file of one column, runs, after a killed one, or until the next `scrub` where a stream of `>>` began meanwhile: a job list read so can run a job twice.
-- A `scrub` takes up to a sixth longer (100 MB: 2.9 s for 2.5), and no more memory where rows are short. Other writers wait longer
-  for it (100 MB: 0.43 s for 0.32; a `.tsv` 0.21 s for 0.09). A `pop` from a file of one column syncs two or three times, not once:
+- **A script that reads the file itself, without `tsvz`,** can meet empty lines, lines that begin with `#` and each row twice while a
+  `scrub` or `clear`, or a `delete` or `pop` in a file of one column, runs, or after a killed one: a job list read so can run a job twice.
+- A `scrub` takes up to a sixth longer (100 MB: 2.0 s for 1.9; a `.tsv` 1.8 for 1.6), and no more memory where rows are short. Other writers
+  wait longer for it (0.80 s for 0.53; a `.tsv` 0.41 s for 0.12). A `pop` from a file of one column syncs two or three times, not once:
   keep a queue in two columns. Reading a compressed store of many one-row appends takes about a tenth longer, until it is scrubbed.
 - For scripts: `verify -q` names the checksum lines that it does not check (`md5`, `sha1`, `sha512`) on stderr, so cron mails it;
   the exit code stays 0. `setdefault STORE ' ' v` on a `.tsvz`, `.csvz` or `.psvz` store that strips blanks (the default) exits 3 and writes nothing: it

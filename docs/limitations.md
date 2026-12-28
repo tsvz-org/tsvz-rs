@@ -179,10 +179,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: nothing holds back a program that takes no lock (`>>`). What it appends while a `scrub` or `clear` reads
   a store of one part, or while a file is rewritten, stays (not what comes while a `clear` of a loose file reads, below). A
-  row that comes in the instant between the last look at the file's size and the cut is lost, some 4 µs: beside 1,000 rows a
-  second 52 rows in 32,284 scrubs (0.2.14: 44 in 31,829); beside 100 a second none in 8,618. Beside one that appends
-  without a pause (300,000 rows a second and more) a `scrub` gives up before it writes, unless it meets a gap of some 30 µs. Beside such a
-  one 22 of 208 scrubs gave up and one row was lost (0.2.14: 20 of 208 gave up, none was lost).
+  row that comes in the instant between the last look at the file's size and the cut is lost, some 4 µs, longer on a busy machine: beside 1,000
+  rows a second (a Python loop, on a busy disk) 61 of 12,911 scrubs of a small store lost one or a few (0.2.14: 42 of 7,983, and 2,075 gave
+  up). Beside a program that appends row after row, sixteen of them without a pause of 0.5 ms, a `scrub` gives up before it writes, exit 1;
+  where it finds a pause it goes on, and waits for another one before the cut, 0.1 s at most. Beside a shell loop (some 100,000 rows a second)
+  781 of 800 scrubs of a small store gave up and 6 lost a row (0.2.14: 787, none); beside a compiled program (some 500,000 a second) 34 of
+  100 of a store of 4 MB gave up and none lost one (0.2.14: 89, none). Where each look at the size asks a server (a network mount without its
+  cache) the instant is as long as a look, and the pause at least ten.
   In a loose file a `clear`, and a `delete` where it has one column, are tried again for a row that comes while they read, on a
   cifs (SMB) mount of a Linux client before 7.0 also for one of `tsvz set`. A `scrub` or `clear` is also tried again for a line that is not
   whole. After three tries they exit 1 (`the store kept changing`; a `delete` says `the file`) and rewrite nothing. A deletion (a key alone)
@@ -221,8 +224,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### Without room for the new content twice, a kill can leave a store of one part half written
 - Kind: known limitation
 - What the operator sees: on a full disk, over a quota or under `ulimit -f`, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column writes
-  over the old content at once, on ext2/3/4, XFS, F2FS and tmpfs, and under `ulimit -f` on any file system; killed there, or cut by a power failure, it leaves the file half written: rows are missing or
-  old. A write that fails before the cut is undone; TSVZ.py 5.31 to 5.33 do not undo it. Under `ulimit -f` 0.2.14 still kept a copy beside the store.
+  over the old content at once, but for the file systems of the entry "On btrfs, ZFS, a Mac ..." below, and under `ulimit -f` on those too;
+  killed there, or cut by a power failure, it leaves the file half written: rows are missing or old. A write that fails before the cut is undone;
+  TSVZ.py 5.31 to 5.33 do not undo it. Under `ulimit -f` 0.2.14 still kept a copy beside the store.
 - The way out: make room first; the disk needs the size of the store once more.
 - Why: a disk that cannot hold both has a moment with neither, and to refuse would take away the `scrub` that makes room.
 - Revisit when: somebody loses rows so.
@@ -239,13 +243,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### On btrfs, ZFS, a Mac and network file systems nothing is rewritten without room for the new content twice
 - Kind: known limitation
-- What the operator sees: on a full disk or over a quota a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column exits 1 (`No space left on
-  device`) and changes nothing, unless all that changes lies in the file's last 4 KiB; so on every file system that is not ext2/3/4, XFS, F2FS or tmpfs. 0.2.14 refused a `scrub` there, not the others.
+- What the operator sees: on btrfs, ZFS and bcachefs, on a network mount (NFS, SMB, Lustre, GPFS, BeeGFS, Ceph, AFS, OrangeFS,
+  WekaFS, PanFS, 9p, virtiofs, sshfs, GlusterFS) and on a Mac, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column exits 1
+  on a full disk or over a quota (`No space left on device`) and changes nothing, unless all that changes lies in the file's last 4 KiB. 0.2.14 refused a `scrub` there, not the others. On mergerfs the
+  file system counts that it keeps the file on. In a container's own layer that lies on btrfs or ZFS it is written over, and rows can be lost as
+  there.
 - The way out: make room first.
 - Why: such a file system writes each block anew, so that writing over the old content needs room too, and so does putting it back: on a nearly full
-  btrfs TSVZ.py 5.33 lost 3,493 to 10,000 of 20,000 rows.
+  btrfs TSVZ.py 5.33 lost 3,493 to 10,000 of 20,000 rows. An overlay does not tell on which file system it lies.
 - Revisit when: somebody has to scrub such a store to get room.
-- Approved: @Q28@
+- Approved: the user, 2026-12-27: "Refuse only where unsafe (Recommended)".
 
 ### A `.zst` part whose damaged header asks for a large window ends a read where there is not that much memory
 - Kind: known limitation
