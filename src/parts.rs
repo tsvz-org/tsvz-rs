@@ -550,7 +550,7 @@ pub(crate) fn overwrites(file: &std::fs::File) -> bool {
     let info = read(&format!("/proc/self/fdinfo/{}", file.as_raw_fd()));
     match mount_type(&info, &read("/proc/self/mountinfo")) {
         Some("fuse.mergerfs") => branch(file).is_none_or(|kept| overwrites(&kept)),
-        Some("overlay") => !counts_no_inodes(file),
+        Some("overlay" | "fuse.fuse-overlayfs") => !counts_no_inodes(file),
         kind => !kind.is_some_and(|kind| WRITES_ANEW.contains(&kind)),
     }
 }
@@ -570,8 +570,8 @@ fn mount_type<'m>(info: &str, mounts: &'m str) -> Option<&'m str> {
         .next()
 }
 
-/// Whether the file system of `file` counts no inodes, as btrfs alone does of the ones that hold an overlay (a container's own layer), which gives
-/// the figures of the one that it lies on, not its type.
+/// Whether the file system of `file` counts no inodes. An overlay (a container's own layer) gives the figures of the one that it lies on, not its
+/// type, and btrfs counts none. (So do UBIFS and JFFS2, which write anew too, and a tmpfs with `nr_inodes=0`.)
 #[cfg(target_os = "linux")]
 fn counts_no_inodes(file: &std::fs::File) -> bool {
     use std::os::fd::AsRawFd;

@@ -234,7 +234,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: a `scrub`, or a `delete` or `pop` in a file of one column, that is killed in the moment before its first copy is there (3 of 180 kills of a `scrub`
   of 40 MB, drawn evenly over its time) leaves up to as many empty lines in the file as the new content has bytes. No row is wrong or missing, but TSVZ.py takes some
   1.5 µs for each: a `get` took 26 s of processor time in place of some 3. A program that keeps the store open with TSVZ.py needs memory for them too, 0.9 GB for 8 MB. `tsvz` took 0.4 s
-  for 0.1, and 0.2.14 left such a store with rows missing.
+  for 0.1, and 0.2.14 could leave such a store with rows missing.
 - The way out: `tsvz scrub` once.
 - Why: a kill can cut a line of any other kind in its middle, and it would then take the next row of a program that appends with `>>`.
 - Revisit when: TSVZ.py passes over a run of empty lines at once, planned for 5.35.
@@ -265,8 +265,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: on btrfs, ZFS and bcachefs, on a network mount (NFS, SMB, Lustre, GPFS, BeeGFS, Ceph, AFS, OrangeFS,
   WekaFS, PanFS, 9p, virtiofs, sshfs, GlusterFS) and on a Mac, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column exits 1
   on a full disk or over a quota (`No space left on device`) and changes nothing, unless all that changes lies in the file's last 4 KiB. 0.2.14 refused a `scrub` there, not the others. On mergerfs the
-  file system counts that it keeps the file on, and in a container's own layer (overlay) on btrfs it is refused as well. In one that lies on ZFS
-  or bcachefs it is written over, and rows can be lost as there.
+  file system counts that it keeps the file on, and in a container's own layer (overlay, or rootless podman's fuse-overlayfs)
+  on btrfs it is refused as well. In one that lies on ZFS or bcachefs it is written over, and rows can then be lost; 0.2.14 refused a `scrub` there.
 - The way out: make room first.
 - Why: such a file system writes each block anew, so that writing over the old content needs room too, and so does putting it back: on a nearly full
   btrfs TSVZ.py 5.33 lost 3,493 to 10,000 of 20,000 rows. An overlay does not tell on which file system it lies; one on btrfs shows by its

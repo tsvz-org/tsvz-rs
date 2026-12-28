@@ -1474,6 +1474,7 @@ const BAD_WRITE: &str = r#"#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -1518,6 +1519,12 @@ int open64(const char *p, int flags, ...) {
 	return real(strcmp(p, "/proc/self/mountinfo") ? p : mounts, flags, mode);
 }
 uid_t geteuid(void) { uid_t (*real)(void) = dlsym(RTLD_NEXT, "geteuid"); return set("SHIM_ROOT") < 0 ? real() : !set("SHIM_ROOT"); }
+int fstatfs(int fd, struct statfs *s) {
+	int (*real)(int, struct statfs *) = dlsym(RTLD_NEXT, "fstatfs");
+	int answer = real(fd, s);
+	if (set("SHIM_INODES") >= 0) s->f_files = set("SHIM_INODES");
+	return answer;
+}
 int fstatvfs(int fd, struct statvfs *s) {
 	memset(s, 0, sizeof *s);
 	s->f_blocks = s->f_frsize = 1;
@@ -1666,8 +1673,8 @@ fn without_room_nothing_is_written_over_where_the_old_bytes_may_not_go_back() {
         number.unwrap().trim().to_string()
     };
     let branch = Path::new("/proc/version"); // (on another mount than the store)
-    // `args` on `begun` on a mount of the type `kind`, full or not, for mergerfs with the file on one of the type `under`, if it says so. Whether
-    // it goes through.
+    // `args` on `begun` on a mount of the type `kind`, full or not, for mergerfs with the file on one of the type `under`, if it says so, and for
+    // an overlay with that one's count of inodes. Whether it goes through.
     let run = |sh: &str, args: &[&str], begun: &str, (kind, under): (&str, &str), full: bool| {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(args[1]);
@@ -1680,6 +1687,7 @@ fn without_room_nothing_is_written_over_where_the_old_bytes_may_not_go_back() {
         run.current_dir(dir.path()).args(["-c", sh, "sh"]);
         run.arg(env!("CARGO_BIN_EXE_tsvz")).args(args);
         run.env("LD_PRELOAD", &so).env("SHIM_MOUNTS", &mounts);
+        run.env("SHIM_INODES", if under == "btrfs" { "0" } else { "1000" });
         if !under.is_empty() {
             run.env("SHIM_BRANCH", branch);
         }
@@ -1708,6 +1716,11 @@ fn without_room_nothing_is_written_over_where_the_old_bytes_may_not_go_back() {
     }
     for kind in ["ext4", "xfs", "tmpfs", "overlay", "fuse.other", "other"] {
         assert!(run(plain, scrub, &rows, (kind, ""), true), "{kind}");
+    }
+    // (an overlay gives the figures of what it lies on, not its type; btrfs counts no inodes)
+    for kind in ["overlay", "fuse.fuse-overlayfs"] {
+        assert!(run(plain, scrub, &rows, (kind, "ext4"), true), "{kind}");
+        assert!(!run(plain, scrub, &rows, (kind, "btrfs"), true), "{kind}");
     }
     // (mergerfs says where it keeps the file; one that does not is written over)
     for (under, over) in [("", true), ("xfs", true), ("btrfs", false)] {
