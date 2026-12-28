@@ -203,7 +203,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   words; to undo, the user says: "a scrub gives up as soon as it sees a writer without the lock". Narrowed in 0.2.15: a row that
   comes while the file is rewritten no longer counts as a try, and none of those is lost on macOS either (read, not run). Widened in 0.2.15: beside a program that
   never pauses a row can be lost where 0.2.14 gave up, and the deletion beside a `clear`: chief's decision C1640, 2026-12-27, not the
-  user's words; to undo: "a scrub gives up as soon as it sees a writer without the lock".
+  user's words; to undo: "a scrub gives up as soon as it sees a writer without the lock". The figures of 0.2.15: chief's
+  decision C1730, 2026-12-28, not the user's words; to undo, the same words.
 
 ### A `scrub` beside a program that appends in blocks can drop half a line
 - Kind: deferred
@@ -226,6 +227,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a kill ends a write between two pages, and a disk that loses its power may keep any of the pages that were not synced.
 - Revisit when: somebody meets it.
 - Approved: chief's decision C1640, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "look for a rewrite that leaves none of these".
+  The sentence on more than 4 KiB of rows: chief's decision C1730, 2026-12-28, not the user's words.
 
 ### After a killed `scrub` a large store can be slow to read for TSVZ.py until the next one
 - Kind: deferred
