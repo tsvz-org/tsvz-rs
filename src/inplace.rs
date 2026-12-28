@@ -644,7 +644,7 @@ fn at_once(file: &File, new: &mut New, now: &mut Ends) -> io::Result<bool> {
 /// A gap between the rows of a program that appends (`>>`) that says it can be rewritten beside ([`streams`]): beside programs that append row
 /// after row, 2 of 1,000 pauses that had lasted so long ended in the next 5 µs, 8 of those that had lasted 0.2 ms, and 23 to 450 of those of 30 µs:
 /// that long such a program waits for our own writes. The cut, which takes what comes between the last look at the length and itself, some 4 µs,
-/// waits half of it behind a row: what it meets has gaps of a whole one and more, and a wait as long would end as the next row of a program that
+/// waits half of it behind a row: what it meets has paused for a whole one once, and a wait as long would end as the next row of a program that
 /// writes one every 0.5 ms (2,000 a second) comes. (Beside such a program, 600 scrubs of 1 MB lost 82 rows with a whole one, 1 with half of it.)
 const PAUSE: Duration = Duration::from_micros(500);
 
@@ -852,12 +852,18 @@ fn room(file: &File, end: u64, len: usize) -> io::Result<()> {
         _ => fs.f_bavail,
     };
     #[allow(clippy::unnecessary_cast)] // (narrower on some systems)
-    let free = blocks as u64 * fs.f_frsize as u64;
+    let free = surely_free(blocks as u64, fs.f_frsize as u64);
     // (some network and FUSE file systems count nothing)
     if asked == 0 && fs.f_blocks > 0 && free < len as u64 {
         return Err(io::Error::from_raw_os_error(libc::ENOSPC));
     }
     Ok(())
+}
+
+/// What `blocks` free blocks of `size` bytes are sure to hold. One can be only begun: an NFS client counts in blocks of its write size and
+/// rounds up (549,888 free bytes read as 2 blocks of 524,288).
+fn surely_free(blocks: u64, size: u64) -> u64 {
+    blocks.saturating_sub(1) * size
 }
 
 /// How long a file this process may make (`ulimit -f`).
@@ -1234,6 +1240,15 @@ pub(crate) mod tests {
     fn opened(p: &Path) -> File {
         let mut file = File::options();
         file.read(true).write(true).open(p).unwrap()
+    }
+
+    #[test]
+    fn a_free_block_that_is_only_begun_is_no_room() {
+        // (measured on NFS 4.2, wsize 524,288: what the server had free, and the blocks that the client counted)
+        for (free, blocks) in [(4096, 1), (528_384, 2), (549_888, 2), (1_048_576, 2)] {
+            assert!(surely_free(blocks, 524_288) <= free, "{free}");
+        }
+        assert_eq!((surely_free(0, 4096), surely_free(3, 4096)), (0, 8192));
     }
 
     #[test]
