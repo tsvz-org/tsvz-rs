@@ -182,7 +182,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   row that comes in the instant between the last look at the file's size and the cut is lost, some 4 µs, longer on a busy machine: beside 1,000
   rows a second (a Python loop, on a busy disk) 61 of 12,911 scrubs of a small store lost one or a few (0.2.14: 42 of 7,983, of which
   2,075 gave up); beside 1,000 to 2,000 a second about one scrub in 600 of a store of 1 MB lost a row, and one in 100 of a `.gz` one (0.2.14 gave
-  up nearly every time there and lost none). Beside a program that appends row after row, sixteen of them without a pause of 0.5 ms, a `scrub` gives
+  up nearly every time there and lost none). Beside some 4,000 rows a second on a busy machine about one `scrub` in 15 of those that go through
+  loses a row. Beside a program that appends row after row, sixteen of them without a pause of 0.5 ms, a `scrub` gives
   up before it writes, exit 1; where it finds a pause it goes on, and before the cut waits until half as long has passed without a row,
   0.1 s at most. So on a quiet machine it gives up beside more than some
   2,000 rows a second, where 0.2.14 got through a small store in 889 of 1,039 tries at 10,000 a second and lost 15 rows; on a busy one such a program
@@ -240,6 +241,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a kill can cut a line of any other kind in its middle, and it would then take the next row of a program that appends with `>>`.
 - Revisit when: TSVZ.py passes over a run of empty lines at once, planned for 5.35.
 - Noted: 2026-12-28, found by the last reading of 0.2.15.
+
+### A `scrub` that finds a full NFS share only as it writes can leave the file longer
+- Kind: deferred
+- What the operator sees: where another program takes the last room between the `scrub`'s look for it and its write, the `scrub` exits 1, as it finds no room, and the file
+  can keep up to its own length in empty lines and zero bytes, which take the room that was left. Every row in it reads right. The next `scrub` that has room ends it,
+  and can leave a `.damaged-` copy beside the store.
+- The way out: make room, then `scrub`.
+- Why: NFS counts a refused write in the file's length, and the write does not say how far it got.
+- Revisit when: the next version.
+- Noted: 2026-12-28.
 
 ### Without room for the new content twice, a kill can leave a store of one part half written
 - Kind: known limitation
