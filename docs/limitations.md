@@ -181,7 +181,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   a store of one part, or while a file is rewritten, stays (not what comes while a `clear` of a loose file reads, below). A
   row that comes in the instant between the last look at the file's size and the cut is lost, some 4 µs, longer on a busy machine: beside 1,000
   rows a second (a Python loop, on a busy disk) 61 of 12,911 scrubs of a small store lost one or a few (0.2.14: 42 of 7,983, of which
-  2,075 gave up). Beside a program that appends row after row, sixteen of them without a pause of 0.5 ms, a `scrub` gives up before it writes, exit 1;
+  2,075 gave up); beside some 2,000 a second, where the next row comes just as the pause below ends, 69 of 8,061 (0.2.14: 28 of 8,061, of which 1,309
+  gave up). Beside a program that appends row after row, sixteen of them without a pause of 0.5 ms, a `scrub` gives up before it writes, exit 1;
   where it finds a pause it goes on, and waits for another one before the cut, 0.1 s at most. So on a quiet machine it gives up beside more than some
   2,000 rows a second, where 0.2.14 got through a small store in 889 of 1,039 tries at 10,000 a second and lost 15 rows; on a busy one such a program
   pauses now and then (at 10,000 a second 2 of 103 gave up, 0.2.14: 75; of a store of 4 MB none of 30, 0.2.14: 29). A `clear` does not give up for
@@ -225,6 +226,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a kill ends a write between two pages, and a disk that loses its power may keep any of the pages that were not synced.
 - Revisit when: somebody meets it.
 - Approved: chief's decision C1640, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "look for a rewrite that leaves none of these".
+
+### After a killed `scrub` a large store can be slow to read for TSVZ.py until the next one
+- Kind: deferred
+- What the operator sees: a `scrub`, or a `delete` or `pop` in a file of one column, that is killed in the moment before its first copy is there (3 of 180 kills of a `scrub`
+  of 40 MB, drawn evenly over its time) leaves up to as many empty lines in the file as the new content has bytes. No row is wrong or missing, but TSVZ.py takes some
+  1.5 µs for each: a `get` took 26 s of processor time in place of some 3. A program that keeps the store open with TSVZ.py needs memory for them too, 0.9 GB for 8 MB. `tsvz` took 0.4 s
+  for 0.1, and 0.2.14 left such a store with rows missing.
+- The way out: `tsvz scrub` once.
+- Why: a kill can cut a line of any other kind in its middle, and it would then take the next row of a program that appends with `>>`.
+- Revisit when: TSVZ.py passes over a run of empty lines at once, planned for 5.35.
+- Noted: 2026-12-28, found by the last reading of 0.2.15.
 
 ### Without room for the new content twice, a kill can leave a store of one part half written
 - Kind: known limitation

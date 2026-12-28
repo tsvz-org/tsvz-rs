@@ -679,8 +679,9 @@ pub(crate) fn streams(file: &File) -> io::Result<bool> {
 
 /// Cut `file` to its first `stop` bytes, once what has come behind `from` is moved up behind them and nothing more has come for a [`PAUSE`]; or
 /// [`LONGEST`] after what came during the writes before is moved up, whatever comes. `beside` a program that appends the pause is one behind a row
-/// that was seen to come, as the next one is the furthest away then. (Of scrubs beside 1,000 rows a second on a busy disk 1 in 60 lost a row without
-/// that; with it 1 in 110, and 7 of 2,608 where the last write is made again as well when it is held up.)
+/// that was seen to come, as the next one is the furthest away then; where none is seen, it waits [`UNSEEN`]. (Of scrubs beside 1,000 rows a
+/// second on a busy disk 1 in 60 lost a row without that; with it 1 in 110, and 7 of 2,608 where the last write is made again as well when it is
+/// held up.)
 fn cut(file: &File, form: Form, mut stop: u64, mut from: u64, beside: bool) -> io::Result<()> {
     // (no longer where another program has cut it)
     if stop >= from.min(file.metadata()?.len()) {
