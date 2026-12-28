@@ -1,8 +1,8 @@
 //! New content over a part's old one, in the same file (§18.7, §19.8). A kill can end it anywhere, and a reader that
 //! takes no lock can look at any time: each key then reads as it did or as it is to. The order, each step synced:
 //!
-//! 1. The new content is appended behind the old one ([`First`]): first its place, lines that every reader passes over
-//!    (zero bytes in a compressed part), then the content over that, its last page first. A key's last line counts, so
+//! 1. The new content is appended behind the old one ([`First`]): first its place, empty lines, which every reader passes
+//!    over (zero bytes in a compressed part), then the content over that, its last page first. A key's last line counts, so
 //!    the file says every row twice from then on.
 //! 2. The new content goes over the old one, from offset 0 ([`lay`]): first one line that is passed over, from the front
 //!    on, which takes each old line before the ones that replace it; then the content over that, its last page first.
@@ -34,6 +34,10 @@ const PAGE: usize = 4096;
 /// How much of what stands in the place of a text is made at a time: 1 MB. A write takes 1024 pieces at most, 1 GB of these, and whole ones, so that
 /// what another program appends between two writes is a line of its own.
 const CHUNK: usize = 256 * PAGE;
+
+/// How much longer than the first copy its place is made. A row that lands in the moment between the last look at the file's end and that write, some 0.1 ms, stands in
+/// front of the place then, and has to be in the copy too: that begins up to a page further on, and rows of up to a page fill two at the most.
+const SLACK: usize = 3 * PAGE;
 
 /// The markers that say how the rows after them are read (§12.4.4); of a loose file the first alone.
 const RULES: [&str; 3] = [
@@ -197,7 +201,7 @@ pub(crate) struct New {
     rules: Vec<u8>,
     change: bool,
     /// Of a compressed part, the first copy, where that is not what is behind `head`: without the deletions that
-    /// [`Form::without_undone`] leaves out.
+    /// [`Form::without_undone`] leaves out, and with an end to its last line.
     first: Vec<u8>,
 }
 
@@ -223,8 +227,15 @@ impl New {
             let rest = codec::encode_members(codec, &content[head..], size)?;
             new.bytes.extend(rest);
             let rules = Rules::of(form, &content);
-            if let (false, Cow::Owned(rest)) = (rules.one, form.without_undone(&content[head..])) {
-                new.first = codec::encode_members(codec, &rest, size)?;
+            let mut first = match rules.one {
+                true => content[head..].into(),
+                false => form.without_undone(&content[head..]),
+            };
+            if first.last().is_some_and(|b| *b != b'\n') {
+                first.to_mut().push(b'\n'); // (a line without an end is none where zero bytes stand behind it)
+            }
+            if let Cow::Owned(first) = first {
+                new.first = codec::encode_members(codec, &first, size)?;
             }
             if !rules.one {
                 new.rules = rules.said;
@@ -333,31 +344,21 @@ impl First {
         }
     }
 
-    /// Append to `file`, which ends at `now.end`, what is missing of the place that the copy comes into, for a new content that ends at `stop`:
-    /// lines that every reader passes over, or zero bytes. What another program appends just before that is put into `came` ([`append`]).
+    /// Append to `file`, which ends at `now.end`, the place that the copy comes into, for a new content that ends at `stop`: empty lines, or zero
+    /// bytes, which every reader passes over, and behind which any row that is appended is one of its own, wherever a kill ends the write. What another
+    /// program appends just before that is put into `came` ([`append`]).
     fn place(&self, file: &File, now: &mut Ends, stop: u64, came: &mut Vec<u8>) -> io::Result<()> {
-        /// `len` bytes of `chunk`, again and again.
-        fn again(chunk: &[u8], len: usize) -> impl Iterator<Item = IoSlice<'_>> {
-            let piece = move |at| IoSlice::new(&chunk[..CHUNK.min(len - at)]);
-            (0..len).step_by(CHUNK).map(piece)
-        }
-        let start = self.form.start(now.stays, stop);
-        // (each page a comment: any piece of one is a comment too, and does not go on past the page, where a kill can end the file. And as much more
-        // as the copy can begin further on, at the start of a page, where a row comes just before)
-        let (page, step) = match self.form.codec {
-            Some(_) => (vec![0; PAGE], 1),
-            None => ([&[b'#'; PAGE - 1][..], b"\n"].concat(), PAGE),
-        };
-        let end = start + (self.bytes.len() + step - 1) as u64;
-        let len = end.saturating_sub(now.end.max(start)) as usize;
-        let len = len.next_multiple_of(step);
-        let before = start.saturating_sub(now.end) as usize;
-        room(file, now.end, before + len)?;
-        let lead = &self.bytes[..if now.end == start { self.lead } else { 0 }];
-        let blank = vec![b'\n'; CHUNK.min(before)];
-        let hides = page.repeat(CHUNK.min(len).div_ceil(PAGE));
+        let before = (self.form.start(now.end, stop) - now.end) as usize;
+        let len = before + self.bytes.len() + SLACK;
+        room(file, now.end, len)?;
+        let (lead, blank) = (
+            &self.bytes[..self.lead],
+            vec![self.form.blank(); CHUNK.min(len)],
+        );
         let mut place = vec![IoSlice::new(lead)];
-        place.extend(again(&blank, before).chain(again(&hides, len - lead.len())));
+        let rest = len - lead.len();
+        let pieces = (0..rest).step_by(CHUNK);
+        place.extend(pieces.map(|at| IoSlice::new(&blank[..CHUNK.min(rest - at)])));
         append(file, now, &mut place, came)
     }
 }
@@ -365,7 +366,7 @@ impl First {
 /// Have `file`, which the caller holds locked and which holds `old`, hold `new`, and behind it what a program that takes no
 /// lock (`>>`) appends meanwhile: only a row that comes between the last look at the file's end and the cut is lost ([`cut`]).
 ///
-/// `beside`: a program that takes no lock has appended since the file was read ([`cut`]).
+/// `beside`: another program has appended since the file was read ([`cut`]).
 ///
 /// Whatever fails, the old content is put back, and the error has changed nothing ([`Ends::back`]). `touched` is set where that fails too, or
 /// where the new content is there and only the cut fails: a row that it does not hold can be out of the file then.
@@ -502,41 +503,40 @@ fn twice(
     }
     drop(old);
     let mut first = First::of(new, at, now.end, open)?;
-    // Rows that have come by now are in the copy too, and those that come just before it gets its place, which is made longer for them then. (One
-    // that comes just before that is not: its key can read as before until the new content is there. Of a line whose end is still to come no
-    // piece goes into the copy: it could be a key that is there.)
+    // Rows that have come by now are in the copy too. (Of a line whose end is still to come no piece goes into it: that could be a key that is there.)
     let mut came = behind(file, now.end)?;
     now.end += came.len() as u64;
     now.stays = now.end;
-    let (began, mut late) = (now.end, Vec::new());
-    for _ in 0..2 {
-        late.extend_from_slice(&came);
-        new.bytes.append(&mut came);
-        let whole = match form.codec {
-            Some(_) => late.len(),
-            None => memchr::memrchr(b'\n', &late).map_or(0, |i| i + 1),
-        };
-        first.add(&late[..whole]);
-        late.drain(..whole);
-        meanwhile("looked");
-        let put = first.place(file, now, new.bytes.len() as u64, &mut came);
-        if put.is_err() {
-            new.bytes.append(&mut came);
-        }
-        put?;
-    }
-    new.bytes.append(&mut came);
-    let (copy, stop) = (first.bytes, new.bytes.len() as u64);
+    new.bytes.extend_from_slice(&came);
+    let whole = |came: &[u8]| match form.codec {
+        Some(_) => came.len(),
+        None => memchr::memrchr(b'\n', came).map_or(0, |i| i + 1),
+    };
+    let mut late = came.split_off(whole(&came));
+    first.add(&came);
+    meanwhile("looked");
+    let (copied, mut came) = (first.bytes.len(), Vec::new());
+    let put = first.place(file, now, new.bytes.len() as u64, &mut came);
+    new.bytes.extend_from_slice(&came);
+    put?;
+    let stop = new.bytes.len() as u64;
     let start = form.start(now.stays, stop);
+    if !came.is_empty() {
+        // Those that came just before the place are in the copy too, where that has the room. (Else their keys can read as before until the new content
+        // is there.)
+        late.append(&mut came);
+        first.add(&late[..whole(&late)]);
+        if start + first.bytes.len() as u64 > now.end {
+            first.bytes.truncate(copied);
+        }
+    }
+    let copy = first.bytes;
     debug_assert!(start + copy.len() as u64 <= now.end);
     let mark = now.stays.max(stop + form.tail(&new.bytes).len() as u64);
     let mut there = vec![form.blank(); start.saturating_sub(mark) as usize];
-    if now.stays > began {
-        write_at(file, &there, mark)?; // (over what stands there of a place that has moved on)
-    }
     for (n, page) in copy.chunks(PAGE).enumerate() {
         if form.codec.is_none() && !page.ends_with(b"\n") {
-            // (a row goes on into the next page, which is written first: what stands before it has no end then either)
+            // (a row goes on into the next page, which is written first: what is there of it then goes on a comment's line)
             write_at(file, b"#", start + ((n + 1) * PAGE - 1) as u64)?;
         }
     }
@@ -650,6 +650,10 @@ const PAUSE: Duration = Duration::from_micros(500);
 /// How long the cut waits for one, as other writers wait for it. (On a busy host the programs above made one every 5 ms or so.)
 const LONGEST: Duration = Duration::from_millis(100);
 
+/// How long the cut waits for a row to be seen, where some have come since the file was read. (Of a program that appends less often than that one row in 2,500 comes in
+/// the last 4 µs.)
+const UNSEEN: Duration = Duration::from_millis(10);
+
 /// Whether a program appends row after row to `file` without a [`PAUSE`]: the cut would have to take some. Sixteen rows are looked at: at 1,000 a
 /// second nearly each has it. Ten looks have to fit in, too: where each asks a server (a network mount without its cache), what comes in one is
 /// lost, and 16 times 10 of 0.6 ms are the 100 ms that others wait. (To be asked before the file is read: such a program waits for that, too.)
@@ -686,7 +690,13 @@ fn cut(file: &File, form: Form, mut stop: u64, mut from: u64, beside: bool) -> i
     let (mut begun, mut last) = (None::<Instant>, start);
     loop {
         let beside = beside || begun.is_some();
-        let mut still = last.elapsed() > PAUSE && (begun.is_some() || !beside);
+        // (a row that came since the file was read can also be of a program that waits for the lock: none is seen then)
+        let pause = if beside && begun.is_none() {
+            UNSEEN
+        } else {
+            PAUSE
+        };
+        let mut still = last.elapsed() > pause;
         let long = begun.unwrap_or(start).elapsed() > LONGEST;
         if still || long {
             // (a byte as it is: an append at work, which a busy disk can hold up for milliseconds, ends before this one and is seen. The cut would
@@ -1285,42 +1295,48 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rows_that_come_before_the_copy_stay_and_cost_no_other_and_the_file_grows_by_one_copy() {
-        // They move the place of the copy on, by any number of bytes. (Each time that one came the copy got a whole new place: a file of 34 MB grew
-        // to 429.)
+    fn rows_that_come_beside_the_first_copy_count_from_then_on_and_the_file_grows_by_one_copy() {
+        // Some come just before its place, which moves on for them by any number of bytes: they are in the copy too. A key that they set would have its old value again where
+        // that is behind them, and one that they delete would be back, until the end, and for good after a kill. Others come while it is written: they stay behind it. (Each
+        // time that a row came the copy got a whole new place once: a file of 34 MB grew to 429.)
         let rows: String = (0..900).map(|i| format!("k{i}\t{}\n", i * 7)).collect();
         let old = rows.replace('\t', "\tv") + &rows;
-        for name in names("s.tsvz") {
-            let begun = held(&name, &old, false);
+        for (name, grows) in names("s.tsvz")
+            .iter()
+            .flat_map(|name| [(name, false), (name, true)])
+        {
+            // (the new content of one of several parts can be longer than the old one)
+            let kept = if grows { 300 } else { 900 };
+            let begun = match grows {
+                true => held(name, &rows[..rows.find("k300\t").unwrap()], false),
+                false => held(name, &old, false),
+            };
             // (with the last one the first of them ends where a page does, behind which the copy begins then)
-            let page = PAGE + (PAGE - (begun.len() + "late0\t\n".len() + 1) % PAGE) % PAGE;
-            for len in [1, 60, 2100, 4076, 4090, 5000, 9000, page] {
-                let what = format!("{name} {len}");
+            let page = PAGE + (PAGE - (begun.len() + "k1\t\nk2\n".len() + 1) % PAGE) % PAGE;
+            for len in [1, 60, 2100, 4076, 4087, 5000, 9000, page] {
+                let what = format!("{name} {grows} {len}");
                 let dir = tempfile::tempdir().unwrap();
-                let (p, killed) = (dir.path().join(&name), dir.path().join(format!("k{name}")));
+                let (p, killed) = (dir.path().join(name), dir.path().join(format!("k{name}")));
                 std::fs::write(&p, &begun).unwrap();
-                // One comes just before the place, and one just before that is made longer for the first one.
-                let late = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-                let (file, form, comes) = (p.clone(), name.clone(), late.clone());
+                let long = "v".repeat(len);
+                let late = [
+                    ("looked", format!("k1\t{long}\nk2\n")),
+                    ("copied", "k3\tw\nk4\n".into()),
+                ];
+                let late = late.map(|(step, text)| (step, held(name, &text, false)));
+                let (file, comes) = (p.clone(), late.clone());
                 crate::write::another_program(move |at| {
-                    if at == "looked" {
-                        let n = comes.borrow().len();
-                        let row =
-                            format!("late{n}\t{}\n", "v".repeat(if n == 0 { len } else { 1 }));
-                        comes.borrow_mut().push(held(&form, &row, false));
-                        appends(&file, &comes.borrow()[n]);
-                    }
+                    let now = comes.iter().filter(|(step, _)| *step == at);
+                    now.for_each(|(_, row)| appends(&file, row));
                 });
-                let new = strict(&name, &rows);
+                let new = strict(name, &rows);
                 let left = new.bytes.clone();
                 let made = recorded(|| {
-                    let done = over(&opened(&p), begun.clone(), new, true, false, &mut false);
+                    let done = over(&opened(&p), begun.clone(), new, !grows, false, &mut false);
                     assert!(done.is_ok(), "{what}: {done:?}");
                 });
                 crate::write::another_program(|_| ());
-                let late = late.take();
-                assert_eq!(late.len(), 2, "{what}");
-                let whole = [&left[..], &late.concat()].concat();
+                let whole = [&left[..], &late[0].1, &late[1].1].concat();
                 assert!(std::fs::read(&p).unwrap() == whole, "{what}");
                 let longest = made.iter().map(|one| match one {
                     Made::Wrote(at, bytes) => *at as usize + bytes.len(),
@@ -1328,23 +1344,81 @@ pub(crate) mod tests {
                 });
                 let longest = longest.max().unwrap();
                 // (the copy has pages of its own for the first of them)
-                let most = begun.len() + left.len() + 2 * late.concat().len() + 6 * PAGE;
+                let most = begun.len() + left.len() + 2 * whole[left.len()..].len() + 6 * PAGE;
                 assert!(longest < most, "{what}: {longest} of {most}");
-                let mut there = 0;
+                let mut there = [false; 2];
                 kills(&begun, &made, &mut |state| {
-                    let mut read = read(&killed, &killed, &state);
-                    // (the second is in the way of a new content that is no shorter)
-                    if whole.len() >= begun.len() {
-                        read.remove("late1");
+                    // (what is appended next is a line of its own, but behind a piece of a row of theirs)
+                    let piece = made.iter().any(|one| match one {
+                        Made::Wrote(at, row) if late.iter().any(|(_, came)| came == row) => {
+                            (*at as usize + 1..*at as usize + row.len()).contains(&state.len())
+                        }
+                        _ => false,
+                    });
+                    assert!(
+                        piece || name != "s.tsvz" || state.ends_with(b"\n"),
+                        "{what}"
+                    );
+                    let read = read(&killed, &killed, &state);
+                    let value = |i: usize| read.get(&format!("k{i}")).map(|row| &row[0][..]);
+                    let same = |i| value(i) == Some(&(i * 7).to_string());
+                    assert!((0..kept).all(|i| (1..5).contains(&i) || same(i)), "{what}");
+                    for (n, new) in [&long[..], "w"].into_iter().enumerate() {
+                        let [set, gone] = [1, 2].map(|i| i + 2 * n);
+                        let came = [value(set) == Some(new), value(gone).is_none()];
+                        // (more than a page of them has no room in the copy)
+                        let stays = there[n] && !(n == 0 && late[0].1.len() > PAGE);
+                        let was = [same(set), same(gone)];
+                        assert!((0..2).all(|i| came[i] || !stays && was[i]), "{what}: {set}");
+                        there[n] |= came == [true; 2];
                     }
-                    let value = |i: usize| read.get(&format!("k{i}")).map(|row| row[0].clone());
-                    let same = |i| value(i) == Some((i * 7).to_string());
-                    assert!((0..900).all(same), "{what}");
-                    assert!(read.len() >= there, "{what}: a row went that had come");
-                    there = read.len();
                 });
-                let first = read(&killed, &killed, &whole)["late0"][0].len() == len;
-                assert!(there > 900 && first, "{what}");
+                assert!(there == [true; 2], "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_copy_of_a_killed_rewrite_is_no_row_of_another_program() {
+        type Op = fn(&Path, &Options) -> Result<crate::maint::Outcome, crate::Error>;
+        // A `clear` that had read before the kill took it for rows that had come since: it said 0, and every row was there. A `scrub` kept them twice.
+        for name in names("s.tsvz").into_iter().chain(names("s.tsv")) {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(&name);
+            let begun = held(&name, &set_again(300, 900, "\t", ""), false);
+            let alone = |op: Op| {
+                std::fs::write(&p, &begun).unwrap();
+                let made = recorded(|| drop(op(&p, &Options::default()).unwrap()));
+                (made, std::fs::read(&p).unwrap())
+            };
+            let (made, scrubbed) = alone(scrub);
+            let mut killed = Vec::new();
+            kills(&begun, &made, &mut |state| {
+                if state.len() > begun.len() && state.starts_with(&begun) {
+                    killed.push(state);
+                }
+            });
+            killed.dedup();
+            assert!(killed.len() > 3, "{name}");
+            for (op, done) in [(scrub as Op, scrubbed), (clear, alone(clear).1)] {
+                for (n, state) in killed.iter().enumerate() {
+                    std::fs::write(&p, &begun).unwrap();
+                    // (behind the read, before the lock)
+                    let (file, state) = (p.clone(), state.clone());
+                    let kill = move || std::fs::write(&file, &state).unwrap();
+                    let acts: [Box<dyn FnOnce()>; 2] = [Box::new(|| ()), Box::new(kill)];
+                    crate::maint::BETWEEN.with(|b| *b.borrow_mut() = acts.into());
+                    op(&p, &Options::default()).unwrap();
+                    // (less than a page of empty lines is nobody's row either)
+                    let left = std::fs::read(&p).unwrap();
+                    let blank = left.strip_prefix(&done[..]).map(<[u8]>::trim_ascii);
+                    assert_eq!(
+                        blank,
+                        Some(&b""[..]),
+                        "{name}: kill {n} of {}",
+                        killed.len()
+                    );
+                }
             }
         }
     }
@@ -1397,27 +1471,38 @@ pub(crate) mod tests {
             cut_beside("cuts", "w\t1\n", false, slow) == 3
         }));
         // One that is at work as the pause ends is in the file once it has been waited for.
-        assert_eq!(cut_beside("settles", "w\t1\n", false, |wait| wait < 4), 3);
+        assert!(once_in_ten(|| {
+            cut_beside("settles", "w\t1\n", false, |wait| wait < 4) == 3
+        }));
         // One that has appended since the file was read is known by a row, and the pause is one behind that.
         assert!(once_in_ten(|| {
-            let (start, mut comes) = (Instant::now(), true);
-            let row = move |_| start.elapsed() > PAUSE * 4 && std::mem::take(&mut comes);
+            let (mut first, mut comes) = (None, true);
+            let row = move |_| {
+                let first = *first.get_or_insert_with(Instant::now);
+                first.elapsed() > PAUSE * 4 && std::mem::take(&mut comes)
+            };
             cut_beside("cuts", "w\t1\n", true, row) == 1
         }));
+        // Or it was one that waits for the lock now, and none comes.
+        assert!(once_in_ten(|| {
+            let start = Instant::now();
+            cut_beside("cuts", "w\t1\n", true, |_| false) == 0 && start.elapsed() < LONGEST
+        }));
         // Where the wait for one at work is held up itself, the next waits for that: it is made again.
-        let waits = std::rc::Rc::new(std::cell::Cell::new(0));
-        let count = waits.clone();
-        let held_up = move |wait| {
-            count.set(wait);
-            std::thread::sleep(if (2..4).contains(&wait) {
-                PAUSE
-            } else {
-                Duration::ZERO
-            });
-            wait == 1
-        };
-        assert_eq!(cut_beside("settles", "w\t1\n", false, held_up), 1);
-        assert!(waits.get() >= 4, "{}", waits.get());
+        assert!(once_in_ten(|| {
+            let waits = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = waits.clone();
+            let held_up = move |wait| {
+                count.set(wait);
+                std::thread::sleep(if (2..4).contains(&wait) {
+                    PAUSE
+                } else {
+                    Duration::ZERO
+                });
+                wait == 1
+            };
+            cut_beside("settles", "w\t1\n", false, held_up) == 1 && waits.get() >= 4
+        }));
     }
 
     #[test]

@@ -166,10 +166,10 @@ as before. Restart a running `tsvz serve` after upgrading.
   a quota, `ulimit -f`) a store of one part is written over at once, without a warning, and a kill can then leave it half written. One of
   several parts is left as it was, exit 1; and so, on a full disk, is any store on btrfs, ZFS, bcachefs, a network mount (NFS, SMB, Lustre,
   GPFS, sshfs and others) or a Mac ([docs/limitations.md](docs/limitations.md)). A write that fails before the cut is undone.
-- **A `scrub` gets through beside a program that appends whole lines with `>>`;** beside one that does so without a pause (several
-  thousand rows a second) it can exit 1 and change nothing, as before. A row written in the instant of the cut is lost, as before
-  ([docs/limitations.md](docs/limitations.md)).
-- **A `clear` of a store of several parts keeps a row that is written after it has read the newest part,** a new value of an old
+- **A `scrub` gets through beside a program that appends whole lines with `>>`,** to a store of some MB too, where 0.2.14 mostly gave up. Beside one
+  that appends more than some 2,000 rows a second and never pauses it exits 1 and changes nothing; a small store 0.2.14 mostly got through
+  there. A row written in the instant of the cut is lost, as before ([docs/limitations.md](docs/limitations.md)).
+- **A `clear` of a store of several parts keeps a row that `tsvz` or TSVZ.py writes after it has read the newest part,** a new value of an old
   key too: 0.2.14 deleted that one.
 - **A script that reads the file itself, without `tsvz`,** can meet empty lines, lines that begin with `#` and each row twice while a
   `scrub` or `clear`, or a `delete` or `pop` in a file of one column, runs, or after a killed one: a job list read so can run a job twice.
@@ -177,7 +177,7 @@ as before. Restart a running `tsvz serve` after upgrading.
   wait longer for it (0.80 s for 0.53; a `.tsv` 0.41 s for 0.12). A `pop` from a file of one column syncs two or three times, not once:
   keep a queue in two columns. Reading a compressed store of many one-row appends takes about a tenth longer, until it is scrubbed.
 - For scripts: `verify -q` names the checksum lines that it does not check (`md5`, `sha1`, `sha512`) on stderr, so cron mails it;
-  the exit code stays 0. `setdefault STORE ' ' v` on a `.tsvz`, `.csvz` or `.psvz` store that strips blanks (the default) exits 3 and writes nothing: it
+  the exit code stays 0. `setdefault STORE ' ' v` on a `.tsvz`, `.csvz`, `.nsvz` or `.psvz` store that strips blanks (the default) exits 3 and writes nothing: it
   printed a row that no read shows. Bulk input to a `.tsv` takes `#_defaults_# ` as the line of defaults, which changes how rows
   read, and `#_defaults_#x` as a row: both were left out without a word. A `pop` from a job list whose rewrite fails names the row
   where it can be out of the list. In a rootless container a `scrub` of several parts can exit 1 over an access control list, and

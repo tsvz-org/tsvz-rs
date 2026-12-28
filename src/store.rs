@@ -322,7 +322,8 @@ impl Took {
     /// its own: whole lines, that can stand behind the part's new content as they stand behind its old one. None
     /// where it is to be read again: it does not begin with the bytes that were read; it, or what was read, ends
     /// within a line or a member; or it was written to and is no longer, as where a program that takes no lock copies
-    /// another file over it.
+    /// another file over it; or a rewrite was killed there, before it went over what was read: its first copy ([`crate::inplace`]) stands behind that then, and says the
+    /// same rows again.
     pub(crate) fn appended<'b>(
         &self,
         stamp: &Stamp,
@@ -354,6 +355,9 @@ impl Took {
             text = lines.into();
         }
         whole &= text.ends_with(b"\n");
+        // (a page of empty lines stands behind such a copy, or before one of TSVZ.py's; in a compressed part of zero bytes, behind ours alone)
+        let blank = if self.codec.is_some() { 0 } else { b'\n' };
+        whole &= memchr::memmem::find(rest, &[blank; 4096]).is_none();
         Ok(whole.then_some(text))
     }
 }

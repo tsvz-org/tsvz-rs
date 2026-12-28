@@ -1485,12 +1485,12 @@ ssize_t writev(int fd, const struct iovec *v, int c) {
 	char *row = getenv("SHIM_ROW"), p[64];
 	if (row && rows++) { errno = EIO; return -1; }
 	if (row) {
-		struct iovec some[2] = {v[0], {v[1].iov_base, 100}};
+		struct iovec some = {v[0].iov_base, 100};
 		sprintf(p, "/proc/self/fd/%d", fd);
 		int other = open(p, O_WRONLY | O_APPEND);
 		if (write(other, row, strlen(row)) < 0) return -1;
 		close(other);
-		return real(fd, some, 2);
+		return real(fd, &some, 1);
 	}
 	return bad() ? -1 : real(fd, v, c);
 }

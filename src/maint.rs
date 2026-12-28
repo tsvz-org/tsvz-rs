@@ -301,6 +301,9 @@ struct How<'a> {
     /// What other programs have appended since the read stays, behind the new content: this one leaves a reader in the
     /// state that the old one left it in, as for any row that is appended after a scrub. Else the part is read again.
     keep: bool,
+    /// Nothing is written beside a program that appends to the part without a pause ([`inplace::streams`]): the cut would take a row of it. (What a `clear`
+    /// takes so is as if it had come before that.)
+    yields: bool,
     /// The part's old bytes are first copied to a `.damaged-` backup ([`copy_damaged`]), just before the rewrite, once
     /// the part is the one read and holds other bytes. The backup's path is put here, for the caller to tell
     /// ([`tell_kept`]) once the lock is let go.
@@ -329,8 +332,7 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
         }
     };
     let file = held.file();
-    // (where what has come since the read has it read again, it would be read again for what comes in this time as well)
-    if how.keep && inplace::streams(file).map_err(io)? {
+    if how.yields && inplace::streams(file).map_err(io)? {
         return Ok(None);
     }
     let (old, beside) = match held_now(path, file, took)? {
@@ -953,6 +955,7 @@ fn attempt(
     let how = How {
         held,
         keep: true,
+        yields: true,
         rows_of: if multi { prefix } else { &[] },
         ..How::default()
     };
@@ -1840,7 +1843,7 @@ pub fn clear(store: &Path, options: &Options) -> Result<Outcome, Error> {
 thread_local! {
     /// What another process does while a scrub, a clear or a loose delete in this thread works, for a
     /// test: one is run at each step of an attempt ([`between`]), in turn.
-    static BETWEEN: std::cell::RefCell<std::collections::VecDeque<Box<dyn FnOnce()>>> =
+    pub(crate) static BETWEEN: std::cell::RefCell<std::collections::VecDeque<Box<dyn FnOnce()>>> =
         Default::default();
 }
 
@@ -3175,12 +3178,14 @@ mod tests {
         crate::write::another_program(|_| ());
         assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
         assert_eq!(rows(&p), [["a", "2"], ["w", "1"]]);
-        // What is read again for a row that comes after its read does not wait for one.
-        let p = dir.path().join("s.tsv");
-        fs::write(&p, "a\t1\n").unwrap();
-        crate::write::another_program(|at| assert!(at != "waits"));
-        assert_eq!(clear(&p, &opts()).unwrap(), Outcome::Written);
-        crate::write::another_program(|_| ());
+        // A `clear` goes on: a row that it takes in the end is as one that came before it.
+        for name in ["s.tsvz", "s.tsv"] {
+            let p = dir.path().join(name);
+            fs::write(&p, "a\t1\n").unwrap();
+            crate::write::another_program(|at| assert!(at != "waits"));
+            assert_eq!(clear(&p, &opts()).unwrap(), Outcome::Written);
+            crate::write::another_program(|_| ());
+        }
     }
 
     #[test]

@@ -886,8 +886,8 @@ entries go last, in the same commit as the change:
 ## 2026-12-27 A rewrite says every row wherever a kill ends it
 - Changed: a rewrite in place (a `scrub`, a `clear`, a `delete` or `pop` in a file of one column) puts the new content behind the old one and
   syncs it, then over the old one and syncs it, moves up what programs that take no lock (`>>`) have appended meanwhile, and cuts the file, as
-  TSVZ.py does since 5.31 (`src/inplace.rs`). Gone are the copy of the new content beside the part (`PART.scrub-<time>-...`), the old bytes put
-  back after a write that failed, the space reserved before it, and the error `the part is damaged`: 299 lines.
+  TSVZ.py does since 5.31 (`src/inplace.rs`). Gone are the copy of the new content beside the part (`PART.scrub-<time>-...`), the space reserved
+  before the write, and the try that a row cost which came while the file was written. A write that fails still has the old bytes put back.
 - Why we had to change: a SIGKILL, a power cut or an out-of-memory kill in the middle of the write left the new bytes and then the rest of the
   old ones: after 5 of 6 kills of a `scrub` of a store of several parts with 250,001 rows about a tenth of them were missing, at exit 0. And beside
   `>>` without a pause a scrub gave up (146 of 152 tries): a row that came while the file was written had the old bytes put back.

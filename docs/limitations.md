@@ -180,9 +180,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: nothing holds back a program that takes no lock (`>>`). What it appends while a `scrub` or `clear` reads
   a store of one part, or while a file is rewritten, stays (not what comes while a `clear` of a loose file reads, below). A
   row that comes in the instant between the last look at the file's size and the cut is lost, some 4 µs, longer on a busy machine: beside 1,000
-  rows a second (a Python loop, on a busy disk) 61 of 12,911 scrubs of a small store lost one or a few (0.2.14: 42 of 7,983, and 2,075 gave
-  up). Beside a program that appends row after row, sixteen of them without a pause of 0.5 ms, a `scrub` gives up before it writes, exit 1;
-  where it finds a pause it goes on, and waits for another one before the cut, 0.1 s at most. Beside a shell loop (some 100,000 rows a second)
+  rows a second (a Python loop, on a busy disk) 61 of 12,911 scrubs of a small store lost one or a few (0.2.14: 42 of 7,983, of which
+  2,075 gave up). Beside a program that appends row after row, sixteen of them without a pause of 0.5 ms, a `scrub` gives up before it writes, exit 1;
+  where it finds a pause it goes on, and waits for another one before the cut, 0.1 s at most. So on a quiet machine it gives up beside more than some
+  2,000 rows a second, where 0.2.14 got through a small store in 889 of 1,039 tries at 10,000 a second and lost 15 rows; on a busy one such a program
+  pauses now and then (at 10,000 a second 2 of 103 gave up, 0.2.14: 75; of a store of 4 MB none of 30, 0.2.14: 29). A `clear` does not give up for
+  that: a row that it takes in the end is as one that came before it. Beside a shell loop (some 100,000 rows a second)
   781 of 800 scrubs of a small store gave up and 6 lost a row (0.2.14: 787, none); beside a compiled program (some 500,000 a second) 34 of
   100 of a store of 4 MB gave up and none lost one (0.2.14: 89, none). Where each look at the size asks a server (a network mount without its
   cache) the instant is as long as a look, and the pause at least ten.
@@ -216,6 +219,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: with room for the new content twice, a kill in a `scrub`, or in a `delete` or `pop` in a file of one column, leaves no
   other row missing. In rare shapes a kill or a power cut can leave a row too many (a `.tsv.gz` job list whose last line has no end: `job1job1`), a
   deleted row again, an older value or a changed cell, and a power cut in a compressed part can lose a row. TSVZ.py since 5.31 does the same.
+  And where more than 4 KiB of rows come from a program that takes no lock (`>>`) in the moment before the new content is first written, some 0.1 ms, a key that they
+  set reads as before until the rewrite is done, and for good after a kill.
 - The way out: `scrub` again, and look at the rows that were written around that time.
 - Why: a kill ends a write between two pages, and a disk that loses its power may keep any of the pages that were not synced.
 - Revisit when: somebody meets it.
