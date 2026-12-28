@@ -550,6 +550,7 @@ pub(crate) fn overwrites(file: &std::fs::File) -> bool {
     let info = read(&format!("/proc/self/fdinfo/{}", file.as_raw_fd()));
     match mount_type(&info, &read("/proc/self/mountinfo")) {
         Some("fuse.mergerfs") => branch(file).is_none_or(|kept| overwrites(&kept)),
+        Some("overlay") => !counts_no_inodes(file),
         kind => !kind.is_some_and(|kind| WRITES_ANEW.contains(&kind)),
     }
 }
@@ -567,6 +568,18 @@ fn mount_type<'m>(info: &str, mounts: &'m str) -> Option<&'m str> {
         .1
         .split(' ')
         .next()
+}
+
+/// Whether the file system of `file` counts no inodes, as btrfs alone does of the ones that hold an overlay (a container's own layer), which gives
+/// the figures of the one that it lies on, not its type.
+#[cfg(target_os = "linux")]
+fn counts_no_inodes(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: an all-zero statfs is valid, and fstatfs only writes to it.
+    unsafe {
+        let mut fs: libc::statfs = std::mem::zeroed();
+        libc::fstatfs(file.as_raw_fd(), &mut fs) == 0 && fs.f_files == 0
+    }
 }
 
 /// The file that mergerfs, which joins several file systems, keeps `file` in on one of them, as it says itself.

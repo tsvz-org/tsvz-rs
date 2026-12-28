@@ -263,11 +263,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: on btrfs, ZFS and bcachefs, on a network mount (NFS, SMB, Lustre, GPFS, BeeGFS, Ceph, AFS, OrangeFS,
   WekaFS, PanFS, 9p, virtiofs, sshfs, GlusterFS) and on a Mac, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column exits 1
   on a full disk or over a quota (`No space left on device`) and changes nothing, unless all that changes lies in the file's last 4 KiB. 0.2.14 refused a `scrub` there, not the others. On mergerfs the
-  file system counts that it keeps the file on. In a container's own layer that lies on btrfs or ZFS it is written over, and rows can be lost as
-  there.
+  file system counts that it keeps the file on, and in a container's own layer (overlay) on btrfs it is refused as well. In one that lies on ZFS
+  or bcachefs it is written over, and rows can be lost as there.
 - The way out: make room first.
 - Why: such a file system writes each block anew, so that writing over the old content needs room too, and so does putting it back: on a nearly full
-  btrfs TSVZ.py 5.33 lost 3,493 to 10,000 of 20,000 rows. An overlay does not tell on which file system it lies.
+  btrfs TSVZ.py 5.33 lost 3,493 to 10,000 of 20,000 rows. An overlay does not tell on which file system it lies; one on btrfs shows by its
+  count of inodes, which is 0.
 - Revisit when: somebody has to scrub such a store to get room.
 - Approved: the user, 2026-12-27: "Refuse only where unsafe (Recommended)".
 
