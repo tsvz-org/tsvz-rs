@@ -1460,9 +1460,9 @@ fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
 }
 
 /// A shim for `LD_PRELOAD`: of the writes and syncs of a rewrite the one numbered `SHIM_BAD` fails with `SHIM_ERRNO`, and with
-/// `SHIM_MORE` each one behind it. The file system says that it is ext4, or the one that `SHIM_FS` numbers (`SHIM_MOUNTS`: a list of mounts; `SHIM_BRANCH`: the file that mergerfs
-/// keeps it in, on the one that `SHIM_UNDER` numbers), and with `SHIM_PAGES`
-/// that no block is free: then nothing goes into the file behind so many pages, as on a full disk where a copy shares its blocks
+/// `SHIM_MORE` each one behind it. The file system says that it is ext4, or the one that `SHIM_FS` numbers (`SHIM_MOUNTS`: a list of mounts;
+/// `SHIM_BRANCH`: the file that mergerfs keeps it in, on the one that `SHIM_UNDER` numbers), and with `SHIM_PAGES` that no block is free:
+/// then nothing goes into the file behind so many pages, as on a full disk where a copy shares its blocks
 /// (`cp` on XFS makes such ones). With `SHIM_ROW` another program appends that just before the place of the first copy, of which only a
 /// piece goes in then. With `SHIM_ROOT` only the blocks are free that are kept back for root, which the command runs as where that is 1.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
