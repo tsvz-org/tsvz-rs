@@ -641,10 +641,11 @@ fn at_once(file: &File, new: &mut New, now: &mut Ends) -> io::Result<bool> {
     Ok(true)
 }
 
-/// How long nothing may have come from a program that appends (`>>`) before the cut, which takes what comes between the last look at the length and
-/// itself, some 4 µs. Beside programs that append row after row, 2 of 1,000 pauses that had lasted so long ended in the next 5 µs, 8 of those that had
-/// lasted 0.2 ms, and 23 to 450 of those of 30 µs: that long such a program waits for our own writes. Beside 1,000 rows a second there is one behind
-/// nearly every row, and 21 of 20,250 scrubs lost one (with 0.2 ms 37 of 20,380; cut without a wait, as 0.2.14 does, 29 of 23,198).
+/// A gap between the rows of a program that appends (`>>`) that says it can be rewritten beside ([`streams`]): beside programs that append row
+/// after row, 2 of 1,000 pauses that had lasted so long ended in the next 5 µs, 8 of those that had lasted 0.2 ms, and 23 to 450 of those of 30 µs:
+/// that long such a program waits for our own writes. The cut, which takes what comes between the last look at the length and itself, some 4 µs,
+/// waits half of it behind a row: what it meets has gaps of a whole one and more, and a wait as long would end as the next row of a program that
+/// writes one every 0.5 ms (2,000 a second) comes. (Beside such a program, 600 scrubs of 1 MB lost 82 rows with a whole one, 1 with half of it.)
 const PAUSE: Duration = Duration::from_micros(500);
 
 /// How long the cut waits for one, as other writers wait for it. (On a busy host the programs above made one every 5 ms or so.)
@@ -654,9 +655,10 @@ const LONGEST: Duration = Duration::from_millis(100);
 /// the last 4 µs.)
 const UNSEEN: Duration = Duration::from_millis(10);
 
-/// Whether a program appends row after row to `file` without a [`PAUSE`]: the cut would have to take some. Sixteen rows are looked at: at 1,000 a
-/// second nearly each has it. Ten looks have to fit in, too: where each asks a server (a network mount without its cache), what comes in one is
-/// lost, and 16 times 10 of 0.6 ms are the 100 ms that others wait. (To be asked before the file is read: such a program waits for that, too.)
+/// Whether a program appends row after row to `file` without a [`PAUSE`]: the cut, which waits half of one, would have to take some. Sixteen rows are
+/// looked at: at 1,000 a second nearly each has it. Ten looks have to fit in, too: where each asks a server (a network mount without its cache), what
+/// comes in one is lost, and 16 times 10 of 0.6 ms are the 100 ms that others wait. (To be asked before the file is read: such a program waits for
+/// that, too.)
 pub(crate) fn streams(file: &File) -> io::Result<bool> {
     let mut size = file.metadata()?.len();
     for _ in 0..16 {
@@ -677,11 +679,11 @@ pub(crate) fn streams(file: &File) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Cut `file` to its first `stop` bytes, once what has come behind `from` is moved up behind them and nothing more has come for a [`PAUSE`]; or
-/// [`LONGEST`] after what came during the writes before is moved up, whatever comes. `beside` a program that appends the pause is one behind a row
-/// that was seen to come, as the next one is the furthest away then; where none is seen, it waits [`UNSEEN`]. (Of scrubs beside 1,000 rows a
-/// second on a busy disk 1 in 60 lost a row without that; with it 1 in 110, and 7 of 2,608 where the last write is made again as well when it is
-/// held up.)
+/// Cut `file` to its first `stop` bytes, once what has come behind `from` is moved up behind them and nothing more has come for half a [`PAUSE`]
+/// (why half: there); or [`LONGEST`] after what came during the writes before is moved up, whatever comes. `beside` a program that appends the wait
+/// is one behind a row that was seen to come, as the next one is the furthest away then; where none is seen, it waits [`UNSEEN`]. (Of scrubs beside
+/// 1,000 rows a second on a busy disk 1 in 60 lost a row without that; with it 1 in 110, and 7 of 2,608 where the last write is made again as well
+/// when it is held up.)
 fn cut(file: &File, form: Form, mut stop: u64, mut from: u64, beside: bool) -> io::Result<()> {
     // (no longer where another program has cut it)
     if stop >= from.min(file.metadata()?.len()) {
@@ -695,7 +697,7 @@ fn cut(file: &File, form: Form, mut stop: u64, mut from: u64, beside: bool) -> i
         let pause = if beside && begun.is_none() {
             UNSEEN
         } else {
-            PAUSE
+            PAUSE / 2
         };
         let mut still = last.elapsed() > pause;
         let long = begun.unwrap_or(start).elapsed() > LONGEST;
@@ -1483,6 +1485,18 @@ pub(crate) mod tests {
                 first.elapsed() > PAUSE * 4 && std::mem::take(&mut comes)
             };
             cut_beside("cuts", "w\t1\n", true, row) == 1
+        }));
+        // Rows that come a whole pause apart, as 2,000 a second do, are cut behind one of them: half a pause on, where a whole one would meet the next.
+        assert!(once_in_ten(|| {
+            let mut came = None::<Instant>;
+            let every = move |_| {
+                let due = came.is_none_or(|came| came.elapsed() >= PAUSE);
+                if due {
+                    came = Some(Instant::now());
+                }
+                due
+            };
+            cut_beside("cuts", "w\t1\n", false, every) == 1
         }));
         // Or it was one that waits for the lock now, and none comes.
         assert!(once_in_ten(|| {

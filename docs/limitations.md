@@ -181,9 +181,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   a store of one part, or while a file is rewritten, stays (not what comes while a `clear` of a loose file reads, below). A
   row that comes in the instant between the last look at the file's size and the cut is lost, some 4 µs, longer on a busy machine: beside 1,000
   rows a second (a Python loop, on a busy disk) 61 of 12,911 scrubs of a small store lost one or a few (0.2.14: 42 of 7,983, of which
-  2,075 gave up); beside some 2,000 a second, where the next row comes just as the pause below ends, 69 of 8,061 (0.2.14: 28 of 8,061, of which 1,309
-  gave up). Beside a program that appends row after row, sixteen of them without a pause of 0.5 ms, a `scrub` gives up before it writes, exit 1;
-  where it finds a pause it goes on, and waits for another one before the cut, 0.1 s at most. So on a quiet machine it gives up beside more than some
+  2,075 gave up); beside 1,000 to 2,000 a second about one scrub in 600 of a store of 1 MB lost a row, and one in 100 of a `.gz` one (0.2.14 gave
+  up nearly every time there and lost none). Beside a program that appends row after row, sixteen of them without a pause of 0.5 ms, a `scrub` gives
+  up before it writes, exit 1; where it finds a pause it goes on, and before the cut waits until half as long has passed without a row,
+  0.1 s at most. So on a quiet machine it gives up beside more than some
   2,000 rows a second, where 0.2.14 got through a small store in 889 of 1,039 tries at 10,000 a second and lost 15 rows; on a busy one such a program
   pauses now and then (at 10,000 a second 2 of 103 gave up, 0.2.14: 75; of a store of 4 MB none of 30, 0.2.14: 29). A `clear` does not give up for
   that: a row that it takes in the end is as one that came before it. Beside a shell loop (some 100,000 rows a second)
@@ -204,7 +205,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   comes while the file is rewritten no longer counts as a try, and none of those is lost on macOS either (read, not run). Widened in 0.2.15: beside a program that
   never pauses a row can be lost where 0.2.14 gave up, and the deletion beside a `clear`: chief's decision C1640, 2026-12-27, not the
   user's words; to undo: "a scrub gives up as soon as it sees a writer without the lock". The figures of 0.2.15: chief's
-  decision C1730, 2026-12-28, not the user's words; to undo, the same words.
+  decision C1730, 2026-12-28, not the user's words; to undo, the same words. The wait and its figures: measured again on 2026-12-28.
 
 ### A `scrub` beside a program that appends in blocks can drop half a line
 - Kind: deferred
