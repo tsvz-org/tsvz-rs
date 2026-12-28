@@ -641,7 +641,7 @@ fn at_once(file: &File, new: &mut New, now: &mut Ends) -> io::Result<bool> {
 /// How long nothing may have come from a program that appends (`>>`) before the cut, which takes what comes between the last look at the length and
 /// itself, some 4 µs. Beside programs that append row after row, 2 of 1,000 pauses that had lasted so long ended in the next 5 µs, 8 of those that had
 /// lasted 0.2 ms, and 23 to 450 of those of 30 µs: that long such a program waits for our own writes. Beside 1,000 rows a second there is one behind
-/// nearly every row.
+/// nearly every row, and 21 of 20,250 scrubs lost one (with 0.2 ms 37 of 20,380; cut without a wait, as 0.2.14 does, 29 of 23,198).
 const PAUSE: Duration = Duration::from_micros(500);
 
 /// How long the cut waits for one, as other writers wait for it. (On a busy host the programs above made one every 5 ms or so.)
