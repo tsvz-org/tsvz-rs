@@ -20,6 +20,7 @@ Open work lives here and nowhere else (RULES, "Long work: the progress file"). E
 
 ### tsvz-rs 0.2.16 (after 0.2.15)
 - **A `scrub` beside a program that appends in blocks drops half a line** (a deferred entry of docs/limitations.md that comes with 0.2.15; 0.2.14 and TSVZ.py the same): keep the half line behind the new content. State: not started. From: the review of 0.2.15, 2026-12-27, not asked.
+- **Small ones from the runs of 0.2.15** (2026-12-28, not asked): a failed `scrub` on a full NFS share beside a program that appends leaves the file longer (a deferred entry); how long a `scrub` can run beside a compiled program that never pauses (a store grew from 1 MB to 800 MB meanwhile), to be timed; the test `a_long_cut_short_member_decodes_alone_in_large_steps` has a limit of 3 s on the clock, which a busy machine misses now and then in a debug build (3.1 and 3.6 s; it passed alone each time). State: not started.
 - **What could go in the rewrite in place** (some 530 lines net in 0.2.15): line 1 as a member of its own, and the step that leaves undone deletions out of the first copy, which guards a power cut alone. State: not started; to be weighed. From: the same review.
 
 ### Standing rows
