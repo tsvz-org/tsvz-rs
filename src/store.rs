@@ -1839,6 +1839,7 @@ mod tests {
             "nothing changed: the directory is not listed"
         );
         // A new name moves the timestamp: the directory is listed, the new part read.
+        parts::after_a_tick(dir.path());
         write(dir.path(), "s.tsvz.1", b"b\t2\n");
         store.refresh().unwrap();
         assert_eq!(store.len(), 2);
@@ -1856,6 +1857,7 @@ mod tests {
         let _ahead = parts::RunAhead::by(60);
         let mut store = Store::open(&p, Options::default()).unwrap();
         let listed = fs::metadata(dir.path()).unwrap().modified().unwrap();
+        parts::after_a_tick(dir.path());
         write(dir.path(), "s.tsvz.1", b"b\t2\n");
         fs::File::open(dir.path())
             .unwrap()
@@ -3404,6 +3406,7 @@ mod tests {
                         4 if name != "s.tsv" && parts_made < 3 => {
                             parts_made += 1;
                             part = dir.path().join(format!("{name}.{parts_made}"));
+                            parts::after_a_tick(dir.path()); // (else the directory's time can stay, and the part is not seen)
                             fs::write(&part, &text).unwrap();
                         }
                         5 => append(&part, &text.as_bytes()[..text.len() / 2]),

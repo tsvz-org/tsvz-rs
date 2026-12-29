@@ -490,6 +490,18 @@ pub(crate) fn fine_times(store: &Path) -> bool {
     fine
 }
 
+/// Wait until a change of `dir` gets a later time than its last one, for tests that change it twice: a kernel before 6.13 takes file times from a
+/// clock that moves on once a tick, 1 to 10 ms, so two changes within one leave the same time. Where the clock is fine, there is no wait.
+#[cfg(test)]
+pub(crate) fn after_a_tick(dir: &Path) {
+    let ctime = |m: std::fs::Metadata| (m.ctime(), m.ctime_nsec());
+    let last = ctime(std::fs::metadata(dir).unwrap());
+    // (a new file has that clock's time)
+    while ctime(tempfile::tempfile().unwrap().metadata().unwrap()) <= last {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// Whether a directory of the file system that `fs` describes gets a new change time at every name made, renamed or removed in it
 /// ([`DirTrust`]): a local kernel file system that is known to, and none else (FUSE, network, overlay, HFS+).
 #[cfg(target_os = "linux")]
@@ -1251,6 +1263,7 @@ mod tests {
         let before = asked();
         assert!(trust.stamp(&p).is_some());
         assert!(trust.stamp(&p).is_some());
+        after_a_tick(dir.path());
         fs::write(dir.path().join("s.tsvz.1"), "").unwrap();
         assert!(trust.stamp(&p).is_some());
         assert!(trust.stamp(&p).is_some());
