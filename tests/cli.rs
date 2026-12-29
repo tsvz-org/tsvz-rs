@@ -2475,6 +2475,13 @@ fn a_store_that_there_is_no_memory_to_decode_is_not_taken_for_damaged() {
 fn a_store_with_the_largest_window_is_not_taken_for_damaged() {
     // 2 GiB, as `zstd --long=31` makes it of a pipe, and 1.5, the most that `xz` takes (reserved, not used:
     // the rows are 8 bytes). The decoders refused both, and a scrub left the store without its rows.
+    // A machine where this process cannot reserve that much cannot run them (and 64 MiB over, for what the program takes beside its window).
+    let mut room = Vec::<u8>::new();
+    if room.try_reserve_exact((2 << 30) + (64 << 20)).is_err() {
+        eprintln!("skipped: not the memory for a window of 2 GiB");
+        return;
+    }
+    drop(std::hint::black_box(room));
     let rows = b"a\t1\nb\t2\n";
     // The frame's magic, no length and no checksum, the window (1 << (10 + 21)); the last block, 8 bytes as they are.
     let zst = [&b"\x28\xb5\x2f\xfd\x00\xa8\x41\0\0"[..], rows].concat();
