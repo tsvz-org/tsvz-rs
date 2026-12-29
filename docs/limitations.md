@@ -224,8 +224,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   comes while the file is rewritten no longer counts as a try, and none of those is lost on macOS either (read, not run). Widened in 0.2.15: beside a program that
   never pauses a row can be lost where 0.2.14 gave up, and the deletion beside a `clear`: chief's decision C1640, 2026-12-27, not the
   user's words; to undo: "a scrub gives up as soon as it sees a writer without the lock". Chief's C1730 (2026-12-28) decided the figures of the cut
-  as first built. The cut built anew, its figures, the file left longer and what another host appends: the main session's calls of 2026-12-28 and 2026-12-29, not the
-  user's words.
+  as first built. Widened to even rows, 4,000 to 10,000 a second: chief's decision C1814, 2026-12-29, not the user's words; to undo: "both wait for a cut that
+  knows an even stream and cuts right behind a row there". The cut built anew, its other figures, the file left longer and what another host appends: the main
+  session's calls of 2026-12-28 and 2026-12-29, not the user's words.
 
 ### One long pause can make a `scrub` wait 1 s and leave the file longer
 - Kind: deferred
