@@ -301,7 +301,7 @@ struct How<'a> {
     /// What other programs have appended since the read stays, behind the new content: this one leaves a reader in the
     /// state that the old one left it in, as for any row that is appended after a scrub. Else the part is read again.
     keep: bool,
-    /// Nothing is written beside a program that appends to the part without a pause ([`inplace::who_appends`]).
+    /// Nothing is written beside a program on another host that appends to the part and is never still ([`inplace::who_appends`]).
     yields: bool,
     /// The part's old bytes are first copied to a `.damaged-` backup ([`copy_damaged`]), just before the rewrite, once
     /// the part is the one read and holds other bytes. The backup's path is put here, for the caller to tell
@@ -318,7 +318,7 @@ struct How<'a> {
 /// Make `new` a part's bytes in place, keeping the file (§18.7, §19.8: [`inplace::over`]), under the write lock, for which
 /// other writers wait no longer than this takes: the part was read without it (but for a later try's read), and `took` tells
 /// what they have done to it since.
-/// Ok(None): it is to be read again ([`held_now`]), or a program appends to it without a pause ([`inplace::who_appends`]);
+/// Ok(None): it is to be read again ([`held_now`]), or a program on another host appends to it and is never still ([`inplace::who_appends`]);
 /// Ok(Some(false)): it already held these bytes.
 fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Option<bool>, Error> {
     let io = |e: io::Error| Error::io(path, e);

@@ -175,7 +175,7 @@ as before. Restart a running `tsvz serve` after upgrading.
 - **A `scrub` gets through beside a program that appends whole lines with `>>`,** however fast, to a store of some MB too, where 0.2.14 mostly gave up.
   A row written in the instant of the cut is lost, as before, or all that came in some milliseconds where a busy machine stops the `scrub` just there; that is
   rare ([docs/limitations.md](docs/limitations.md)). Where the program leaves no pause for the cut within 1 s, no row of a plain store is lost, and the file
-  stays longer until the next `scrub`; a compressed store is cut all the same, and can lose a row there. On Linux, on a network mount a `scrub` beside a
+  stays longer until the next `scrub`; a compressed store is cut all the same, and can lose a row there. On Linux, on NFS a `scrub` beside a
   program on another host that appends more than some 30 rows a second exits 1 and changes nothing (0.2.14 exited 1 too, but lost rows in one of three).
 - **On NFS, `>>` from another host than the one that scrubs is still not safe.** A `scrub` on Linux keeps nearly every such row now, where 0.2.14 lost some or
   tore them in every second one beside 20 rows a second; but NFS has no append of its own, and two hosts that use `>>` write over each other, whatever runs. In

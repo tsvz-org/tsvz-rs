@@ -10,8 +10,8 @@
 //!    that, what is left of a plain file goes under lines that are passed over, and stays until the next rewrite. A compressed one is cut all the same.
 //!
 //! Page by page and not in one go, as a kill ends a write between two pages, and the last page first, as a line that begins
-//! in the page before is a piece of one until that page is there: so long it goes on the line that is passed over. On a network mount a
-//! write of the mount takes the page's place ([`piece`]).
+//! in the page before is a piece of one until that page is there: so long it goes on the line that is passed over. On a share that is mounted
+//! `sync` a write of the mount takes the page's place ([`piece`]).
 //! TSVZ.py's `_writeText` does the same, and leaves the same behind.
 
 use std::borrow::Cow;
@@ -732,8 +732,8 @@ const SHORT: (Duration, u32) = (Duration::from_micros(30), 10);
 /// row comes in the cut once in 500 times at the most. By the looks where each asks a server: the cut is about as long as one of them.)
 const LONG: (Duration, u32) = (Duration::from_millis(2), 500);
 
-/// How long the cut looks for one of these: others wait for it. (Beside a program that never pauses on a local disk, and beside five rows a second on an NFS
-/// mount, it took 0.5 s at the most.)
+/// How long the cut looks for one of these: others wait for it. (Beside five rows a second on an NFS mount it took 0.5 s at the most; a program that never
+/// pauses can take all of it.)
 const LONGEST: Duration = Duration::from_secs(1);
 
 /// How long a program that appends to a file on a network mount has to be still once for a rewrite to begin. What is moved up is
@@ -763,7 +763,8 @@ impl Beside {
 /// Who appends to `file` ([`Beside`]). None where a program on another host does, sixteen rows of which are looked at, and is never still for as long as
 /// [`STILL`]: a rewrite beside it could not be cut, and would only make the file longer, each time. (Of a local disk nothing is asked: a moment is
 /// enough there, and each program has one, as the disk or other programs hold it up.) To be asked before the file is read and written: such a program
-/// waits for that, too, and what is seen without the server is of this host then.
+/// waits for that, too, and what is seen without the server is of this host then (but on SMB, where that
+/// look asks the server too, and another host's program is taken for one of this host).
 pub(crate) fn who_appends(mut file: &File) -> io::Result<Option<Beside>> {
     if !parts::served(file) {
         return Ok(Some(Beside::Nobody));
@@ -797,7 +798,8 @@ pub(crate) fn who_appends(mut file: &File) -> io::Result<Option<Beside>> {
 /// Wait for an append at work, which a busy disk can hold up for milliseconds: a byte of `file` is written as it is, which that ends before. (A write of
 /// nothing would not do: XFS returns from it before it takes its lock. The byte is only read where a server keeps the file (`there`): a read waits for
 /// the append too in an NFS client from Linux 4.8 on, and a write can take milliseconds there, and goes over what another host has appended to the same
-/// page.)
+/// page. ZFS locks the bytes that a write changes, not the file: in a file of more than one record this write does not wait for an append there (by the
+/// source of OpenZFS, not run).)
 fn settle(file: &File, there: bool) {
     meanwhile("settles");
     let byte = bytes_at(file, 0, 1);
@@ -842,7 +844,8 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         // (before the look: a stall of this process is no pause)
         let now = Instant::now();
         // (past `LONGEST` a compressed one is cut at the next look, or right behind what that finds: waited for as ever, so as not to cut a member
-        // that is at work in two)
+        // that is at work in two. One that begins between that wait and the look can be cut in two all the same: a read says that it is cut short, and its
+        // row is lost)
         let late = form.codec.is_some() && start.elapsed() > LONGEST;
         // (and no longer than others may wait, where a look asks a slow server)
         let ends = late || now - moved >= still.0 && (looks >= still.1 || now - moved >= LONGEST);
@@ -919,7 +922,7 @@ fn pass_over(file: &File, form: Form, stop: u64, left: usize, came: u64) -> io::
     };
     let line = end + 1 - piece.len() as u64;
     // It goes to its new place first, and stays where it was until the filler goes over that: a loose file's last line without an end is a row. A line
-    // of `left` bytes or more stands in both places at once, and a kill can leave neither whole.
+    // of `left` bytes or more cannot stand in both places at once, and a kill can leave neither whole.
     fill(file, line + left as u64 - 1, &piece)?;
     let mut text = vec![b'\n'; left];
     // (lines of a page, as a reader holds one whole, from the first on: what follows goes on the last one that is there)
@@ -2281,7 +2284,7 @@ pub(crate) mod tests {
                         assert!(lines.clone().all(|line| line.len() <= PAGE), "{what}");
                     }
                     kills(&begun, &made, &mut |state| {
-                        // (a line of `left` bytes or more stands in both places at once)
+                        // (a line of `left` bytes or more cannot stand in both places at once)
                         if piece.len() < left {
                             let there = state.windows(piece.len().max(1)).any(|w| w == piece);
                             assert!(there || piece.is_empty(), "{what}: the line is gone");

@@ -181,8 +181,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   a store of one part, or while a file is rewritten, stays (not what comes while a `clear` of a loose file reads, below). A
   row that comes in the instant between the last look at the end of the file and the cut is lost, some 1 µs on a local disk (or, without room for a
   copy, between that look and the write of a longer content); a busy machine can stop the `scrub` just there for some milliseconds, and all that
-  comes then is lost (379 rows in two scrubs beside 10,000 a second). The cut comes right behind a row, as the next one is the furthest away then: of
-  2,400 scrubs of a store of 1 MB beside 1,000 to 4,000 rows a second at an even pace one lost a row, of 500 with rows in twos or at random gaps
+  comes then is lost (3,312 rows in four scrubs beside a program without a pause). The cut comes right behind a row, as the next one is the furthest away
+  then: of 2,400 scrubs of a store of 1 MB beside 1,000 to 4,000 rows a second at an even pace one lost a row, of 500 with rows in twos or at random gaps
   (1,000 and 2,000 a second) three, of 900 beside 10,000 a second one (at even paces 0.2.14 gave up 96 times in 100 up to 4,000 and lost a row in 4 of
   2,700 up to 10,000), of 600 of 1 MB or 8 KB beside a program without a pause seven (0.2.14 gave up in 156 of 200 there and lost none); of 2,700 of
   a store of 8 KB beside 100 to 10,000 rows a second two (0.2.14: two, and it gave up in 1,755). As it is now, with
@@ -234,16 +234,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   deleted row again, an older value or a changed cell, and a power cut in a compressed part can lose a row. TSVZ.py since 5.31 does the same.
   And where more than 4 KiB of rows come from a program that takes no lock (`>>`) in the moment before the new content is first written, some 0.1 ms, a key that they
   set reads as before until the rewrite is done, and for good after a kill. On a share that is mounted `sync` a kill within one write can leave a line made of
-  the pieces of two, or a long row cut short (0.2.14 left such a line in 6 of 6 kills there). A kill on a share can also leave zero bytes in a plain store (3 of 85
-  kills): reads warn of them until the next `scrub`; under `#_on_corruption_# stop` they end there, and a row written then is not shown and that
-  `scrub` drops it: `scrub` before writing again.
+  the pieces of two, or a long row cut short (on a stand-in share with 1 MiB writes: 6 of 24 kills of a `delete`; 0.2.14 6 of 6). A kill on a share can also
+  leave zero bytes in a plain store (3 of 85 kills): reads warn of them until the next `scrub`; under `#_on_corruption_# stop` they end there, and a row written
+  then is not shown and that `scrub` drops it: `scrub` before writing again.
 - The way out: `scrub` again, and look at the rows that were written around that time.
 - Why: a kill ends a write between two pages (on a share that is mounted `sync` one write holds up to 1 MiB of them, and can be ended within it), and a disk
   that loses its power may keep any of the pages that were not synced.
 - Revisit when: somebody meets it.
 - Approved: chief's decision C1640, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "look for a rewrite that leaves none of these".
   The sentence on more than 4 KiB of rows: chief's decision C1730, 2026-12-28, not the user's words. The sentence on zero bytes on a share: the main session's
-  call of 2026-12-28, not the user's words.
+  call of 2026-12-28, not the user's words. The sentence on a line of two on a share: the main session's call, not the user's words.
 
 ### After a killed `scrub` a large store can be slow to read for TSVZ.py until the next one
 - Kind: deferred
@@ -297,7 +297,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   `scrub`, or a `delete` or `pop` in a file of one column, can exit 1 with `the part can be damaged`: the file is longer by up to twice its length and some
   20 KiB, the job of a `pop` is out of it though it was not given (the message names it), and it can hold a line that nobody wrote: pieces of two lines with a
   long run of `#` between them. Every other row is in it. On NFS with the server on btrfs, room 1.3, 1.8 and 2.5 times, mounted `sync` and `async`: of 60 `pop`s
-  19 took the job out though they exited 1 and 17 left such a line; of 60 `scrub`s 18 left one, and none lost a row (0.2.14: 5 and 3 of 60 `pop`s; 37 of
+  19 took the job out though they exited 1 and 17 left such a line; of 60 `scrub`s at least 18 left one, and none lost a row (0.2.14: 5 and 3 of 60 `pop`s; 37 of
   60 `scrub`s, 34 of them with rows wrong). bcachefs and a Mac are asked for the room once too: bcachefs was not run; on APFS with room for 1.2 to 3
   times the store nothing was damaged.
 - The way out: make room, put back the job that the message names, delete such a line by hand before the next `pop`, then `scrub`: a `scrub` keeps the line.
@@ -335,9 +335,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: on btrfs, ZFS and bcachefs, on a network mount (NFS, SMB, Lustre, GPFS, BeeGFS, Ceph, AFS, OrangeFS, WekaFS, PanFS, 9p, virtiofs, sshfs,
   GlusterFS) and on a Mac, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column exits 1 on a full disk or over a quota (`No space left on device` or
-  `Disk quota exceeded`) and changes nothing, unless all that changes lies in the file's last 4 KiB; on btrfs and ZFS also with room for one copy of the new
-  content and not for two. Two copies' room on btrfs and ZFS is not part of the pick: the main session's call of 2026-12-28, not the user's words; to undo:
-  "once on btrfs and ZFS too". 0.2.14 refused a `scrub` there, not the others. On NFS the last block, of the mount's write size (often 1 MiB), does not count: a small store is refused
+  `Disk quota exceeded`) and changes nothing, unless all that changes lies in the file's last 4 KiB (0.2.14 refused a `scrub` there, not the others); on btrfs
+  and ZFS also with room for one copy of the new content and not for two. Two copies' room on btrfs and ZFS is not part of the pick: the main session's call
+  of 2026-12-28, not the user's words; to undo: "once on btrfs and ZFS too". On NFS the last block, of the mount's write size (often 1 MiB), does not count: a small store is refused
   with less than that free. That sentence is not part of the pick: chief's decision C1768, 2026-12-28, not the user's words; to undo: "the trial with a file decides
   on NFS". The room is tried with a file beside the store, which goes again. On mergerfs the file system counts that it keeps the file on, and in
   a container's own layer (overlay, or rootless podman's fuse-overlayfs) on btrfs it is refused as well. In one
