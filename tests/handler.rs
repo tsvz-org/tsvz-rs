@@ -1855,19 +1855,18 @@ fn a_rewrite_on_a_share_is_refused_before_it_touches_a_file_that_may_not_grow() 
             refused += usize::from(same);
         }
         assert!((10..78).contains(&refused), "{args:?}: {refused}");
-        // An asynchronous mount tells it at the sync, and some servers as the file is made.
+        // An asynchronous mount tells it at the sync.
         let quota = libc::EDQUOT.to_string();
-        for vars in [
-            &[("SHIM_BAD", "1"), ("SHIM_ERRNO", &quota)][..],
-            &[("SHIM_SHUT", &quota)],
-        ] {
-            let (what, same, _) = run(vars);
-            assert!(same && what.contains("Disk quota exceeded"), "{what}");
+        let (what, same, _) = run(&[("SHIM_BAD", "1"), ("SHIM_ERRNO", &quota)]);
+        assert!(same && what.contains("Disk quota exceeded"), "{what}");
+        // In a folder that takes no file, and where the trial's file cannot be made for another reason (a quota of files, a union below
+        // its `minfreespace`: the rewrite has room), the figure decides.
+        for why in [libc::EACCES, libc::EDQUOT, libc::ENOSPC] {
+            let why = why.to_string();
+            let shut = ("SHIM_SHUT", &*why);
+            assert!(!run(&[shut]).1);
+            assert!(run(&[shut, ("SHIM_ROOT", "0")]).1);
         }
-        // In a folder that takes no file the figure decides.
-        let shut = ("SHIM_SHUT", &*libc::EACCES.to_string());
-        assert!(!run(&[shut]).1);
-        assert!(run(&[shut, ("SHIM_ROOT", "0")]).1);
         // Where an open file cannot be removed it goes later.
         assert!(!run(&[("SHIM_BUSY", "1")]).1);
         // A kill as the trial is written.

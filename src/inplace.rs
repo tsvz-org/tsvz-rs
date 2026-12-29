@@ -884,33 +884,32 @@ fn room(file: &File, path: &Path, end: u64, data: &[&[u8]]) -> io::Result<()> {
 
 /// Whether `data` has room, tried in a file beside `file`, which goes again: the figure of a network share knows no user's quota, and counts
 /// what the server's disk keeps back for root; and NFS has a refused write in the file's length, which does not say how far it got. None where
-/// that cannot be told: no file can be made there, or it is on another file system (a file that is mounted alone).
+/// that cannot be told: no file can be made there (as with a used-up quota on the number of files, or a union below its `minfreespace`, where the
+/// rewrite has room), or it is on another file system (a file that is mounted alone).
 fn trial(file: &File, path: &Path, data: &[&[u8]]) -> Option<io::Result<()>> {
     // (where a link leads, the file grows; and no part has such a name)
     let beside = path.canonicalize().ok()?;
     let beside = beside.with_file_name(format!(".tsvz-room-{}", parts::now_ns()));
     let mut new = File::options();
-    let tried = new.write(true).create_new(true).mode(0o600).open(&beside);
-    let tried = tried.and_then(|mut new| {
-        // (at once: a kill leaves nothing then)
-        let gone = std::fs::remove_file(&beside);
-        let written = (|| {
-            let (here, there) = (new.metadata()?, file.metadata()?);
-            if here.dev() != there.dev() {
-                return Err(io::ErrorKind::CrossesDevices.into());
-            }
-            match_owner(&new, &there); // (whose quota it counts for)
-            data.iter().try_for_each(|d| new.write_all(d))?;
-            sync(&new, File::sync_all)
-        })();
-        // The room is back as this is answered; an NFS client has a removed file go only some time after its close.
-        let _ = new.set_len(0);
-        drop(new);
-        if gone.is_err() {
-            let _ = std::fs::remove_file(&beside); // (some SMB servers remove no open file)
+    let new = new.write(true).create_new(true).mode(0o600);
+    let mut new = new.open(&beside).ok()?;
+    // (at once: a kill leaves nothing then)
+    let gone = std::fs::remove_file(&beside);
+    let tried = (|| {
+        let (here, there) = (new.metadata()?, file.metadata()?);
+        if here.dev() != there.dev() {
+            return Err(io::ErrorKind::CrossesDevices.into());
         }
-        written
-    });
+        match_owner(&new, &there); // (whose quota it counts for)
+        data.iter().try_for_each(|d| new.write_all(d))?;
+        sync(&new, File::sync_all)
+    })();
+    // The room is back as this is answered; an NFS client has a removed file go only some time after its close.
+    let _ = new.set_len(0);
+    drop(new);
+    if gone.is_err() {
+        let _ = std::fs::remove_file(&beside); // (some SMB servers remove no open file)
+    }
     match tried {
         Err(e) if !no_room(&e) => None,
         tried => Some(tried),
