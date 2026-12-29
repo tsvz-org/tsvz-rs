@@ -324,20 +324,21 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A rewrite on a share whose server writes each block anew can fail after its copy is there
 - Kind: known limitation
 - What the operator sees: on a network mount whose server writes each block anew (btrfs, ZFS), with room for the new content once to three times, a
-  `scrub`, or a `delete` or `pop` in a file of one column, can exit 1 with `the part can be damaged`: the file is longer by up to twice its length and some
-  20 KiB, the job of a `pop` is out of it though it was not given (the message names it), and it can hold a line that nobody wrote: pieces of two lines, on a
-  share that is mounted `sync` with a long run of `#` between them; else it looks like any other line, so a later `pop` can give a job that nobody queued.
-  Every other row is in it. On NFS with the server on btrfs, room 1.3, 1.8 and 2.5 times: of 60 `pop`s on an `async` mount 20 took the job out though they
-  exited 1 and 25 left such a line, on a `sync` one 8 and 3; of 120 `scrub`s 16 left one in the file, none lost a row (0.2.14: 5 and 5 of 120 `pop`s, and rows
-  lost or changed by 69 of 120 `scrub`s). Of these 120 `pop`s 12 went through (0.2.14: 115), and 51 were refused with the file as it was.
-  bcachefs and a Mac are asked for the room once too: bcachefs was not run; on APFS with room for 1.2 to 3
-  times the store nothing was damaged.
-- The way out: make room, put back the job that the message names, delete such a line by hand before the next `pop`, then `scrub`: a `scrub` keeps the line.
-- Why: a client cannot tell which servers write so, and to ask for room twice would refuse what goes through on the others.
+  `scrub` or a `clear` can exit 1 with `the part can be damaged`: the file is longer by up to twice its length and some 20 KiB, and it can hold a line
+  that nobody wrote: pieces of two lines, on a share that is mounted `sync` with a long run of `#` between them; else it looks like any other line, so in
+  a job list a later `pop` can give a job that nobody queued. Every other row is in it. On NFS with the server on btrfs, room 1.3, 1.8 and 2.5 times, of
+  120 `scrub`s 16 left such a line, and none lost a row (0.2.14: rows lost or changed by 69 of 120).
+  A `delete` or a `pop` in a file of one column, a job list, asks there for room for the content twice, as on btrfs and ZFS: without it the command
+  exits 1 (`No space left on device` or `Disk quota exceeded`) and changes nothing, unless all that changes lies in the file's last 4 KiB, which goes over
+  the old content without asking.
+  bcachefs and a Mac are asked for the room once: bcachefs was not run; on APFS with room for 1.2 to 3 times the store nothing was damaged.
+- The way out: make room, delete such a line by hand before the next `pop`, then `scrub`: a `scrub` keeps the line.
+- Why: a client cannot tell which servers write so, and to ask for room twice would refuse what goes through on the others. A made-up line in a job list
+  is worse than a refusal: it is a job that a later `pop` hands out and a program runs.
 - Revisit when: somebody loses a job so, or 0.2.16's synced filler ends the made-up lines.
 - Approved: the user, 2026-12-28: "Once on a share": "One text's room is enough on a share, as in 5.34; the damage on a btrfs or ZFS server (a job taken out
-  though the command failed, made-up lines) is written down as a known limitation." Not the option that was recommended. What is said of bcachefs and a Mac:
-  the main session's call, not the user's words.
+  though the command failed, made-up lines) is written down as a known limitation." Not the option that was recommended. That a `delete` or a `pop` of a
+  job list asks for room twice: (QT79, to be answered). What is said of bcachefs and a Mac: the main session's call, not the user's words.
 
 ### Without room for the new content twice, a kill can leave a store of one part half written
 - Kind: known limitation
@@ -368,7 +369,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: on btrfs, ZFS and bcachefs, on a network mount (NFS, SMB, Lustre, GPFS, BeeGFS, Ceph, AFS, OrangeFS, WekaFS, PanFS, 9p, virtiofs, sshfs,
   GlusterFS) and on a Mac, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column exits 1 on a full disk or over a quota (`No space left on device` or
   `Disk quota exceeded`) and changes nothing, unless all that changes lies in the file's last 4 KiB (0.2.14 refused a `scrub` there, not the others); on btrfs
-  and ZFS also with room for one copy of the new content and not for two. Two copies' room on btrfs and ZFS is not part of the pick: the main session's call
+  and ZFS also with room for one copy of the new content and not for two, and on a network mount so a `delete` or `pop` in a file of one column
+  (QT79, to be answered). Two copies' room on btrfs and ZFS is not part of the pick: the main session's call
   of 2026-12-28, not the user's words; to undo: "once on btrfs and ZFS too". On NFS the last block, of the mount's write size (often 1 MiB), does not count: a small store is refused
   with less than that free. That sentence is not part of the pick: chief's decision C1768, 2026-12-28, not the user's words; to undo: "the trial with a file decides
   on NFS". The room is tried with a file beside the store, which goes again. On mergerfs the file system counts that it keeps the file on, and in

@@ -1087,7 +1087,8 @@ fn synced(file: &File) -> io::Result<()> {
 /// there is. What other programs write there just then fails, and one past a limit on the file's size can end this one. The file system's own
 /// figure says it; where that has room and a write that fails may not be undone (not [`parts::overwrites`]), a [`trial`] too, for what no figure
 /// shows. (The figure first: a trial that has to fail takes the last room there is from the others.) A write over what the file holds can
-/// take new room too: where [`parts::asks_twice`], `again`, what goes over it, is asked for as well.
+/// take new room too: where [`parts::asks_twice`], and for a `job_list` where a server keeps the file ([`parts::served`]), `again`, what goes over it,
+/// is asked for as well.
 fn room(
     file: &File,
     path: &Path,

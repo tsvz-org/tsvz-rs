@@ -577,7 +577,8 @@ pub(crate) fn served(file: &std::fs::File) -> bool {
 
 /// Whether a rewrite asks for room for what goes over the old content of `file` too, beside the copy's: on btrfs and ZFS, and in an overlay on
 /// btrfs, where one that asked for the copy's alone failed half way, could not put the old content back and could take a job out of its list. Not
-/// where a server keeps the file, though it may write so: a client cannot tell, and to ask for both would refuse what goes through on the others.
+/// where a server keeps the file, though it may write so: a client cannot tell which does, and to ask for both would refuse what goes through on the
+/// others. A `delete` or a `pop` from a job list asks for both there all the same ([`crate::inplace`]): a line that it leaves made of two is a job.
 /// TSVZ.py has the same rule (`_ROOM_TWICE`): change both.
 #[cfg(target_os = "linux")]
 pub(crate) fn asks_twice(file: &std::fs::File) -> bool {

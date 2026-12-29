@@ -170,12 +170,12 @@ as before. Restart a running `tsvz serve` after upgrading.
   it pieced together from two. One of several parts is left as it was, exit 1, as is one whose content gets longer where the disk has not the blocks
   that it adds and one more; and so, on a full disk or over a quota, is any store on btrfs, ZFS, bcachefs, a network mount (NFS, SMB, Lustre, GPFS, sshfs and others)
   or a Mac (on NFS already with less than one write block, often 1 MiB, free) ([docs/limitations.md](docs/limitations.md)). On btrfs and ZFS it needs that
-  room twice, for the copy and for the content once more. On all of these the room is tried first, with a file beside the store
+  room twice, for the copy and for the content once more, and so does a `delete` or a `pop` in a file of one column, a job list, on a network mount: without
+  it the command exits 1 and the job stays in the list. On all of these the room is tried first, with a file beside the store
   (`.tsvz-room-<number>`) that goes again before the store changes. A kill can leave it, with rows in it: the next rewrite of the same file removes it, or
   you do; once another file has been moved into the store's place (`mv`), remove it by hand (the number in its name is that of the file that was there).
-  A write that fails before the cut is undone; on a share whose server writes each block anew (btrfs, ZFS), and nearly full, a rewrite can still fail half
-  way, and can then take the job of a `pop` or leave a line that nobody wrote: with room for 1.3 to 2.5 times a job list 108 of 120 `pop`s failed there
-  (0.2.14: 5), 57 of them half way. Keep room for three times the store on such a share.
+  A write that fails before the cut is undone; on a share whose server writes each block anew (btrfs, ZFS), and nearly full, a `scrub` or a `clear` can
+  still fail half way, and leave a line that nobody wrote. Keep room for three times the store on such a share.
 - **A `scrub` gets through beside a program that appends whole lines with `>>`,** however fast, to a store of some MB too, where 0.2.14 mostly gave up.
   What comes in the instant of the cut is lost, with exit 0 and no message: beside scripts and loggers that is rare, as before (5 of 7,500 `scrub`s). Beside
   thousands of rows a second, where 0.2.14 gave up and lost none, it is not: 41 of 600 beside 10,000 a second ([docs/limitations.md](docs/limitations.md)).
@@ -190,8 +190,8 @@ as before. Restart a running `tsvz serve` after upgrading.
   key too: 0.2.14 deleted that one.
 - A `scrub` takes up to a sixth longer (100 MB: 2.0 s for 1.9; a `.tsv` 1.8 for 1.6), and no more memory where rows are short. Other writers
   wait longer for it (0.80 s for 0.53; a `.tsv` 0.41 s for 0.12). Where the room is tried first, the new content is
-  written once more, on btrfs and ZFS twice (100 MB on a local disk of a busy machine: 0.1 to 1 s more, by how busy the disk is; on a share, what the network
-  takes for it). A `pop` from a file of one column
+  written once more, on btrfs and ZFS twice, as for a job list on a share (100 MB on a local disk of a busy machine: 0.1 to 1 s more, by how busy the disk
+  is; on a share, what the network takes for it). A `pop` from a file of one column
   syncs two or three times, not once, and once more where the room is tried: keep a queue in two columns. Reading a compressed store of many one-row appends takes about a tenth longer, until it is scrubbed.
 - For scripts: `verify -q` names the checksum lines that it does not check (`md5`, `sha1`, `sha512`) on stderr, so cron mails it;
   the exit code stays 0. `setdefault STORE ' ' v` on a `.tsvz`, `.csvz`, `.nsvz` or `.psvz` store that strips blanks (the default) exits 3 and writes nothing: it
