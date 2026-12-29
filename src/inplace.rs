@@ -885,7 +885,8 @@ fn room(file: &File, path: &Path, end: u64, data: &[&[u8]]) -> io::Result<()> {
 /// Whether `data` has room, tried in a file beside `file`, which goes again: the figure of a network share knows no user's quota, and counts
 /// what the server's disk keeps back for root; and NFS has a refused write in the file's length, which does not say how far it got. None where
 /// that cannot be told: no file can be made there (as with a used-up quota on the number of files, or a union below its `minfreespace`, where the
-/// rewrite has room), or it is on another file system (a file that is mounted alone).
+/// rewrite has room); or that file would not be this store's: on another file system (a file that is mounted alone), or of another owner or group,
+/// who would pay for it (another user's store, or root that the server takes for nobody).
 fn trial(file: &File, path: &Path, data: &[&[u8]]) -> Option<io::Result<()>> {
     // (where a link leads, the file grows; and no part has such a name)
     let beside = path.canonicalize().ok()?;
@@ -896,11 +897,12 @@ fn trial(file: &File, path: &Path, data: &[&[u8]]) -> Option<io::Result<()>> {
     // (at once: a kill leaves nothing then)
     let gone = std::fs::remove_file(&beside);
     let tried = (|| {
-        let (here, there) = (new.metadata()?, file.metadata()?);
-        if here.dev() != there.dev() {
-            return Err(io::ErrorKind::CrossesDevices.into());
+        let there = file.metadata()?;
+        match_owner(&new, &there); // (whose quota it counts for; only root may give a file away)
+        let here = new.metadata()?;
+        if (here.dev(), here.uid(), here.gid()) != (there.dev(), there.uid(), there.gid()) {
+            return Err(io::ErrorKind::Unsupported.into()); // (which says nothing of the room)
         }
-        match_owner(&new, &there); // (whose quota it counts for)
         data.iter().try_for_each(|d| new.write_all(d))?;
         sync(&new, File::sync_all)
     })();

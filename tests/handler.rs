@@ -1467,7 +1467,9 @@ fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
 /// piece goes in then. With `SHIM_ROOT` only the blocks are free that are kept back for root, which the command runs as where that is 1.
 /// `SHIM_QUOTA` bytes may be added, which no figure says; as on NFS a refused write behind the store is in it by a part. What a file took is back once
 /// it is cut to nothing. As the trial beside the store has its first bytes, `SHIM_THEN` is run; making it fails with `SHIM_SHUT`, removing it while it is
-/// open where `SHIM_BUSY` is set, and its new owner is told by a file at `SHIM_OWNED`.
+/// open where `SHIM_BUSY` is set, and its new owner is told by a file at `SHIM_OWNED`. With `SHIM_ANOTHERS` the store is another's: the trial, a
+/// file without a name, has another user (0) or group (1) than the store, and `SHIM_QUOTA` is the one of whoever runs the command, which the appends
+/// to the store do not count for.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const BAD_WRITE: &str = r#"#define _GNU_SOURCE
 #include <dlfcn.h>
@@ -1500,7 +1502,7 @@ ssize_t writev(int fd, const struct iovec *v, int c) {
 	}
 	size_t n = 0;
 	for (int i = 0; i < c; i++) n += v[i].iov_len;
-	if (over_quota(n)) { real(fd, v, 1); errno = EDQUOT; return -1; }
+	if (set("SHIM_ANOTHERS") < 0 && over_quota(n)) { real(fd, v, 1); errno = EDQUOT; return -1; }
 	return bad() ? -1 : real(fd, v, c);
 }
 ssize_t write(int fd, const void *b, size_t n) {
@@ -1527,6 +1529,15 @@ int unlink(const char *p) {
 	static int n;
 	if (set("SHIM_BUSY") > 0 && !n++) { errno = EBUSY; return -1; }
 	return real(p);
+}
+// (struct statx by its fields' places, so that an old libc's headers do: the count of names is s[4], the user s[5], the group s[6])
+int statx(int dir, const char *p, int flags, unsigned mask, unsigned *s) {
+	int (*real)(int, const char *, int, unsigned, unsigned *) = dlsym(RTLD_NEXT, "statx");
+	if (!real) { errno = ENOSYS; return -1; }
+	int answer = real(dir, p, flags, mask, s);
+	long who = set("SHIM_ANOTHERS");
+	if (!answer && who >= 0 && !s[4]) s[5 + who]++;
+	return answer;
 }
 int fchown(int fd, uid_t u, gid_t g) {
 	int (*real)(int, uid_t, gid_t) = dlsym(RTLD_NEXT, "fchown");
@@ -1869,6 +1880,11 @@ fn a_rewrite_on_a_share_is_refused_before_it_touches_a_file_that_may_not_grow() 
         }
         // The figure is asked first: where that has no room, nothing is tried. (`run` sees a file that the trial's first bytes made.)
         assert!(run(&[("SHIM_ROOT", "0"), ("SHIM_THEN", "touch tried")]).1);
+        // A store of another's, to whose user or group the trial's file cannot be given: what the caller's quota has room for says nothing
+        // of the owner's.
+        for who in ["0", "1"] {
+            assert!(!run(&[("SHIM_ANOTHERS", who), ("SHIM_QUOTA", "0")]).1);
+        }
         // Where an open file cannot be removed it goes later.
         assert!(!run(&[("SHIM_BUSY", "1")]).1);
         // A kill as the trial is written.
