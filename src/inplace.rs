@@ -377,8 +377,7 @@ impl First {
 /// Where there is no room for the content twice it goes over the old one at once, and a kill can leave the part half written;
 /// but not where `alone` is false, as the rows of a part of several would hide those before it then, nor where the file system writes
 /// each block anew (not [`parts::overwrites`]): on a full btrfs that stops half way, and the old content does not go back either. Those
-/// are errors, and so is a new content that is longer than the old one, which frees no room: its end would go in behind the old end
-/// first, from the middle of a row on, and a kill there would leave a row that nobody wrote.
+/// are errors, and so is a new content that needs a page more than the file has, which frees no room.
 pub(crate) fn over(
     file: &File,
     path: &Path,
@@ -413,7 +412,7 @@ pub(crate) fn over(
         // (what changes is in one page: it goes in whole; zero bytes behind a member are damage but to gzip)
         let whole = page && matches!(form.codec, None | Some(Codec::Gzip));
         cuts = match whole {
-            true => at_once(file, &new, &mut now),
+            true => at_once(file, &mut new, &mut now),
             false => twice(file, path, old, &mut new, same, &mut now),
         };
         if let Err(e) = &cuts {
@@ -422,10 +421,10 @@ pub(crate) fn over(
             let limited = e.raw_os_error() == Some(libc::EFBIG);
             let fits =
                 || parts::overwrites(file) || limited && room(file, path, 0, &[&new.bytes]).is_ok();
-            // (what stands there has the rows that came since the read, as the new content has)
-            let longer = new.bytes.len() as u64 > now.stays;
+            // (what stands there has the rows that came since the read, as the new content has; its last page has room to its end)
+            let longer = new.bytes.len() as u64 > now.stays.next_multiple_of(PAGE as u64);
             if !whole && alone && !longer && !*touched && no_room(e) && fits() {
-                cuts = at_once(file, &new, &mut now);
+                cuts = at_once(file, &mut new, &mut now);
                 *touched = cuts.is_err() && !now.back(file, form);
             }
         }
@@ -631,22 +630,36 @@ fn lay(file: &File, form: Form, text: &[u8], at: usize) -> io::Result<()> {
     fill(file, at as u64, &text[at..])
 }
 
-/// [`over`] without a copy, and without the cut, for a content that is not longer than what stands there: in one write, with blanks
+/// [`over`] without a copy, and without the cut: in one write from the front on, so that a kill leaves no piece of a row behind the old end, with blanks
 /// in the place of what the old content is longer (as far as a limit on the file's size lets this process write: others can have made
-/// it longer).
-fn at_once(file: &File, new: &New, now: &mut Ends) -> io::Result<bool> {
-    let (at, stop, until, limit) = (
+/// it longer). Where it is longer, what has come since is looked for last and goes behind it: only a row that comes between that look and the write is
+/// lost.
+fn at_once(file: &File, new: &mut New, now: &mut Ends) -> io::Result<bool> {
+    let (at, limit) = (
         now.at as usize,
-        new.bytes.len(),
-        now.end as usize,
         usize::try_from(limit()).unwrap_or(usize::MAX),
     );
-    if stop > limit {
-        return Err(io::Error::from_raw_os_error(libc::EFBIG));
-    }
     now.keep(file)?;
     let mut text = new.bytes[at..].to_vec();
-    text.resize(until.min(limit) - at, new.form.blank());
+    meanwhile("kept");
+    if new.bytes.len() as u64 > now.end {
+        // (its end goes over what has come there since: that is behind it then)
+        let came = behind(file, now.end)?;
+        text.extend_from_slice(&came);
+        new.bytes.extend_from_slice(&came);
+        if let Some(old) = &mut now.old {
+            old.extend_from_slice(&came);
+        }
+        now.end += came.len() as u64;
+        now.stays = now.end;
+    }
+    let (stop, until) = (new.bytes.len(), now.end as usize);
+    if stop > limit {
+        now.old = None; // (nothing is written)
+        return Err(io::Error::from_raw_os_error(libc::EFBIG));
+    }
+    now.end = now.end.max(stop as u64);
+    text.resize(until.min(limit).max(stop) - at, new.form.blank());
     write_at(file, &text, now.at)?;
     synced(file)?;
     Ok(true)
@@ -1345,6 +1358,30 @@ pub(crate) mod tests {
             let read = read(&killed, &killed, &state);
             assert!(!came || read["last"] == ["12"], "{:?}", read["last"]);
         });
+    }
+
+    #[test]
+    fn a_row_appended_before_a_longer_content_goes_over_the_old_one_at_once_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        std::fs::write(&p, "a\t1\nb\t3\n").unwrap();
+        let mut new = strict("s.tsvz", "a\t2\nc\t4\n");
+        let mut now = Ends {
+            at: 0,
+            stays: 4,
+            end: 4,
+            old: None,
+        };
+        // (one row came since the read, and one comes once the old content is kept: the write is still to come)
+        let other = p.clone();
+        crate::write::another_program(move |at| {
+            if at == "kept" {
+                appends(&other, b"d\t5\n");
+            }
+        });
+        at_once(&opened(&p), &mut new, &mut now).unwrap();
+        crate::write::another_program(|_| ());
+        assert_eq!(std::fs::read(&p).unwrap(), b"a\t2\nc\t4\nb\t3\nd\t5\n");
     }
 
     #[test]

@@ -2260,7 +2260,7 @@ fn a_scrub_without_room_for_a_second_copy_writes_over_no_part_of_several() {
 fn a_scrub_past_a_limit_on_the_file_s_size_is_made_without_a_second_copy() {
     // As on a full disk: `ulimit -f` leaves room for the new content, but not for it twice. The file can be longer than the limit, which
     // other programs need not have. Where there is no room for the content either, the file stays as it was: 14 bytes are
-    // the line that a scrub begins a store with. Where it only gets longer by that line, it stays too: that frees no room.
+    // the line that a scrub begins a store with.
     let rows = |n: usize, v: &str| (0..n).map(|i| format!("k{i}\t{v}\n")).collect::<String>();
     let version = "#_version_#\t1\n".to_string();
     let (old, once) = (rows(900, "old"), rows(900, "new"));
@@ -2273,7 +2273,7 @@ fn a_scrub_past_a_limit_on_the_file_s_size_is_made_without_a_second_copy() {
         (old.clone() + &once, &once, old.len() + once.len(), true),
         (old.clone() + &once, &once, once.len() + 14, true),
         (old.clone() + &once, &once, once.len() + 13, false),
-        (once.clone(), &once, once.len() + 14, false),
+        (once.clone(), &once, once.len() + 14, true),
         (once.clone(), &once, once.len() + 13, false),
         (grown.clone(), &grown_to, grown_to.len() + 14, true),
         (grown.clone(), &grown_to, grown_to.len() + 13, false),

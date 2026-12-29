@@ -279,8 +279,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: deferred
 - What the operator sees: on btrfs, ZFS, bcachefs, a Mac or a share whose server writes so, with room for the new content once but not for two or three times, a
   `scrub`, or a `delete` or `pop` in a file of one column, can exit 1 with `the part can be damaged`: the file is up to twice as long, and every row is in it but the job
-  of a `pop`, which the message names. A job list can then also hold one line that nobody wrote: pieces of two jobs' lines with a long run of `#` between them.
-- The way out: make room, then `scrub`; in a job list, delete such a line by hand before the next `pop`: a `scrub` keeps it.
+  of a `pop`, which the message names. Where a write stops within a 4 KiB page (seen with a stand-in alone) the file can also hold one line that nobody wrote:
+  pieces of two lines with a long run of `#` between them.
+- The way out: make room, then `scrub`; delete such a line by hand (in a job list before the next `pop`): a `scrub` keeps it.
 - Why: the copy takes the room once, and writing over the old content needs it again there, as does putting it back.
 - Revisit when: 0.2.16, once it was run on a real btrfs.
 - Noted: 2026-12-28.
@@ -288,9 +289,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### Without room for the new content twice, a kill can leave a store of one part half written
 - Kind: known limitation
 - What the operator sees: on a full disk, over a quota or under `ulimit -f`, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column writes
-  over the old content at once (a rewrite that would make the file longer is refused there, exit 1), but for the file systems of the entry
+  over the old content at once (a rewrite that needs a 4 KiB block more than the file has is refused there, exit 1), but for the file systems of the entry
   "On btrfs, ZFS, a Mac ..." below, and under `ulimit -f` on those too;
-  killed there, or cut by a power failure, it leaves the file half written: rows are missing or old. A write that fails before the cut is undone;
+  killed there, or cut by a power failure, it leaves the file half written: rows are missing or old, and a line can be pieced together from two (a key, a
+  value or a job that nobody wrote; 0.2.14 the same). A write that fails before the cut is undone;
   TSVZ.py 5.31 to 5.33 do not undo it. Under `ulimit -f` 0.2.14 still kept a copy beside the store.
 - The way out: make room first; the disk needs the size of the store once more.
 - Why: a disk that cannot hold both has a moment with neither, and to refuse would take away the `scrub` that makes room.

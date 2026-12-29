@@ -1653,10 +1653,9 @@ fn a_rewrite_whose_write_fails_leaves_the_file_as_it_was() {
                 assert_eq!(named, out, "{what}");
                 failed += usize::from(code == Some(1));
                 undone += usize::from(left == begun);
-                // Without room, or past a quota, which the first write alone tells, it goes over the old content at once, but not where
-                // that would make the file longer.
+                // Without room, or past a quota, which the first write alone tells, it goes over the old content at once.
                 if bad == 1 && errno != libc::EIO && begun.len() > 4096 {
-                    assert_eq!(code, Some(i32::from(done.len() > begun.len())), "{what}");
+                    assert_eq!(code, Some(0), "{what}");
                 }
             }
         }
@@ -1691,6 +1690,10 @@ fn a_rewrite_whose_write_fails_leaves_the_file_as_it_was() {
     // A row that comes just before the copy's place stays, and of that place no piece: what is appended next would go on its line.
     let (left, said) = scrub(&twice, &[("SHIM_ROW", "w\t1\n".into())]);
     assert!(left == twice.clone() + "w\t1\n", "{said}");
+    // One that needs a page more than the file has is refused, the store as it was.
+    let long = format!("k\t{}\n{}", "v".repeat(4080), "\n".repeat(7));
+    let (left, said) = scrub(&long, &[("SHIM_PAGES", "1".into())]);
+    assert!(left == long && !said.contains("damaged"), "{said}");
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -2105,9 +2108,9 @@ fn a_scrub_without_room_for_the_blocks_that_a_copy_shares_changes_nothing() {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
-fn without_room_a_rewrite_that_makes_the_file_longer_is_refused() {
-    // It frees no room. Written over the old content at once, what it is longer went in behind the old end first, from the middle of
-    // a row on: a kill there, or a disk that takes nothing more, left a row that nobody wrote.
+fn without_room_a_rewrite_leaves_no_row_that_nobody_wrote() {
+    // Also where the new content is longer: its end goes into the file's last page. Written behind the old end before the rest, from the middle of a row
+    // on, it left such a row where a kill, or a disk that takes nothing more, ended it there.
     let tools = tempfile::tempdir().unwrap();
     let so = shim(tools.path(), BAD_WRITE);
     let rows: String = (0..400).map(|i| format!("key{i}\tv{i}\n")).collect();
@@ -2120,35 +2123,49 @@ fn without_room_a_rewrite_that_makes_the_file_longer_is_refused() {
         let mut run = tsvz();
         run.current_dir(dir.path()).arg(command[0]).arg(name);
         run.args(&command[1..]).env("LD_PRELOAD", &so);
-        run.env("SHIM_PAGES", "9999").env("SHIM_MORE", "1");
+        let pages = begun.len().div_ceil(4096).to_string();
+        run.env("SHIM_PAGES", pages).env("SHIM_MORE", "1");
         run.env("SHIM_ERRNO", libc::ENOSPC.to_string());
         let out = run.env("SHIM_BAD", bad.to_string()).output().unwrap();
         let left = fs::read_to_string(file).unwrap();
         (out.status.code(), left, text(&out.stderr))
     };
-    for (name, begun, command) in [
+    let version = "#_version_#\t1\n".to_string();
+    for (name, begun, command, done) in [
         // (no version line and nothing to drop: longer by that line)
-        ("s.tsvz", rows.clone(), &["scrub"][..]),
+        (
+            "s.tsvz",
+            rows.clone(),
+            &["scrub"][..],
+            version.clone() + &rows,
+        ),
         // (the key that set one column goes, and a longer one takes its place)
         (
             "jobs.tsv",
             "a\nthe-next-job\t1\nother\n".into(),
             &["delete", "a"],
+            "the-next-job\nthe-next-job\t1\nother\n".into(),
+        ),
+        // (the first row is as long as the version line)
+        (
+            "s.tsvz",
+            "key0\t12345678\n".to_string() + &rows,
+            &["scrub"],
+            version.clone() + &rows,
         ),
     ] {
         for bad in 0..6 {
             let (code, left, said) = run(name, &begun, command, bad);
-            assert!(left == begun, "{name} {bad} {code:?}: {said}\n{left}");
-            assert_eq!(code, Some(1), "{name} {bad}: {said}");
-            assert!(said.contains("No space left on device"), "{said}");
-            assert!(!said.contains("damaged"), "{said}");
+            assert!(left == begun || left == done, "{name} {bad} {said}\n{left}");
+            assert!(bad > 0 || code == Some(0) && left == done, "{name}: {said}");
         }
     }
-    // One that is as long, or shorter, goes through as before. (The first row is as long as the version line.)
-    for gone in ["key0\t12345678\n".to_string(), rows.replace("\tv", "\told")] {
-        let (code, left, said) = run("s.tsvz", &(gone + &rows), &["scrub"], 0);
-        assert_eq!(code, Some(0), "{said}");
-        assert_eq!(left, "#_version_#\t1\n".to_string() + &rows);
+    // One that needs a page more than the file has frees no room: refused.
+    let full = rows.clone() + &format!("last\t{}\n", "v".repeat(8192 - rows.len() - 6));
+    for bad in 0..6 {
+        let (code, left, said) = run("s.tsvz", &full, &["scrub"], bad);
+        assert!(left == full && code == Some(1), "{bad} {code:?}: {said}");
+        assert!(said.contains("No space left on device") && !said.contains("damaged"));
     }
 }
 
