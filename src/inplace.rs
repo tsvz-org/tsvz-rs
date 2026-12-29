@@ -371,7 +371,7 @@ impl First {
         // where a page does: an NFS client that has the file locked writes whole pages, with zero bytes for what others have appended to one.)
         let far = (now.end + len as u64).next_multiple_of(PAGE as u64) - PAGE as u64;
         write_at(file, &blank[..PAGE], far)?;
-        lock::end(file)?;
+        lock::end(file, parts::on_nfs(file))?;
         let there = bytes_at(file, now.end, SLACK)?;
         let mut n = there.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
         if let Some(codec) = self.form.codec {
@@ -754,7 +754,8 @@ pub(crate) fn who_appends(mut file: &File) -> io::Result<Option<Beside>> {
     if !parts::served(file) {
         return Ok(Some(Beside::Nobody));
     }
-    let (mut size, mut last, mut rows) = (lock::end(file)?, Instant::now(), 0);
+    let nfs = parts::on_nfs(file);
+    let (mut size, mut last, mut rows) = (lock::end(file, nfs)?, Instant::now(), 0);
     let mut asks = last;
     while rows < 16 {
         meanwhile("waits");
@@ -768,7 +769,7 @@ pub(crate) fn who_appends(mut file: &File) -> io::Result<Option<Beside>> {
         }
         let still = last.elapsed() >= STILL; // (before the look: a stall of this process is no pause)
         meanwhile("asks");
-        let now = lock::end(file)?;
+        let now = lock::end(file, nfs)?;
         asks = Instant::now() + begun.elapsed();
         if now != size {
             (size, last, rows) = (now, Instant::now(), rows + 1);
@@ -785,11 +786,11 @@ pub(crate) fn who_appends(mut file: &File) -> io::Result<Option<Beside>> {
 /// cut and no row is lost: what is left goes under what every reader passes over, until the next rewrite. A compressed one has nothing that all readers
 /// pass over, so it is cut right behind what comes, and a row can be lost.
 fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io::Result<()> {
+    let (there, nfs) = (parts::served(file), parts::on_nfs(file));
     // (no longer where another program has cut it)
-    if stop >= from.min(lock::end(file)?) {
+    if stop >= from.min(lock::end(file, nfs)?) {
         return Ok(());
     }
-    let there = parts::served(file);
     let (left, start) = ((from - stop) as usize, Instant::now());
     // When the last row came at the earliest, how long there had been none before it, and when it was moved up; how many looks have found none since, and
     // when the last of them was; how many bytes came in all.
@@ -825,7 +826,7 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         // (a program on this host is seen without the server, for which its rows would have to be synced at each look)
         let end = match beside {
             Beside::Here => file.seek(SeekFrom::End(0))?,
-            _ => lock::end(file)?,
+            _ => lock::end(file, nfs)?,
         };
         let known = from + came;
         let mut more = bytes_at(file, known, end.saturating_sub(known) as usize)?;
@@ -940,7 +941,7 @@ fn append(
         }
     };
     let front = now.stays;
-    lock::end(file)?; // (an NFS client appends where it last saw the end)
+    lock::end(file, parts::on_nfs(file))?; // (an NFS client appends where it last saw the end)
     set(libc::O_APPEND)?;
     let done = (|| {
         IoSlice::advance_slices(&mut data, 0); // (empty ones go)
@@ -977,7 +978,7 @@ fn append(
 
 /// What `file` holds from `at` on, what other hosts have appended too ([`lock::end`]).
 fn behind(file: &File, at: u64) -> io::Result<Vec<u8>> {
-    let more = lock::end(file)?.saturating_sub(at);
+    let more = lock::end(file, parts::on_nfs(file))?.saturating_sub(at);
     bytes_at(file, at, more as usize)
 }
 

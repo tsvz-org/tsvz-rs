@@ -2275,6 +2275,60 @@ fn a_row_that_another_host_appends_to_a_store_on_a_share_is_lost_in_the_cut_alon
     }
 }
 
+/// A shim for `LD_PRELOAD`: each time that the write lock is taken adds a byte to the file `LOCKS`. The mounts are those of the list `LOCKS_MOUNTS`.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const LOCKS: &str = r#"#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int fcntl(int fd, int cmd, ...) {
+	va_list more;
+	va_start(more, cmd);
+	void *with = va_arg(more, void *);
+	va_end(more);
+	if ((cmd == 37 || cmd == 38) && ((struct flock *)with)->l_type == F_WRLCK) { // (F_OFD_SETLK, F_OFD_SETLKW)
+		int to = syscall(SYS_openat, AT_FDCWD, getenv("LOCKS"), O_WRONLY | O_APPEND | O_CREAT, 0600);
+		if (syscall(SYS_write, to, "l", 1) != 1) abort();
+		close(to);
+	}
+	return syscall(SYS_fcntl, fd, cmd, with);
+}
+int open64(const char *p, int flags, ...) {
+	va_list more;
+	va_start(more, flags);
+	int mode = va_arg(more, int);
+	va_end(more);
+	return syscall(SYS_openat, AT_FDCWD, strcmp(p, "/proc/self/mountinfo") ? p : getenv("LOCKS_MOUNTS"), flags, mode);
+}
+"#;
+
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+#[test]
+fn the_lock_is_taken_once_but_on_nfs() {
+    // An SMB client keeps each lock that it is asked for, and hands all of them to the server once another host opens the file. The server refuses the
+    // second, and takes back the first: both hosts had the lock then.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), LOCKS);
+    let rows: String = (0..900).map(|i| format!("k{}\t{i}\n", i % 600)).collect();
+    let taken = |kind: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), &rows);
+        let (mounts, locks) = (dir.path().join("mounts"), dir.path().join("locks"));
+        fs::write(&mounts, mounted(&s, kind)).unwrap();
+        let mut scrub = tsvz();
+        scrub.arg("scrub").arg(&s).env("LD_PRELOAD", &so);
+        scrub.env("LOCKS", &locks).env("LOCKS_MOUNTS", &mounts);
+        let out = scrub.output().unwrap();
+        assert!(out.status.success(), "{kind}: {}", text(&out.stderr));
+        fs::metadata(&locks).unwrap().len()
+    };
+    assert_eq!(["cifs", "smb3", "ext4"].map(taken), [1; 3]);
+    assert!(taken("nfs4") > 3);
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn the_trial_beside_a_store_is_no_part_of_it() {

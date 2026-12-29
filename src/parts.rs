@@ -576,6 +576,12 @@ pub(crate) fn asks_twice(file: &std::fs::File) -> bool {
     }
 }
 
+/// Whether `file` is on an NFS mount, whose client asks the server for the file's end as a lock is taken ([`crate::lock::end`]).
+#[cfg(target_os = "linux")]
+pub(crate) fn on_nfs(file: &std::fs::File) -> bool {
+    matches!(type_of(file).as_deref(), Some("nfs" | "nfs4"))
+}
+
 /// The type of the mount that `file` is on.
 #[cfg(target_os = "linux")]
 fn type_of(file: &std::fs::File) -> Option<String> {
@@ -647,6 +653,12 @@ pub(crate) fn served(_file: &std::fs::File) -> bool {
     #[cfg(test)]
     return ON_NFS.with(|on| on.get());
     #[cfg(not(test))]
+    false
+}
+
+/// No lock is taken for that elsewhere.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn on_nfs(_file: &std::fs::File) -> bool {
     false
 }
 
