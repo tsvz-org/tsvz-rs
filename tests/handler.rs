@@ -1466,10 +1466,10 @@ fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
 /// (`cp` on XFS makes such ones). With `SHIM_ROW` another program appends that just before the place of the first copy, of which only a
 /// piece goes in then. With `SHIM_ROOT` only the blocks are free that are kept back for root, which the command runs as where that is 1.
 /// `SHIM_QUOTA` bytes may be added, which no figure says; as on NFS a refused write behind the store is in it by a part. What a file took is back once
-/// it is cut to nothing. As the trial beside the store has its first bytes, `SHIM_THEN` is run; making it fails with `SHIM_SHUT`, removing it while it is
-/// open where `SHIM_BUSY` is set, and its new owner is told by a file at `SHIM_OWNED`. With `SHIM_ANOTHERS` the store is another's: the trial, a
-/// file without a name, has another user (0) or group (1) than the store, and `SHIM_QUOTA` is the one of whoever runs the command, which the appends
-/// to the store do not count for.
+/// it is cut to nothing. As the trial beside the store has its first bytes, `SHIM_THEN` is run; making it fails with `SHIM_SHUT`, and its new owner is
+/// told by a file at `SHIM_OWNED`. With `SHIM_BUSY` removing a file that is open ends the command (on NFS that is a rename), and with `SHIM_KEEPS`
+/// the trial's file cannot be removed. With `SHIM_ANOTHERS` the store is another's: the trial's file has another user (0) or group (1) than the
+/// store, and `SHIM_QUOTA` is the one of whoever runs the command, which the appends to the store do not count for.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const BAD_WRITE: &str = r#"#define _GNU_SOURCE
 #include <dlfcn.h>
@@ -1524,19 +1524,28 @@ int ftruncate64(int fd, off64_t len) {
 	if (!len) took = 0;
 	return real(fd, len);
 }
+// (the name that an open file has, of this process)
+static const char *name_of(int fd) {
+	static char at[64], to[4096];
+	sprintf(at, "/proc/self/fd/%d", fd);
+	ssize_t n = readlink(at, to, sizeof to - 1);
+	to[n > 0 ? n : 0] = 0;
+	return to;
+}
+static int is_trial(int fd) { return !!strstr(name_of(fd), "/.tsvz-room-"); }
 int unlink(const char *p) {
 	int (*real)(const char *) = dlsym(RTLD_NEXT, "unlink");
-	static int n;
-	if (set("SHIM_BUSY") > 0 && !n++) { errno = EBUSY; return -1; }
+	if (set("SHIM_BUSY") > 0) for (int fd = 3; fd < 256; fd++) if (!strcmp(name_of(fd), p)) abort();
+	if (set("SHIM_KEEPS") > 0 && strstr(p, "/.tsvz-room-")) { errno = EPERM; return -1; }
 	return real(p);
 }
-// (struct statx by its fields' places, so that an old libc's headers do: the count of names is s[4], the user s[5], the group s[6])
+// (struct statx by its fields' places, so that an old libc's headers do: the user is s[5], the group s[6])
 int statx(int dir, const char *p, int flags, unsigned mask, unsigned *s) {
 	int (*real)(int, const char *, int, unsigned, unsigned *) = dlsym(RTLD_NEXT, "statx");
 	if (!real) { errno = ENOSYS; return -1; }
 	int answer = real(dir, p, flags, mask, s);
 	long who = set("SHIM_ANOTHERS");
-	if (!answer && who >= 0 && !s[4]) s[5 + who]++;
+	if (!answer && who >= 0 && is_trial(dir)) s[5 + who]++;
 	return answer;
 }
 int fchown(int fd, uid_t u, gid_t g) {
@@ -1847,7 +1856,11 @@ fn a_rewrite_on_a_share_is_refused_before_it_touches_a_file_that_may_not_grow() 
             run.env("LD_PRELOAD", &so).env("SHIM_MOUNTS", &mounts);
             let out = run.envs(vars.iter().copied()).output().unwrap();
             let what = format!("{args:?} {vars:?} {:?} {}", out.status, text(&out.stderr));
-            let (now, left) = (fs::metadata(&file).unwrap(), names_in(dir.path()));
+            let (now, mut left) = (fs::metadata(&file).unwrap(), names_in(dir.path()));
+            // (a kill leaves the trial's file, under the store's own name for it, and that alone)
+            if out.status.signal().is_some() {
+                assert_eq!(left.remove(0), format!(".tsvz-room-{}", begun.ino()), "{what}");
+            }
             assert!(
                 left.iter().eq(files.iter().map(|(name, _)| name)),
                 "{what}: {left:?}"
@@ -1885,7 +1898,7 @@ fn a_rewrite_on_a_share_is_refused_before_it_touches_a_file_that_may_not_grow() 
         for who in ["0", "1"] {
             assert!(!run(&[("SHIM_ANOTHERS", who), ("SHIM_QUOTA", "0")]).1);
         }
-        // Where an open file cannot be removed it goes later.
+        // Nothing is removed while it is open.
         assert!(!run(&[("SHIM_BUSY", "1")]).1);
         // A kill as the trial is written.
         let (what, same, status) = run(&[("SHIM_THEN", "kill -9 $PPID")]);
@@ -1896,7 +1909,8 @@ fn a_rewrite_on_a_share_is_refused_before_it_touches_a_file_that_may_not_grow() 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn the_trial_beside_a_store_is_no_part_of_it() {
-    // Seen by its name, where the server keeps that while the file is open. It lies where the store grows, not where a link to that is.
+    // Seen by its name while it is written. It lies where the store grows, not where a link to that is.
+    use std::os::unix::fs::MetadataExt;
     let tools = tempfile::tempdir().unwrap();
     let so = shim(tools.path(), BAD_WRITE);
     let rows: String = (0..3000).map(|i| format!("k{}\t{i}\n", i % 1000)).collect();
@@ -1909,12 +1923,17 @@ fn the_trial_beside_a_store_is_no_part_of_it() {
             std::os::unix::fs::symlink(dir.path().join(name), links.path().join(name)).unwrap();
         }
         let (mounts, owned) = (tools.path().join("mounts"), tools.path().join("owned"));
+        let rewritten = dir.path().join(names[usize::from(parts > 1)]);
+        let room = format!(
+            "\n.tsvz-room-{}\n",
+            fs::metadata(rewritten).unwrap().ino()
+        );
         fs::write(&mounts, mounted(&dir.path().join("s.tsvz"), "nfs4")).unwrap();
         let _ = fs::remove_file(&owned);
         let mut scrub = tsvz();
         scrub.current_dir(links.path()).args(["scrub", "s.tsvz"]);
         scrub.env("LD_PRELOAD", &so).env("SHIM_MOUNTS", &mounts);
-        scrub.env("SHIM_BUSY", "1").env("SHIM_OWNED", &owned);
+        scrub.env("SHIM_OWNED", &owned);
         scrub
             .env("DIR", dir.path())
             .env("TSVZ", env!("CARGO_BIN_EXE_tsvz"));
@@ -1929,7 +1948,7 @@ fn the_trial_beside_a_store_is_no_part_of_it() {
         let (said, what) = (text(&out.stdout), text(&out.stderr));
         assert_eq!(out.status.code(), Some(0), "{what}");
         assert!(
-            said.contains("\n.tsvz-room-") && said.contains("\n1000\n"),
+            said.contains(&room) && said.contains("\n1000\n"),
             "{said} {what}"
         );
         assert_eq!(names_in(dir.path()), names[..parts]);
@@ -1942,6 +1961,71 @@ fn the_trial_beside_a_store_is_no_part_of_it() {
         let read = text(&out.stdout);
         assert_eq!(read.lines().count(), 1002);
         assert!(read.contains("w\t1\n") && read.contains("x\t1\n"));
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn what_a_killed_trial_leaves_beside_a_store_the_next_rewrite_takes_away() {
+    // A file that is removed while it is open is renamed on NFS, and a kill between the calls left either name for good.
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::ExitStatusExt;
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let dir = tempfile::tempdir().unwrap();
+    let rows: String = (0..3000).map(|i| format!("k{}\t{i}\n", i % 1000)).collect();
+    let stores = ["a.tsvz", "b.tsvz"];
+    for name in stores {
+        fs::write(dir.path().join(name), &rows).unwrap();
+    }
+    let [a, b] = stores.map(|name| {
+        let number = fs::metadata(dir.path().join(name)).unwrap().ino();
+        format!(".tsvz-room-{number}")
+    });
+    let mounts = tools.path().join("mounts");
+    fs::write(&mounts, mounted(&dir.path().join("a.tsvz"), "nfs4")).unwrap();
+    let scrub = |name: &str, vars: &[(&str, &str)]| {
+        let mut scrub = tsvz();
+        scrub.current_dir(dir.path()).args(["scrub", name]);
+        scrub.env("LD_PRELOAD", &so).env("SHIM_MOUNTS", &mounts);
+        let out = scrub.envs(vars.iter().copied()).output().unwrap();
+        (out.status, text(&out.stderr))
+    };
+    let there = |names: &[&str]| {
+        let mut names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        names.sort();
+        assert_eq!(names_in(dir.path()), names);
+    };
+    let holds = |name: &str| fs::read_to_string(dir.path().join(name)).unwrap();
+    // Killed as the trial's first bytes are there: one file for each store, with what was to go into it.
+    for name in stores {
+        let (status, said) = scrub(name, &[("SHIM_THEN", "kill -9 $PPID")]);
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{said}");
+        assert!(holds(name) == rows, "{said}");
+    }
+    there(&[&a, &b, "a.tsvz", "b.tsvz"]);
+    assert!(holds(&a).contains("k999\t2999\n"));
+    // The next rewrite of a store takes its file away, also where the figure has no room and nothing is tried; the other's stays.
+    let (status, said) = scrub("a.tsvz", &[("SHIM_ROOT", "0")]);
+    assert!(!status.success() && holds("a.tsvz") == rows, "{said}");
+    there(&[&b, "a.tsvz", "b.tsvz"]);
+    let (status, said) = scrub("b.tsvz", &[]);
+    assert!(status.success() && holds("b.tsvz") != rows, "{said}");
+    there(&["a.tsvz", "b.tsvz"]);
+    // A link that somebody put at the name is removed, never followed.
+    fs::write(dir.path().join("victim"), "x").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("victim"), dir.path().join(&a)).unwrap();
+    // Where the folder lets the file not be removed it is left empty, and then the figure decides.
+    let (status, said) = scrub("a.tsvz", &[]);
+    assert!(status.success(), "{said}");
+    assert_eq!(holds("victim"), "x");
+    fs::write(dir.path().join("a.tsvz"), &rows).unwrap();
+    for _ in 0..2 {
+        let (status, said) = scrub("a.tsvz", &[("SHIM_KEEPS", "1")]);
+        assert!(status.success(), "{said}");
+        there(&[&a, "a.tsvz", "b.tsvz", "victim"]);
+        assert_eq!(holds(&a), "");
+        fs::write(dir.path().join("a.tsvz"), &rows).unwrap();
     }
 }
 

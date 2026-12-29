@@ -17,7 +17,7 @@ use std::fs::File;
 use std::io::{self, IoSlice, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hashbrown::HashSet;
@@ -387,6 +387,10 @@ pub(crate) fn over(
     beside: bool,
     touched: &mut bool,
 ) -> io::Result<()> {
+    // What a killed trial left beside the store takes room: it goes first. (The caller's lock keeps another's trial away.)
+    if let Some(left) = trial_name(file, path) {
+        let _ = std::fs::remove_file(left);
+    }
     let form = new.form;
     // The lines at the front that are there already stay.
     let same = old.iter().zip(&new.bytes).take_while(|(a, b)| a == b);
@@ -882,20 +886,23 @@ fn room(file: &File, path: &Path, end: u64, data: &[&[u8]]) -> io::Result<()> {
     }
 }
 
+/// The name of the file that a [`trial`] for `file`, which is at `path`, is made in: the store's own, by its number, beside it (where a link
+/// leads, the file grows; and no part has such a name). A kill can leave it, and [`over`] takes it away, so that a store has one at most.
+fn trial_name(file: &File, path: &Path) -> Option<PathBuf> {
+    let beside = path.canonicalize().ok()?;
+    Some(beside.with_file_name(format!(".tsvz-room-{}", file.metadata().ok()?.ino())))
+}
+
 /// Whether `data` has room, tried in a file beside `file`, which goes again: the figure of a network share knows no user's quota, and counts
 /// what the server's disk keeps back for root; and NFS has a refused write in the file's length, which does not say how far it got. None where
 /// that cannot be told: no file can be made there (as with a used-up quota on the number of files, or a union below its `minfreespace`, where the
 /// rewrite has room); or that file would not be this store's: on another file system (a file that is mounted alone), or of another owner or group,
 /// who would pay for it (another user's store, or root that the server takes for nobody).
 fn trial(file: &File, path: &Path, data: &[&[u8]]) -> Option<io::Result<()>> {
-    // (where a link leads, the file grows; and no part has such a name)
-    let beside = path.canonicalize().ok()?;
-    let beside = beside.with_file_name(format!(".tsvz-room-{}", parts::now_ns()));
+    let beside = trial_name(file, path)?;
     let mut new = File::options();
-    let new = new.write(true).create_new(true).mode(0o600);
+    let new = new.write(true).create_new(true).mode(0o600); // (which follows no link)
     let mut new = new.open(&beside).ok()?;
-    // (at once: a kill leaves nothing then)
-    let gone = std::fs::remove_file(&beside);
     let tried = (|| {
         let there = file.metadata()?;
         match_owner(&new, &there); // (whose quota it counts for; only root may give a file away)
@@ -906,12 +913,11 @@ fn trial(file: &File, path: &Path, data: &[&[u8]]) -> Option<io::Result<()>> {
         data.iter().try_for_each(|d| new.write_all(d))?;
         sync(&new, File::sync_all)
     })();
-    // The room is back as this is answered; an NFS client has a removed file go only some time after its close.
+    // Nothing is removed while it is open: on NFS that is a rename, and a kill can leave the name that it gets for good. Cut first: the room is
+    // back as that is answered, and an empty file is left where the folder lets nothing be removed.
     let _ = new.set_len(0);
     drop(new);
-    if gone.is_err() {
-        let _ = std::fs::remove_file(&beside); // (some SMB servers remove no open file)
-    }
+    let _ = std::fs::remove_file(&beside);
     match tried {
         Err(e) if !no_room(&e) => None,
         tried => Some(tried),

@@ -307,7 +307,7 @@ impl DirStamp {
 
 /// The time now, in nanoseconds since the epoch (in tests, as far ahead as this thread runs its
 /// clock, [`RunAhead`], or where it stopped it, [`Stopped`]).
-pub(crate) fn now_ns() -> i128 {
+fn now_ns() -> i128 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as i128);
