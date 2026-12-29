@@ -20,7 +20,7 @@ use std::io::{self, IoSlice, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hashbrown::HashSet;
 
@@ -722,22 +722,20 @@ fn at_once(file: &File, new: &mut New, now: &mut Ends) -> io::Result<bool> {
     Ok(true)
 }
 
-/// How long a program that appends (`>>`) has to be still behind a row for the cut to come there, and how many looks at the end of the file
-/// ([`lock::end`]) have to find nothing. The last look, with the write before it, and the cut take some 3 µs on a local disk: ten times that. A
-/// program without a pause appends every 1 to 10 µs, and ten looks are enough to see one: time alone can pass while neither of the two runs. (With one
-/// look, 6 of 160 scrubs beside such a program lost a row on a quiet machine.)
-const SHORT: (Duration, u32) = (Duration::from_micros(30), 10);
+/// The shortest wait that the cut takes for a part of a pause ([`cut`]), and how many looks at the end of the file ([`lock::end`]) have to find nothing in
+/// it. The last look and the cut take some 1 to 3 µs on a local disk: a row comes in them once in 30 times at the most, and seldom in a pause at all.
+const SHORT: (Duration, u32) = (Duration::from_micros(100), 10);
 
-/// The same where the last rows came close on each other, or where none was seen yet of a program that has appended since the file was read. (So a
-/// row comes in the cut once in 500 times at the most. By the looks where each asks a server: the cut is about as long as one of them.)
-const LONG: (Duration, u32) = (Duration::from_millis(2), 500);
+/// The same where no pause is known of which a part is that long: 2 to 4 of these ([`drawn`]). (So a row comes in the cut once in 500 times at the most. By
+/// the looks where each asks a server: the cut is about as long as one of them.)
+const LONG: (Duration, u32) = (Duration::from_millis(1), 500);
 
 /// How long the cut looks for one of these: others wait for it. (Beside five rows a second on an NFS mount it took 0.5 s at the most; a program that never
 /// pauses can take all of it.)
 const LONGEST: Duration = Duration::from_secs(1);
 
 /// How long a program that appends to a file on a network mount has to be still once for a rewrite to begin. What is moved up is
-/// synced by the server before the last look, 5 to 10 ms on the disk of a virtual machine, and the row before has to be twice as far away ([`cut`]).
+/// synced by the server before the last look, 5 to 10 ms on the disk of a virtual machine, and up to half of the pause has gone by then ([`cut`]).
 const STILL: Duration = Duration::from_millis(30);
 
 /// Who appends to a file besides, without the lock, as far as that is known.
@@ -815,31 +813,36 @@ pub(crate) fn grows(file: &File, len: usize) -> io::Result<bool> {
     Ok(lock::end(file, parts::on_nfs(file))? > len as u64)
 }
 
+/// What the cut divides the longest pause of a program by, 2 to 4: behind half of it the next row is still as far away as the last, and the rows of one burst
+/// come closer on each other than a quarter. By the clock, as a wait of a fixed length ends with the pause of each program that pauses as long, right as its
+/// next row comes: beside two rows every 2 ms 70 of 500 scrubs that waited for 2 ms lost one.
+fn drawn() -> f64 {
+    #[cfg(test)]
+    if let Some(drawn) = tests::DRAWN.with(|drawn| drawn.get()) {
+        return drawn;
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    2.0 + f64::from(now.unwrap_or_default().subsec_micros() % 1000) / 500.0
+}
+
 /// Cut `file` to its first `stop` bytes, and behind them what programs that take no lock have appended behind `from`. What comes between the last look
-/// at the end and the cut is lost: so beside such a program the cut comes right behind a row ([`SHORT`]), where the one before it was twice as far
-/// away or more, as the next one will be; or once none has come for long ([`LONG`]). Where there is none of that within [`LONGEST`] a plain file is not
-/// cut and no row is lost: what is left goes under what every reader passes over, until the next rewrite. A compressed one has nothing that all readers
-/// pass over, so it is cut right behind what comes, and a row can be lost.
+/// at the end and the cut is lost: so beside such a program the cut comes once it has been still for a part of the longest pause seen of it, a quarter to a
+/// half ([`drawn`]), or for long where none is known ([`LONG`]). (Not by the last pause alone, as rows come in twos: `echo a >> f; echo b >> f` are some
+/// 40 µs apart, and right behind the first of them was the worst moment: 41 of 300 scrubs lost a row.) Where there is none of that within [`LONGEST`] a
+/// plain file is not cut and no row is lost: what is left goes under what every reader passes over, until the next rewrite. A compressed one has nothing
+/// that all readers pass over, so it is cut right behind what comes, and a row can be lost.
 fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io::Result<()> {
     let (there, nfs) = (parts::served(file), parts::on_nfs(file));
     // (no longer where another program has cut it)
     if stop >= from.min(lock::end(file, nfs)?) {
         return Ok(());
     }
-    let (left, start) = ((from - stop) as usize, Instant::now());
-    // When the last row came at the earliest, how long there had been none before it, and when it was moved up; how many looks have found none since, and
-    // when the last of them was; how many bytes came in all.
-    let (mut last, mut gap, mut moved) = (start, Duration::ZERO, start);
-    let (mut looks, mut quiet, mut came) = (0, start, 0);
-    // (one on this host whose rows a server has to sync goes on just as our own write has been synced: that is not to be the moment of the cut)
-    let short = match beside {
-        Beside::Here => (SHORT.0 * 10, SHORT.1),
-        _ => SHORT,
-    };
-    let mut still = match beside {
-        Beside::Nobody => (gap, 0),
-        _ => LONG,
-    };
+    let (left, start, part) = ((from - stop) as usize, Instant::now(), drawn());
+    let long = LONG.0.mul_f64(part);
+    // When the last row was moved up, which one on this host waits for where a server has to sync it; when the last look that found none was; the longest
+    // time between those two; how many looks have found none since that row; how many bytes came in all.
+    let (mut last, mut quiet, mut pause) = (start, start, Duration::ZERO);
+    let (mut looks, mut came) = (0, 0);
     loop {
         // (before the look: a stall of this process is no pause)
         let now = Instant::now();
@@ -847,8 +850,13 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         // that is at work in two. One that begins between that wait and the look can be cut in two all the same: a read says that it is cut short, and its
         // row is lost)
         let late = form.codec.is_some() && start.elapsed() > LONGEST;
+        let (still, least) = match pause.div_f64(part) {
+            _ if beside == Beside::Nobody && came == 0 => (Duration::ZERO, 0),
+            some if some >= SHORT.0 => (some.min(long), SHORT.1),
+            _ => (long, LONG.1),
+        };
         // (and no longer than others may wait, where a look asks a slow server)
-        let ends = late || now - moved >= still.0 && (looks >= still.1 || now - moved >= LONGEST);
+        let ends = late || now - last >= still && (looks >= least || now - last >= LONGEST);
         if ends {
             settle(file, there); // (an append at work is seen then: the cut would wait for it, and take its row)
         }
@@ -864,20 +872,13 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         }
         let mut more = bytes_at(file, known, end.saturating_sub(known) as usize)?;
         if more.is_empty() {
-            let reach = match beside {
-                Beside::Here => short.0,
-                _ => last.elapsed(),
-            };
-            if ends && (still != short || reach * 2 <= gap) {
+            if ends {
                 meanwhile("sure");
                 // (On a disk of this host looked at once more: the wait above lets the next append go, and on a busy machine that program can have
                 // this one's processor just now, for some milliseconds.)
                 if there || file.seek(SeekFrom::End(0))? == known {
                     return set_len(file, stop + came);
                 }
-            }
-            if ends {
-                still = LONG;
             }
             (looks, quiet) = (looks + 1, now);
             continue;
@@ -898,13 +899,8 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         if form.codec.is_none() && start.elapsed() > LONGEST {
             return pass_over(file, form, stop, left, came);
         }
-        gap = if looks < SHORT.1 {
-            Duration::ZERO
-        } else {
-            quiet - last
-        };
-        (last, quiet, moved) = (now, now, Instant::now());
-        (looks, still) = (0, short);
+        pause = pause.max(quiet.saturating_duration_since(last));
+        (last, looks) = (Instant::now(), 0);
     }
 }
 
@@ -1211,6 +1207,8 @@ pub(crate) mod tests {
 
     thread_local! {
         static MADE: std::cell::RefCell<Option<Vec<Made>>> = const { std::cell::RefCell::new(None) };
+        /// What [`drawn`] gives in this thread.
+        pub(super) static DRAWN: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
     }
 
     pub(super) fn made(one: Made) {
@@ -1906,67 +1904,88 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_cut_comes_right_behind_a_row_of_the_program_that_appends() {
-        // A row at each second look: none of them is far from the next, and it is cut once they end.
-        assert!(once_in_ten(|| {
-            cut_beside("cuts", "w\t1\n", Beside::Nobody, |look| {
-                look % 2 == 1 && look < 40
-            }) == (20, true)
-        }));
-        // Rows that come one every so often: behind the first, as that came as long after nothing, and not anywhere before the next. (The rows go by looks,
-        // not by a clock, which a slow machine outruns: the looks in front of the first row take long, and the next row comes before a long pause can end.)
-        assert!(once_in_ten(|| {
-            let slow = |look| {
-                if look <= 15 {
+    fn a_cut_comes_in_the_middle_of_a_pause_of_the_program_that_appends() {
+        // (whatever number is drawn)
+        for drawn in [2.0, 3.0, 4.0] {
+            DRAWN.with(|d| d.set(Some(drawn)));
+            // A row at each second look: none of them is far from the next, and it is cut once they end.
+            assert!(once_in_ten(|| {
+                cut_beside("cuts", "w\t1\n", Beside::Nobody, |look| {
+                    look % 2 == 1 && look < 40
+                }) == (20, true)
+            }));
+            // Rows that come one every so often: behind the first, as that came as long after nothing, and not anywhere before the next. (The rows go by
+            // looks, not by a clock, which a slow machine outruns: ten looks are more than half of the fifteen in front of the first row.)
+            assert!(once_in_ten(|| {
+                let slow = |look| {
                     std::thread::sleep(Duration::from_micros(200));
-                }
-                look % 400 == 15 && look < 3600
-            };
-            cut_beside("cuts", "w\t1\n", Beside::Some, slow) == (1, true)
-        }));
-        // One that is at work as the pause ends is in the file once it has been waited for.
-        assert!(once_in_ten(|| {
-            cut_beside("settles", "w\t1\n", Beside::Nobody, |wait| wait < 4) == (3, true)
-        }));
-        // One that has appended since the file was read, and does so no more, or waits for the lock: none is seen, and it is cut all the same.
-        assert!(once_in_ten(|| {
-            let start = Instant::now();
-            let done = cut_beside("cuts", "w\t1\n", Beside::Some, |_| false);
-            done == (0, true) && start.elapsed() > LONG.0 && start.elapsed() < LONGEST
-        }));
-        // A stall of this process beside a program that goes on is no distance between two of its rows.
-        assert!(once_in_ten(|| {
-            let (mut stalled, mut comes) = (None::<Instant>, true);
-            let stalls = move |look| {
-                if look == 10 {
-                    std::thread::sleep(LONG.0);
-                    stalled = Some(Instant::now());
-                }
-                let later = |at: Instant| at.elapsed() > SHORT.0 * 10;
-                look <= 10 || stalled.is_some_and(later) && std::mem::take(&mut comes)
-            };
-            cut_beside("cuts", "w\t1\n", Beside::Nobody, stalls) == (11, true)
-        }));
-        // Where the last look, or the write before it, takes as long as half the way to the next row (a server that syncs each write), that row is
-        // waited for, and so on: it would come in the cut.
-        assert!(once_in_ten(|| {
-            let mut due = every(Duration::from_millis(4), 5);
-            let slow = move |look| {
-                std::thread::sleep(Duration::from_micros(200));
-                due(look)
-            };
-            cut_beside("cuts", "w\t1\n", Beside::Some, slow) == (5, true)
-        }));
-        // (but not for one on this host beside a file of a server: it is held up by the cut itself. A row at every fifteenth look, so that no clock says
-        // when one comes, which a busy machine would make of it. The looks behind the first row take five times as long as those in front of it: for any
-        // other program the last one then took more than half the way to the next row, which is waited for.)
-        assert!(once_in_ten(|| {
-            let slow = |look| {
-                std::thread::sleep(Duration::from_micros(if look <= 15 { 200 } else { 1000 }));
-                look % 15 == 0 && look <= 75
-            };
-            cut_beside("cuts", "w\t1\n", Beside::Here, slow) == (1, true)
-        }));
+                    look % 100 == 15 && look < 900
+                };
+                cut_beside("cuts", "w\t1\n", Beside::Some, slow) == (1, true)
+            }));
+            // Two at a time, as two `echo >>` of a script: not between the two, though the first came after a pause.
+            assert!(once_in_ten(|| {
+                let twos = |look| {
+                    if look <= 15 {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                    look == 15 || look == 95
+                };
+                cut_beside("cuts", "w\t1\n", Beside::Some, twos) == (2, true)
+            }));
+            // One that is at work as the pause ends is in the file once it has been waited for.
+            assert!(once_in_ten(|| {
+                cut_beside("settles", "w\t1\n", Beside::Nobody, |wait| wait < 4) == (3, true)
+            }));
+            // One that has appended since the file was read, and does so no more, or waits for the lock: none is seen, and it is cut all the same.
+            assert!(once_in_ten(|| {
+                let start = Instant::now();
+                let done = cut_beside("cuts", "w\t1\n", Beside::Some, |_| false);
+                let took = start.elapsed();
+                done == (0, true) && took > LONG.0.mul_f64(drawn) && took < LONGEST
+            }));
+            // A stall of this process beside a program that goes on is no pause of that one.
+            assert!(once_in_ten(|| {
+                let (mut stalled, mut comes) = (None::<Instant>, true);
+                let stalls = move |look| {
+                    if look == 10 {
+                        std::thread::sleep(LONG.0 * 2);
+                        stalled = Some(Instant::now());
+                    }
+                    let later = |at: Instant| at.elapsed() > LONG.0 * 3 / 2;
+                    look <= 10 || stalled.is_some_and(later) && std::mem::take(&mut comes)
+                };
+                cut_beside("cuts", "w\t1\n", Beside::Nobody, stalls) == (11, true)
+            }));
+        }
+        DRAWN.with(|d| d.set(None));
+    }
+
+    #[test]
+    fn a_program_that_pauses_as_long_as_the_cut_waits_loses_no_row() {
+        // Two rows back to back, and then a pause of just the long wait: each time that was over the next two came.
+        for drawn in [2.0, 3.0, 4.0] {
+            DRAWN.with(|d| d.set(Some(drawn)));
+            let pause = LONG.0.mul_f64(drawn);
+            assert!(once_in_ten(|| {
+                let last = std::rc::Rc::new(std::cell::Cell::new(None::<Instant>));
+                let (at, mut second) = (last.clone(), false);
+                let twos = move |_| {
+                    let now = Instant::now();
+                    let due = at.get().is_none_or(|last| now - last >= pause);
+                    let comes = due || std::mem::take(&mut second);
+                    if comes {
+                        second = due;
+                        at.set(Some(now));
+                    }
+                    comes
+                };
+                let (rows, cut) = cut_beside("cuts", "w\t1\n", Beside::Some, twos);
+                let since = last.get().map(|last| last.elapsed());
+                rows > 2 && cut && since < Some(pause * 3 / 4)
+            }));
+        }
+        DRAWN.with(|d| d.set(None));
     }
 
     #[test]

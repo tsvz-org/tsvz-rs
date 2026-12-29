@@ -181,8 +181,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   a store of one part, or while a file is rewritten, stays (not what comes while a `clear` of a loose file reads, below). A
   row that comes in the instant between the last look at the end of the file and the cut is lost, some 1 µs on a local disk (or, without room for a
   copy, between that look and the write of a longer content); a busy machine can stop the `scrub` just there for some milliseconds, and all that
-  comes then is lost (3,312 rows in four scrubs beside a program without a pause). The cut comes right behind a row, as the next one is the furthest away
-  then: of 2,400 scrubs of a store of 1 MB beside 1,000 to 4,000 rows a second at an even pace one lost a row, of 500 with rows in twos or at random gaps
+  comes then is lost (3,312 rows in four scrubs beside a program without a pause). The cut comes in a pause between such rows (once none has come
+  for a quarter to a half of the longest pause so far, or for 2 to 4 ms): of 2,400 scrubs of a store of 1 MB beside 1,000 to 4,000 rows a second at an even pace one lost a row, of 500 with rows in twos or at random gaps
   (1,000 and 2,000 a second) three, of 900 beside 10,000 a second one (at even paces 0.2.14 gave up 96 times in 100 up to 4,000 and lost a row in 4 of
   2,700 up to 10,000), of 600 of 1 MB or 8 KB beside a program without a pause seven (0.2.14 gave up in 156 of 200 there and lost none); of 2,700 of
   a store of 8 KB beside 100 to 10,000 rows a second two (0.2.14: two, and it gave up in 1,755). As it is now, with
