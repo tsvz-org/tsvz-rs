@@ -1863,7 +1863,11 @@ fn a_rewrite_on_a_share_is_refused_before_it_touches_a_file_that_may_not_grow() 
             let (now, mut left) = (fs::metadata(&file).unwrap(), names_in(dir.path()));
             // (a kill leaves the trial's file, under the store's own name for it, and that alone)
             if out.status.signal().is_some() {
-                assert_eq!(left.remove(0), format!(".tsvz-room-{}", begun.ino()), "{what}");
+                assert_eq!(
+                    left.remove(0),
+                    format!(".tsvz-room-{}", begun.ino()),
+                    "{what}"
+                );
             }
             assert!(
                 left.iter().eq(files.iter().map(|(name, _)| name)),
@@ -1927,10 +1931,7 @@ fn the_trial_beside_a_store_is_no_part_of_it() {
         }
         let (mounts, owned) = (tools.path().join("mounts"), tools.path().join("owned"));
         let rewritten = dir.path().join(names[usize::from(parts > 1)]);
-        let room = format!(
-            "\n.tsvz-room-{}\n",
-            fs::metadata(rewritten).unwrap().ino()
-        );
+        let room = format!("\n.tsvz-room-{}\n", fs::metadata(rewritten).unwrap().ino());
         fs::write(&mounts, mounted(&dir.path().join("s.tsvz"), "nfs4")).unwrap();
         let _ = fs::remove_file(&owned);
         let mut scrub = tsvz();
