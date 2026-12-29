@@ -323,16 +323,20 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A rewrite on a share whose server writes each block anew can fail after its copy is there
 - Kind: known limitation
-- What the operator sees: on a network mount whose server writes each block anew (btrfs, ZFS), with room for the new content once to three times, a
-  `scrub` or a `clear` can exit 1 with `the part can be damaged`: the file is longer by up to twice its length and some 20 KiB, and it can hold a line
-  that nobody wrote: pieces of two lines, on a share that is mounted `sync` with a long run of `#` between them; else it looks like any other line, so in
-  a job list a later `pop` can give a job that nobody queued. Every other row is in it. On NFS with the server on btrfs, room 1.3, 1.8 and 2.5 times, of
-  120 `scrub`s 16 left such a line, and none lost a row (0.2.14: rows lost or changed by 69 of 120).
+- What the operator sees: on a network mount whose server writes each block anew (btrfs, ZFS), and nearly full, a `scrub` or a `clear` can exit 1 with
+  `the part can be damaged`: the file is longer by up to twice its length and some 20 KiB, and it can hold a line that nobody wrote: pieces of two lines,
+  on a share that is mounted `sync` with a long run of `#` between them; else it looks like any other line, so in a job list a later `pop` can give a job
+  that nobody queued. Every other row is in it. On NFS with the server on btrfs, room 1.3, 1.8 and 2.5 times, of 120 `scrub`s 16 left such a line, and
+  none lost a row (0.2.14: rows lost or changed by 69 of 120).
   A `delete` or a `pop` in a file of one column, a job list, asks there for room for the content twice, as on btrfs and ZFS: without it the command
   exits 1 (`No space left on device` or `Disk quota exceeded`) and changes nothing, unless all that changes lies in the file's last 4 KiB, which goes over
-  the old content without asking.
+  the old content without asking. With that room it can still fail half way on a mount with `sync`: the job can be out of the file (the message names
+  it), and a line that nobody wrote can stand in it, with a long run of `#`. On NFS with the server on btrfs, a list of 1 MB, `pop`s that failed so: 25 of
+  60 with room for 2.5 times the list, 13 of 40 with 3 times, 4 of 40 with 4 times. On other mounts none did, at 1.3 to 4 times.
   bcachefs and a Mac are asked for the room once: bcachefs was not run; on APFS with room for 1.2 to 3 times the store nothing was damaged.
-- The way out: make room, delete such a line by hand before the next `pop`, then `scrub`: a `scrub` keeps the line.
+- The way out: make room (on a mount with `sync` 4 times the list was not always enough), or run `tsvz` on the server itself, where btrfs is asked for
+  the room twice and no `pop` failed half way (1.3 to 2.5 times). After a failure put back the job that the message names (`tsvz append`), delete a line
+  that nobody wrote by hand before the next `pop`, then `scrub`: a `scrub` keeps the line.
 - Why: a client cannot tell which servers write so, and to ask for room twice would refuse what goes through on the others. A made-up line in a job list
   is worse than a refusal: it is a job that a later `pop` hands out and a program runs.
 - Revisit when: somebody loses a job so, or 0.2.16's synced filler ends the made-up lines.

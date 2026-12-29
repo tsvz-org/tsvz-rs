@@ -175,7 +175,8 @@ as before. Restart a running `tsvz serve` after upgrading.
   (`.tsvz-room-<number>`) that goes again before the store changes. A kill can leave it, with rows in it: the next rewrite of the same file removes it, or
   you do; once another file has been moved into the store's place (`mv`), remove it by hand (the number in its name is that of the file that was there).
   A write that fails before the cut is undone; on a share whose server writes each block anew (btrfs, ZFS), and nearly full, a `scrub` or a `clear` can
-  still fail half way, and leave a line that nobody wrote. Keep room for three times the store on such a share.
+  still fail half way, and leave a line that nobody wrote; on a mount with `sync` so can a `pop` or a `delete` from a job list, some of which did with room
+  for 4 times the list. There, make room, or run `tsvz` on the server itself.
 - **A `scrub` gets through beside a program that appends whole lines with `>>`,** however fast, to a store of some MB too, where 0.2.14 mostly gave up.
   What comes in the instant of the cut is lost, with exit 0 and no message: beside scripts and loggers that is rare, as before (5 of 7,500 `scrub`s). Beside
   thousands of rows a second, where 0.2.14 gave up and lost none, it is not: 41 of 600 beside 10,000 a second ([docs/limitations.md](docs/limitations.md)).
