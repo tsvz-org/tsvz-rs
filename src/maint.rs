@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::escape;
-use crate::inplace::{self, Form, New};
+use crate::inplace::{self, Beside, Form, New};
 use crate::loose;
 use crate::name::Codec;
 use crate::parts::{self, Stamp};
@@ -301,8 +301,7 @@ struct How<'a> {
     /// What other programs have appended since the read stays, behind the new content: this one leaves a reader in the
     /// state that the old one left it in, as for any row that is appended after a scrub. Else the part is read again.
     keep: bool,
-    /// Nothing is written beside a program that appends to the part without a pause ([`inplace::streams`]): the cut would take a row of it. (What a `clear`
-    /// takes so is as if it had come before that.)
+    /// Nothing is written beside a program that appends to the part without a pause ([`inplace::who_appends`]).
     yields: bool,
     /// The part's old bytes are first copied to a `.damaged-` backup ([`copy_damaged`]), just before the rewrite, once
     /// the part is the one read and holds other bytes. The backup's path is put here, for the caller to tell
@@ -319,7 +318,7 @@ struct How<'a> {
 /// Make `new` a part's bytes in place, keeping the file (§18.7, §19.8: [`inplace::over`]), under the write lock, for which
 /// other writers wait no longer than this takes: the part was read without it (but for a later try's read), and `took` tells
 /// what they have done to it since.
-/// Ok(None): it is to be read again ([`held_now`]), or a program appends to it without a pause ([`inplace::streams`]);
+/// Ok(None): it is to be read again ([`held_now`]), or a program appends to it without a pause ([`inplace::who_appends`]);
 /// Ok(Some(false)): it already held these bytes.
 fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Option<bool>, Error> {
     let io = |e: io::Error| Error::io(path, e);
@@ -332,14 +331,19 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
         }
     };
     let file = held.file();
-    if how.yields && inplace::streams(file).map_err(io)? {
-        return Ok(None);
+    let mut beside = Beside::Nobody;
+    if how.yields {
+        match inplace::who_appends(file).map_err(io)? {
+            Some(known) => beside = known,
+            None => return Ok(None),
+        }
     }
-    let (old, beside) = match held_now(path, file, took)? {
+    let old = match held_now(path, file, took)? {
         Some(now) if now.appended.is_empty() || how.keep => {
             let since = &now.bytes[took.stamp.size as usize..];
             new.add(since, &now.appended);
-            (now.bytes, !now.appended.is_empty())
+            beside = beside.or(!now.appended.is_empty());
+            now.bytes
         }
         _ => return Ok(None),
     };
@@ -3107,9 +3111,9 @@ mod tests {
 
     #[cfg(feature = "cli")]
     #[test]
-    fn a_part_that_a_program_goes_on_appending_to_is_cut_and_keeps_its_rows() {
+    fn a_part_that_a_program_goes_on_appending_to_keeps_its_rows() {
         for name in ["s.tsvz", "s.tsvz.gz", "s.tsvz.zst", "s.tsv", "jobs.tsv"] {
-            // (one row, some, and one at each look: then it is cut after a while all the same)
+            // (one row, some, and one at each look: then it is not cut, and what is left is passed over)
             for (rows, times) in [(3, 1), (3, 3), (3, usize::MAX), (900, 3), (900, usize::MAX)] {
                 let what = format!("{name} {rows} {times}");
                 let dir = tempfile::tempdir().unwrap();
@@ -3154,38 +3158,66 @@ mod tests {
                     line.is_empty() || line.starts_with(b"#_r") || line.starts_with(b"##")
                 };
                 let long = text.trim_ascii_end().split(|b| *b == b'\n').any(odd);
-                assert!(!long || name.contains("z."), "{what}");
+                assert!(
+                    !long || times == usize::MAX || name.contains("z."),
+                    "{what}"
+                );
             }
         }
     }
 
     #[test]
-    fn beside_a_program_that_appends_without_a_pause_nothing_is_rewritten() {
+    fn a_store_beside_a_program_that_never_pauses_is_rewritten_but_beside_one_on_another_host() {
+        // On a local disk no row is lost, and what is left uncut is passed over until the next scrub.
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
-        fs::write(&p, "a\t1\na\t2\n").unwrap();
-        let file = p.clone();
-        crate::write::another_program(move |at| {
-            assert!(at != "written", "it is rewritten");
-            if at == "waits" {
-                unlocked(&file, "w\t1\n")();
-            }
-        });
+        let old = "a\t1\na\t2\n".repeat(9);
+        fs::write(&p, &old).unwrap();
+        let beside = |steps: &'static [&'static str]| {
+            let (file, count) = (p.clone(), Arc::new(Mutex::new(0)));
+            let rows = count.clone();
+            crate::write::another_program(move |at| {
+                if steps.contains(&at) {
+                    let mut n = count.lock().unwrap();
+                    unlocked(&file, format!("w{n}\t1\n"))();
+                    *n += 1;
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
+            });
+            rows
+        };
+        let rows_of = |n: usize| (0..n).map(|i| format!("w{i}\t1\n")).collect::<String>();
+        let came = beside(&["written", "cuts"]);
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        crate::write::another_program(|_| ());
+        let all = "#_version_#\t1\na\t2\n".to_string() + &rows_of(*came.lock().unwrap());
+        let left = fs::read_to_string(&p).unwrap();
+        let passed = left
+            .lines()
+            .filter(|line| line.starts_with("#_rewriting_#"));
+        assert_eq!(passed.count(), 1);
+        assert_eq!(rows(&p).len(), *came.lock().unwrap() + 1);
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        assert!(fs::read_to_string(&p).unwrap() == all);
+        // So too on a network mount beside one on this host. Beside one on another, where it could not be cut each time, nothing is written.
+        parts::ON_NFS.with(|on| on.set(true));
+        fs::write(&p, &old).unwrap();
+        let came = beside(&["waits", "cuts"]);
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        crate::write::another_program(|_| ());
+        assert_eq!(rows(&p).len(), *came.lock().unwrap() + 1);
+        fs::write(&p, &old).unwrap();
+        let came = beside(&["asks"]);
         let e = scrub(&p, &opts()).unwrap_err().to_string();
         assert!(e.contains("kept changing"), "{e}");
-        let left = fs::read_to_string(&p).unwrap();
-        assert_eq!(left.replace("w\t1\n", ""), "a\t1\na\t2\n");
         crate::write::another_program(|_| ());
-        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
-        assert_eq!(rows(&p), [["a", "2"], ["w", "1"]]);
-        // A `clear` goes on: a row that it takes in the end is as one that came before it.
-        for name in ["s.tsvz", "s.tsv"] {
-            let p = dir.path().join(name);
-            fs::write(&p, "a\t1\n").unwrap();
-            crate::write::another_program(|at| assert!(at != "waits"));
-            assert_eq!(clear(&p, &opts()).unwrap(), Outcome::Written);
-            crate::write::another_program(|_| ());
-        }
+        let rows = rows_of(*came.lock().unwrap());
+        assert_eq!(fs::read_to_string(&p).unwrap(), old + &rows);
+        // (a `clear` goes on)
+        crate::write::another_program(|at| assert!(at != "waits" && at != "asks"));
+        assert_eq!(clear(&p, &opts()).unwrap(), Outcome::Written);
+        crate::write::another_program(|_| ());
+        parts::ON_NFS.with(|on| on.set(false));
     }
 
     #[test]

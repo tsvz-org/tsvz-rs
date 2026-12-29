@@ -513,14 +513,17 @@ fn kept(_fs: &libc::statfs) -> bool {
     false
 }
 
-/// The file systems that write each block anew, or may do so out of sight, at a server, by the type that Linux gives their mounts. A write over old
-/// content needs room there as well: on a full disk it stops half way, and the old content cannot be put back either. On every other one it
-/// goes over the blocks that are there. TSVZ.py has the same list (`_WRITES_ANEW`): change both.
+/// The file systems that write each block anew, by the type that Linux gives their mounts. A write over old content needs room there as well: on a full
+/// disk it stops half way, and the old content cannot be put back either. On every other one but those of [`SERVED`] it goes over the blocks that are
+/// there. TSVZ.py has both in one list (`_WRITES_ANEW`): change it too.
 #[cfg(target_os = "linux")]
 const WRITES_ANEW: &[&str] = &[
-    "btrfs",
-    "zfs",
-    "bcachefs", // (but where `nocow` is set)
+    "btrfs", "zfs", "bcachefs", // (but where `nocow` is set)
+];
+
+/// Those that a server keeps: it may write each block anew out of sight, and other hosts can append to a file there.
+#[cfg(target_os = "linux")]
+const SERVED: &[&str] = &[
     "nfs",
     "nfs4",
     "cifs",
@@ -540,19 +543,38 @@ const WRITES_ANEW: &[&str] = &[
     "fuse.ceph-fuse",
 ];
 
-/// Whether `file` can be written over without room for more: not where [`WRITES_ANEW`] names its file system. (One that cannot be found
-/// out is taken for one that can.)
+/// Whether `file` can be written over without room for more: not where [`WRITES_ANEW`] or [`SERVED`] names its file system. (One that
+/// cannot be found out is taken for one that can.)
 #[cfg(target_os = "linux")]
 pub(crate) fn overwrites(file: &std::fs::File) -> bool {
+    match type_of(file).as_deref() {
+        Some("fuse.mergerfs") => branch(file).is_none_or(|kept| overwrites(&kept)),
+        Some("overlay" | "fuse.fuse-overlayfs") => !counts_no_inodes(file),
+        kind => !kind.is_some_and(|kind| WRITES_ANEW.contains(&kind) || SERVED.contains(&kind)),
+    }
+}
+
+/// Whether a server keeps `file` ([`SERVED`]).
+#[cfg(target_os = "linux")]
+pub(crate) fn served(file: &std::fs::File) -> bool {
+    match type_of(file).as_deref() {
+        Some("fuse.mergerfs") => branch(file).is_some_and(|kept| served(&kept)),
+        kind => kind.is_some_and(|kind| SERVED.contains(&kind)),
+    }
+}
+
+/// The type of the mount that `file` is on.
+#[cfg(target_os = "linux")]
+fn type_of(file: &std::fs::File) -> Option<String> {
     use std::os::fd::AsRawFd;
+    #[cfg(test)]
+    if ON_NFS.with(|on| on.get()) {
+        return Some("nfs4".into());
+    }
     let read =
         |path: &str| String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned();
     let info = read(&format!("/proc/self/fdinfo/{}", file.as_raw_fd()));
-    match mount_type(&info, &read("/proc/self/mountinfo")) {
-        Some("fuse.mergerfs") => branch(file).is_none_or(|kept| overwrites(&kept)),
-        Some("overlay" | "fuse.fuse-overlayfs") => !counts_no_inodes(file),
-        kind => !kind.is_some_and(|kind| WRITES_ANEW.contains(&kind)),
-    }
+    mount_type(&info, &read("/proc/self/mountinfo")).map(String::from)
 }
 
 /// The type of the mount that an open file is on, of which `info` is /proc/self/fdinfo's text and `mounts` /proc/self/mountinfo's. (By the mount's
@@ -600,6 +622,15 @@ pub(crate) fn overwrites(_file: &std::fs::File) -> bool {
     false
 }
 
+/// Not asked for elsewhere: how a client there sees what another host appends is not known.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn served(_file: &std::fs::File) -> bool {
+    #[cfg(test)]
+    return ON_NFS.with(|on| on.get());
+    #[cfg(not(test))]
+    false
+}
+
 /// How many times this thread listed a store's parts: for tests.
 #[cfg(test)]
 pub(crate) fn listings() -> usize {
@@ -630,6 +661,8 @@ thread_local! {
     static AHEAD: std::cell::Cell<i128> = const { std::cell::Cell::new(0) };
     /// Where this thread's clock stands ([`Stopped`]).
     static STOPPED: std::cell::Cell<Option<i128>> = const { std::cell::Cell::new(None) };
+    /// This thread finds every file on an NFS mount: for tests.
+    pub(crate) static ON_NFS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The unnumbered part 0 of `store`, the store's own path (§17.1).
