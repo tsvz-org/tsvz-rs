@@ -1465,6 +1465,9 @@ fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
 /// then nothing goes into the file behind so many pages, as on a full disk where a copy shares its blocks
 /// (`cp` on XFS makes such ones). With `SHIM_ROW` another program appends that just before the place of the first copy, of which only a
 /// piece goes in then. With `SHIM_ROOT` only the blocks are free that are kept back for root, which the command runs as where that is 1.
+/// `SHIM_QUOTA` bytes may be added, which no figure says; as on NFS a refused write behind the store is in it by a part. What a file took is back once
+/// it is cut to nothing. As the trial beside the store has its first bytes, `SHIM_THEN` is run; making it fails with `SHIM_SHUT`, removing it while it is
+/// open where `SHIM_BUSY` is set, and its new owner is told by a file at `SHIM_OWNED`.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const BAD_WRITE: &str = r#"#define _GNU_SOURCE
 #include <dlfcn.h>
@@ -1479,6 +1482,8 @@ const BAD_WRITE: &str = r#"#define _GNU_SOURCE
 #include <sys/uio.h>
 #include <unistd.h>
 static long set(const char *name) { char *s = getenv(name); return s ? atol(s) : -1; }
+static long took; // (of the quota)
+static int over_quota(size_t n) { long most = set("SHIM_QUOTA"); if (most < 0 || took + (long)n <= most) { took += n; return 0; } errno = EDQUOT; return 1; }
 static int bad(void) { static int n; long at = set("SHIM_BAD"); if (++n < at || at < 1 || (n > at && set("SHIM_MORE") < 0)) return 0; errno = set("SHIM_ERRNO"); return 1; }
 ssize_t writev(int fd, const struct iovec *v, int c) {
 	ssize_t (*real)(int, const struct iovec *, int) = dlsym(RTLD_NEXT, "writev");
@@ -1493,7 +1498,40 @@ ssize_t writev(int fd, const struct iovec *v, int c) {
 		close(other);
 		return real(fd, &some, 1);
 	}
+	size_t n = 0;
+	for (int i = 0; i < c; i++) n += v[i].iov_len;
+	if (over_quota(n)) { real(fd, v, 1); errno = EDQUOT; return -1; }
 	return bad() ? -1 : real(fd, v, c);
+}
+ssize_t write(int fd, const void *b, size_t n) {
+	ssize_t (*real)(int, const void *, size_t) = dlsym(RTLD_NEXT, "write");
+	char *then = getenv("SHIM_THEN");
+	if (fd < 3) return real(fd, b, n);
+	if (set("SHIM_PAGES") >= 0) { errno = ENOSPC; return -1; }
+	if (over_quota(n)) return -1;
+	ssize_t done = real(fd, b, n);
+	if (then) {
+		unsetenv("LD_PRELOAD");
+		unsetenv("SHIM_THEN");
+		if (system(then)) abort();
+	}
+	return done;
+}
+int ftruncate64(int fd, off64_t len) {
+	int (*real)(int, off64_t) = dlsym(RTLD_NEXT, "ftruncate64");
+	if (!len) took = 0;
+	return real(fd, len);
+}
+int unlink(const char *p) {
+	int (*real)(const char *) = dlsym(RTLD_NEXT, "unlink");
+	static int n;
+	if (set("SHIM_BUSY") > 0 && !n++) { errno = EBUSY; return -1; }
+	return real(p);
+}
+int fchown(int fd, uid_t u, gid_t g) {
+	int (*real)(int, uid_t, gid_t) = dlsym(RTLD_NEXT, "fchown");
+	if (getenv("SHIM_OWNED")) close(creat(getenv("SHIM_OWNED"), 0600));
+	return real(fd, u, g);
 }
 ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) {
 	ssize_t (*real)(int, const void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pwrite64");
@@ -1516,6 +1554,7 @@ int open64(const char *p, int flags, ...) {
 	va_start(more, flags);
 	int mode = va_arg(more, int);
 	va_end(more);
+	if (flags & O_EXCL && set("SHIM_SHUT") > 0) { errno = set("SHIM_SHUT"); return -1; }
 	return real(strcmp(p, "/proc/self/mountinfo") ? p : mounts, flags, mode);
 }
 uid_t geteuid(void) { uid_t (*real)(void) = dlsym(RTLD_NEXT, "geteuid"); return set("SHIM_ROOT") < 0 ? real() : !set("SHIM_ROOT"); }
@@ -1660,18 +1699,10 @@ fn root_scrubs_several_parts_with_the_blocks_that_are_kept_back_for_it() {
 fn without_room_nothing_is_written_over_where_the_old_bytes_may_not_go_back() {
     // btrfs writes elsewhere than over a block, and so can the server of a network share: on a nearly full disk that stopped half way,
     // the old content did not go back, and half of the rows were lost. Under a limit on the file's size alone there is room.
-    use std::os::fd::AsRawFd;
     let tools = tempfile::tempdir().unwrap();
     let so = shim(tools.path(), BAD_WRITE);
     let rows: String = (0..3000).map(|i| format!("k{}\t{i}\n", i % 1000)).collect();
     let jobs: String = (0..1500).map(|i| format!("job{i}\n")).collect();
-    // (the number of the mount that a file is on)
-    let mount_of = |file: &Path| {
-        let file = fs::File::open(file).unwrap();
-        let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).unwrap();
-        let number = info.lines().find_map(|line| line.strip_prefix("mnt_id:"));
-        number.unwrap().trim().to_string()
-    };
     let branch = Path::new("/proc/version"); // (on another mount than the store)
     // `args` on `begun` on a mount of the type `kind`, full or not, for mergerfs with the file on one of the type `under`, if it says so, and for
     // an overlay with that one's count of inodes. Whether it goes through.
@@ -1680,8 +1711,7 @@ fn without_room_nothing_is_written_over_where_the_old_bytes_may_not_go_back() {
         let file = dir.path().join(args[1]);
         fs::write(&file, begun).unwrap();
         let mounts = tools.path().join("mounts");
-        let line = |number, kind| format!("{number} 1 0:5 / /m rw master:1 - {kind} a rw\n");
-        let lines = line(mount_of(&file), kind) + &line(mount_of(branch), under);
+        let lines = mounted(&file, kind) + &mounted(branch, under);
         fs::write(&mounts, lines).unwrap();
         let mut run = Command::new("sh");
         run.current_dir(dir.path()).args(["-c", sh, "sh"]);
@@ -1726,6 +1756,175 @@ fn without_room_nothing_is_written_over_where_the_old_bytes_may_not_go_back() {
     for (under, over) in [("", true), ("xfs", true), ("btrfs", false)] {
         let done = run(plain, scrub, &rows, ("fuse.mergerfs", under), true);
         assert_eq!(done, over, "{under}");
+    }
+}
+
+/// The line of `/proc/self/mountinfo` for the mount that `file` is on, as one of the type `kind`.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn mounted(file: &Path, kind: &str) -> String {
+    use std::os::fd::AsRawFd;
+    let file = fs::File::open(file).unwrap();
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).unwrap();
+    let number = info.lines().find_map(|line| line.strip_prefix("mnt_id:"));
+    let number = number.unwrap().trim();
+    format!("{number} 1 0:5 / /m rw master:1 - {kind} a rw\n")
+}
+
+/// The names in `dir`, in their order.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn names_in(dir: &Path) -> Vec<String> {
+    let names = fs::read_dir(dir).unwrap();
+    let mut names: Vec<String> = names
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_rewrite_on_a_share_is_refused_before_it_touches_a_file_that_may_not_grow() {
+    // A share's figure for its free room says nothing of a user's quota: the rewrite began, and left the file longer by what the server took of a
+    // refused write.
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::ExitStatusExt;
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let rows: String = (0..3000).map(|i| format!("k{}\t{i}\n", i % 1000)).collect();
+    let values: String = (0..900).map(|i| format!("k{i}\tv\n")).collect();
+    let jobs: String = (0..1500).map(|i| format!("job{i}\n")).collect();
+    let long = "a\t".to_string() + &"v".repeat(30_000) + "\n";
+    let gz = {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        std::io::Write::write_all(&mut gz, rows.as_bytes()).unwrap();
+        gz.finish().unwrap()
+    };
+    let scrub = &["scrub", "s.tsvz"][..];
+    let pop = &["popitem", "jobs.tsv", "first"][..];
+    for (args, files, target) in [
+        (scrub, vec![("s.tsvz", rows.clone().into_bytes())], 0),
+        // (its last line has no end: that is mended before the copy is made)
+        (scrub, vec![("s.tsvz", (rows.clone() + "k1\t2").into())], 0),
+        // (longer afterwards, by the line of the version)
+        (scrub, vec![("s.tsvz", values.into())], 0),
+        (&["scrub", "s.tsvz.gz"], vec![("s.tsvz.gz", gz)], 0),
+        (pop, vec![("jobs.tsv", jobs.clone().into())], 0),
+        (pop, vec![("jobs.tsv", jobs.trim_end().into())], 0),
+        // (of several parts the one that the others are compacted into grows)
+        (
+            scrub,
+            vec![
+                ("s.tsvz", long.into()),
+                ("s.tsvz.1", rows.into()),
+                ("s.tsvz.2", "z\t1\n".into()),
+            ],
+            1,
+        ),
+    ] {
+        // How the command ends; whether the file is another one then.
+        let run = |vars: &[(&str, &str)]| {
+            let dir = tempfile::tempdir().unwrap();
+            for (name, bytes) in &files {
+                fs::write(dir.path().join(name), bytes).unwrap();
+            }
+            let file = dir.path().join(files[target].0);
+            let mounts = tools.path().join("mounts");
+            fs::write(&mounts, mounted(&file, "nfs4")).unwrap();
+            let begun = fs::metadata(&file).unwrap();
+            let mut run = tsvz();
+            run.current_dir(dir.path()).args(args);
+            run.env("LD_PRELOAD", &so).env("SHIM_MOUNTS", &mounts);
+            let out = run.envs(vars.iter().copied()).output().unwrap();
+            let what = format!("{args:?} {vars:?} {:?} {}", out.status, text(&out.stderr));
+            let (now, left) = (fs::metadata(&file).unwrap(), names_in(dir.path()));
+            assert!(
+                left.iter().eq(files.iter().map(|(name, _)| name)),
+                "{what}: {left:?}"
+            );
+            let time = |m: &fs::Metadata| (m.mtime(), m.mtime_nsec());
+            let same = fs::read(&file).unwrap() == files[target].1 && time(&begun) == time(&now);
+            assert_eq!(out.status.success(), !same, "{what}");
+            (what, same, out.status)
+        };
+        assert!(!run(&[]).1);
+        // Whatever the quota has room for: as it was, or done.
+        let mut refused = 0;
+        for quota in (0..120_000).step_by(1500) {
+            let (what, same, _) = run(&[("SHIM_QUOTA", &quota.to_string())]);
+            assert!(!same || what.contains("Disk quota exceeded"), "{what}");
+            refused += usize::from(same);
+        }
+        assert!((10..78).contains(&refused), "{args:?}: {refused}");
+        // An asynchronous mount tells it at the sync, and some servers as the file is made.
+        let quota = libc::EDQUOT.to_string();
+        for vars in [
+            &[("SHIM_BAD", "1"), ("SHIM_ERRNO", &quota)][..],
+            &[("SHIM_SHUT", &quota)],
+        ] {
+            let (what, same, _) = run(vars);
+            assert!(same && what.contains("Disk quota exceeded"), "{what}");
+        }
+        // In a folder that takes no file the figure decides.
+        let shut = ("SHIM_SHUT", &*libc::EACCES.to_string());
+        assert!(!run(&[shut]).1);
+        assert!(run(&[shut, ("SHIM_ROOT", "0")]).1);
+        // Where an open file cannot be removed it goes later.
+        assert!(!run(&[("SHIM_BUSY", "1")]).1);
+        // A kill as the trial is written.
+        let (what, same, status) = run(&[("SHIM_THEN", "kill -9 $PPID")]);
+        assert!(same && status.signal() == Some(libc::SIGKILL), "{what}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn the_trial_beside_a_store_is_no_part_of_it() {
+    // Seen by its name, where the server keeps that while the file is open. It lies where the store grows, not where a link to that is.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let rows: String = (0..3000).map(|i| format!("k{}\t{i}\n", i % 1000)).collect();
+    for parts in [1, 3] {
+        let (dir, links) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let names = ["s.tsvz", "s.tsvz.1", "s.tsvz.2"];
+        for (n, name) in names[..parts].iter().enumerate() {
+            let text = if n == 1 || parts == 1 { &rows } else { "" };
+            fs::write(dir.path().join(name), text).unwrap();
+            std::os::unix::fs::symlink(dir.path().join(name), links.path().join(name)).unwrap();
+        }
+        let (mounts, owned) = (tools.path().join("mounts"), tools.path().join("owned"));
+        fs::write(&mounts, mounted(&dir.path().join("s.tsvz"), "nfs4")).unwrap();
+        let _ = fs::remove_file(&owned);
+        let mut scrub = tsvz();
+        scrub.current_dir(links.path()).args(["scrub", "s.tsvz"]);
+        scrub.env("LD_PRELOAD", &so).env("SHIM_MOUNTS", &mounts);
+        scrub.env("SHIM_BUSY", "1").env("SHIM_OWNED", &owned);
+        scrub
+            .env("DIR", dir.path())
+            .env("TSVZ", env!("CARGO_BIN_EXE_tsvz"));
+        // (`set` waits for the lock where the part is the one that is rewritten)
+        let then = "ls -a \"$DIR\"; \"$TSVZ\" len s.tsvz; printf 'w\\t1\\n' >> s.tsvz.2; \"$TSVZ\" set s.tsvz x 1 &";
+        let then = if parts == 1 {
+            then.replace("s.tsvz.2", "s.tsvz")
+        } else {
+            then.into()
+        };
+        let out = scrub.env("SHIM_THEN", then).output().unwrap();
+        let (said, what) = (text(&out.stdout), text(&out.stderr));
+        assert_eq!(out.status.code(), Some(0), "{what}");
+        assert!(
+            said.contains("\n.tsvz-room-") && said.contains("\n1000\n"),
+            "{said} {what}"
+        );
+        assert_eq!(names_in(dir.path()), names[..parts]);
+        assert!(owned.exists(), "it counts for the store's owner");
+        let out = tsvz()
+            .arg("read")
+            .arg(dir.path().join("s.tsvz"))
+            .output()
+            .unwrap();
+        let read = text(&out.stdout);
+        assert_eq!(read.lines().count(), 1002);
+        assert!(read.contains("w\t1\n") && read.contains("x\t1\n"));
     }
 }
 

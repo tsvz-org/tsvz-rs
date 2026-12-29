@@ -357,7 +357,7 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
                 *kept = Some(copy_damaged(path, &part, &old)?);
             }
             let alone = how.rows_of.is_empty();
-            inplace::over(file, old, new, alone, beside, touched).map_err(io)
+            inplace::over(file, path, old, new, alone, beside, touched).map_err(io)
         })();
         if let (Some(mode), false, Err(_)) = (narrowed, *touched, &written) {
             let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
@@ -409,7 +409,7 @@ fn local_timestamp() -> String {
 
 /// Give a new file, which its owner alone may open yet, the owner and group of the part `part` describes, or its group
 /// alone, where that is allowed.
-fn match_owner(copy: &File, part: &std::fs::Metadata) {
+pub(crate) fn match_owner(copy: &File, part: &std::fs::Metadata) {
     use std::os::unix::fs::{MetadataExt, fchown};
     let gid = Some(part.gid());
     let _ = fchown(copy, Some(part.uid()), gid).or_else(|_| fchown(copy, None, gid));

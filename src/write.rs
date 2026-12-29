@@ -879,7 +879,7 @@ pub(crate) fn another_program(act: impl FnMut(&str) + 'static) {
 /// Where another program can come between two steps of an append, for a test ([`MEANWHILE`]): once the
 /// parts are `listed`, the part `opened`, or found `gone`, its size `sized`, and while a file that did not
 /// hold still is `waited` for. And of a rewrite ([`crate::inplace`]): as it looks whether another program pauses (`waits`), once its
-/// end is `looked` at, the first copy `copied` and the content `written`, and, before each look for what came, as it `cuts` the file, and as it waits for
+/// room is `tried` and its end `looked` at, the first copy `copied` and the content `written`, and, before each look for what came, as it `cuts` the file, and as it waits for
 /// one that is at work (`settles`).
 pub(crate) fn meanwhile(_at: &str) {
     #[cfg(test)]

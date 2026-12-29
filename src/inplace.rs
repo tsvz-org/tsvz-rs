@@ -16,13 +16,15 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, IoSlice, Seek, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use hashbrown::HashSet;
 
 use crate::codec;
 use crate::loose;
+use crate::maint::match_owner;
 use crate::name::Codec;
 use crate::parts;
 use crate::write::{meanwhile, sync};
@@ -350,7 +352,6 @@ impl First {
     fn place(&self, file: &File, now: &mut Ends, stop: u64, came: &mut Vec<u8>) -> io::Result<()> {
         let before = (self.form.start(now.end, stop) - now.end) as usize;
         let len = before + self.bytes.len() + SLACK;
-        room(file, now.end, len)?;
         let (lead, blank) = (
             &self.bytes[..self.lead],
             vec![self.form.blank(); CHUNK.min(len)],
@@ -368,6 +369,8 @@ impl First {
 ///
 /// `beside`: another program has appended since the file was read ([`cut`]).
 ///
+/// `path`: where the caller has opened it, for a file beside it ([`trial`]).
+///
 /// Whatever fails, the old content is put back, and the error has changed nothing ([`Ends::back`]). `touched` is set where that fails too, or
 /// where the new content is there and only the cut fails: a row that it does not hold can be out of the file then.
 ///
@@ -377,6 +380,7 @@ impl First {
 /// are errors.
 pub(crate) fn over(
     file: &File,
+    path: &Path,
     old: Vec<u8>,
     mut new: New,
     alone: bool,
@@ -405,14 +409,14 @@ pub(crate) fn over(
         let whole = page && matches!(form.codec, None | Some(Codec::Gzip));
         cuts = match whole {
             true => at_once(file, &mut new, &mut now),
-            false => twice(file, old, &mut new, same, &mut now),
+            false => twice(file, path, old, &mut new, same, &mut now),
         };
         if let Err(e) = &cuts {
             *touched = !now.back(file, form);
             // (past a limit on the file's size the disk can have room)
             let limited = e.raw_os_error() == Some(libc::EFBIG);
             let fits =
-                || parts::overwrites(file) || limited && room(file, 0, new.bytes.len()).is_ok();
+                || parts::overwrites(file) || limited && room(file, path, 0, &[&new.bytes]).is_ok();
             if !whole && alone && !*touched && no_room(e) && fits() {
                 cuts = at_once(file, &mut new, &mut now);
                 *touched = cuts.is_err() && !now.back(file, form);
@@ -474,35 +478,46 @@ impl Ends {
 /// one.
 fn twice(
     file: &File,
+    path: &Path,
     old: Vec<u8>,
     new: &mut New,
     same: usize,
     now: &mut Ends,
 ) -> io::Result<bool> {
     let (form, at) = (new.form, now.at as usize);
-    room(file, now.end, new.bytes.len() - at)?;
     let open = match form.codec {
         Some(codec) => codec::ends_within_line(codec, &old[..], now.end)?,
         None => !old.is_empty() && !old.ends_with(b"\n"),
     };
+    let line = memchr::memrchr(b'\n', &old).map_or(0, |i| i + 1) as u64; // (where the last one begins)
+    drop(old);
+    let mut first = First::of(new, at, now.end, open)?;
+    // All that `First::place` is to put behind the old content, and the end of its last line, before a byte of the file changes: the copy, in front
+    // of it what the new content is longer, and what stays empty.
+    let before = (form.start(now.end + 1, new.bytes.len() as u64) - now.end) as usize;
+    let longer = new.bytes.get(now.end as usize..).unwrap_or_default();
+    let longer = &longer[..longer.len().min(before)];
+    let blank = vec![form.blank(); before - longer.len() + SLACK];
+    room(file, path, now.end, &[&first.bytes, longer, &blank])?;
+    meanwhile("tried");
     if open && form.codec.is_none() {
         // The last line has no end. It gets one, and that is synced, before the copy is there: where a power cut takes this page
         // and not one of the copy's, zero bytes would stand on that line.
         if form.strict {
             // (in a store it was never committed: it goes)
-            let line = memchr::memrchr(b'\n', &old).map_or(0, |i| i + 1);
-            write_at(file, &vec![b'\n'; old.len() - line], line as u64)?;
+            write_at(file, &vec![b'\n'; (now.end - line) as usize], line)?;
         } else {
             let mut came = Vec::new();
             let put = append(file, now, &mut [IoSlice::new(b"\n")], &mut came);
             new.bytes.extend_from_slice(&came);
             put?;
             now.stays = now.end;
+            if !came.is_empty() {
+                first = First::of(new, at, now.end, open)?; // (they can go on with that line)
+            }
         }
         synced(file)?;
     }
-    drop(old);
-    let mut first = First::of(new, at, now.end, open)?;
     // Rows that have come by now are in the copy too. (Of a line whose end is still to come no piece goes into it: that could be a key that is there.)
     let mut came = behind(file, now.end)?;
     now.end += came.len() as u64;
@@ -837,11 +852,18 @@ fn synced(file: &File) -> io::Result<()> {
     sync(file, File::sync_all)
 }
 
-/// An error where there is no room for `len` bytes more behind `end` in `file`: a write finds that out only once it has taken all
-/// there is. What other programs write there just then fails, and one past a limit on the file's size can end this one.
-fn room(file: &File, end: u64, len: usize) -> io::Result<()> {
-    if end + len as u64 > limit() {
+/// An error where there is no room for `data` behind `end` in `file`, which is at `path`: a write finds that out only once it has taken all
+/// there is. What other programs write there just then fails, and one past a limit on the file's size can end this one. Where a write that
+/// fails may not be undone (not [`parts::overwrites`]) a [`trial`] says it, else, and where none can be made, the file system's own figure.
+fn room(file: &File, path: &Path, end: u64, data: &[&[u8]]) -> io::Result<()> {
+    let len: u64 = data.iter().map(|d| d.len() as u64).sum();
+    if end + len > limit() {
         return Err(io::Error::from_raw_os_error(libc::EFBIG));
+    }
+    if !parts::overwrites(file) {
+        if let Some(tried) = trial(file, path, data) {
+            return tried;
+        }
     }
     // SAFETY: an all-zero statvfs is valid, and fstatvfs only writes to it.
     let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -854,10 +876,45 @@ fn room(file: &File, end: u64, len: usize) -> io::Result<()> {
     #[allow(clippy::unnecessary_cast)] // (narrower on some systems)
     let free = surely_free(blocks as u64, fs.f_frsize as u64);
     // (some network and FUSE file systems count nothing)
-    if asked == 0 && fs.f_blocks > 0 && free < len as u64 {
+    if asked == 0 && fs.f_blocks > 0 && free < len {
         return Err(io::Error::from_raw_os_error(libc::ENOSPC));
     }
     Ok(())
+}
+
+/// Whether `data` has room, tried in a file beside `file`, which goes again: the figure of a network share knows no user's quota, and counts
+/// what the server's disk keeps back for root; and NFS has a refused write in the file's length, which does not say how far it got. None where
+/// that cannot be told: no file can be made there, or it is on another file system (a file that is mounted alone).
+fn trial(file: &File, path: &Path, data: &[&[u8]]) -> Option<io::Result<()>> {
+    // (where a link leads, the file grows; and no part has such a name)
+    let beside = path.canonicalize().ok()?;
+    let beside = beside.with_file_name(format!(".tsvz-room-{}", parts::now_ns()));
+    let mut new = File::options();
+    let tried = new.write(true).create_new(true).mode(0o600).open(&beside);
+    let tried = tried.and_then(|mut new| {
+        // (at once: a kill leaves nothing then)
+        let gone = std::fs::remove_file(&beside);
+        let written = (|| {
+            let (here, there) = (new.metadata()?, file.metadata()?);
+            if here.dev() != there.dev() {
+                return Err(io::ErrorKind::CrossesDevices.into());
+            }
+            match_owner(&new, &there); // (whose quota it counts for)
+            data.iter().try_for_each(|d| new.write_all(d))?;
+            sync(&new, File::sync_all)
+        })();
+        // The room is back as this is answered; an NFS client has a removed file go only some time after its close.
+        let _ = new.set_len(0);
+        drop(new);
+        if gone.is_err() {
+            let _ = std::fs::remove_file(&beside); // (some SMB servers remove no open file)
+        }
+        written
+    });
+    match tried {
+        Err(e) if !no_room(&e) => None,
+        tried => Some(tried),
+    }
 }
 
 /// What `blocks` free blocks of `size` bytes are sure to hold. One can be only begun: an NFS client counts in blocks of its write size and
@@ -1193,7 +1250,7 @@ pub(crate) mod tests {
             let act = || {
                 let mut new = strict(&name, &format!("#_version_#\t1\n{rows}"));
                 new.add(&set, rule.as_bytes());
-                over(&opened(&p), begun.clone(), new, true, false, &mut false).unwrap();
+                over(&opened(&p), &p, begun.clone(), new, true, false, &mut false).unwrap();
             };
             cut_everywhere(&p, &p, &begun, act, &name);
         }
@@ -1218,7 +1275,7 @@ pub(crate) mod tests {
                 }
             });
             let new = strict("s.tsvz", &rows);
-            over(&opened(&p), old.into(), new, true, false, &mut false).unwrap();
+            over(&opened(&p), &p, old.into(), new, true, false, &mut false).unwrap();
             for p in [p, other] {
                 let read = read(&p, &p, &std::fs::read(&p).unwrap());
                 assert_eq!(read.len(), 900, "{p:?}");
@@ -1249,6 +1306,46 @@ pub(crate) mod tests {
             assert!(surely_free(blocks, 524_288) <= free, "{free}");
         }
         assert_eq!((surely_free(0, 4096), surely_free(3, 4096)), (0, 8192));
+    }
+
+    #[test]
+    fn a_trial_on_another_file_system_than_the_file_says_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        std::fs::write(&p, "").unwrap();
+        let of = |file: &File| trial(file, &p, &[b"a\t1\n"]).map(|tried| tried.is_ok());
+        assert_eq!(of(&opened(&p)), Some(true));
+        // (as where the file alone is mounted into a container)
+        assert_eq!(of(&File::open("/dev/null").unwrap()), None);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn what_ends_the_open_last_line_before_the_rewrite_does_is_in_the_copy_with_it() {
+        let rows = |v: &str| {
+            (0..900)
+                .map(|i| format!("k{i}\t{v}{i}\n"))
+                .collect::<String>()
+        };
+        let begun = rows("old") + &rows("new") + "last\t1";
+        let dir = tempfile::tempdir().unwrap();
+        let (p, killed) = (dir.path().join("s.tsv"), dir.path().join("k.tsv"));
+        std::fs::write(&p, &begun).unwrap();
+        let other = p.clone();
+        crate::write::another_program(move |at| {
+            if at == "tried" {
+                appends(&other, b"2\nw\t1\n");
+            }
+        });
+        let made = recorded(|| drop(scrub(&p, &Options::default()).unwrap()));
+        crate::write::another_program(|_| ());
+        let done = std::fs::read_to_string(&p).unwrap();
+        assert!(done.ends_with("\nlast\t12\nw\t1\n"), "{done}");
+        kills(begun.as_bytes(), &made, &mut |state| {
+            let came = state.len() > begun.len() + 1;
+            let read = read(&killed, &killed, &state);
+            assert!(!came || read["last"] == ["12"], "{:?}", read["last"]);
+        });
     }
 
     #[test]
@@ -1292,7 +1389,7 @@ pub(crate) mod tests {
                 let begun = old.clone() + came;
                 let new = strict("s.tsvz", new);
                 let made = recorded(|| {
-                    over(&opened(&p), old.into(), new, true, false, &mut false).unwrap();
+                    over(&opened(&p), &p, old.into(), new, true, false, &mut false).unwrap();
                 });
                 let whole = came.ends_with('\n');
                 kills(begun.as_bytes(), &made, &mut |state| {
@@ -1350,7 +1447,15 @@ pub(crate) mod tests {
                 let new = strict(name, &rows);
                 let left = new.bytes.clone();
                 let made = recorded(|| {
-                    let done = over(&opened(&p), begun.clone(), new, !grows, false, &mut false);
+                    let done = over(
+                        &opened(&p),
+                        &p,
+                        begun.clone(),
+                        new,
+                        !grows,
+                        false,
+                        &mut false,
+                    );
                     assert!(done.is_ok(), "{what}: {done:?}");
                 });
                 crate::write::another_program(|_| ());
