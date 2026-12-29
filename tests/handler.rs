@@ -1653,9 +1653,10 @@ fn a_rewrite_whose_write_fails_leaves_the_file_as_it_was() {
                 assert_eq!(named, out, "{what}");
                 failed += usize::from(code == Some(1));
                 undone += usize::from(left == begun);
-                // Without room, or past a quota, which the first write alone tells, it goes over the old content at once.
+                // Without room, or past a quota, which the first write alone tells, it goes over the old content at once, but not where
+                // that would make the file longer.
                 if bad == 1 && errno != libc::EIO && begun.len() > 4096 {
-                    assert_eq!(code, Some(0), "{what}");
+                    assert_eq!(code, Some(i32::from(done.len() > begun.len())), "{what}");
                 }
             }
         }
@@ -1690,10 +1691,6 @@ fn a_rewrite_whose_write_fails_leaves_the_file_as_it_was() {
     // A row that comes just before the copy's place stays, and of that place no piece: what is appended next would go on its line.
     let (left, said) = scrub(&twice, &[("SHIM_ROW", "w\t1\n".into())]);
     assert!(left == twice.clone() + "w\t1\n", "{said}");
-    // No room but for a piece of what the new content is longer: that goes again.
-    let long = format!("k\t{}\n{}", "v".repeat(4080), "\n".repeat(7));
-    let (left, said) = scrub(&long, &[("SHIM_PAGES", "1".into())]);
-    assert!(left == long && !said.contains("damaged"), "{said}");
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -2103,6 +2100,55 @@ fn a_scrub_without_room_for_the_blocks_that_a_copy_shares_changes_nothing() {
         assert!(said.contains("No space left on device"), "{said}");
         assert!(!said.contains("damaged"), "{said}");
         assert!(fs::read_to_string(&s).unwrap() == rows, "{pages}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn without_room_a_rewrite_that_makes_the_file_longer_is_refused() {
+    // It frees no room. Written over the old content at once, what it is longer went in behind the old end first, from the middle of
+    // a row on: a kill there, or a disk that takes nothing more, left a row that nobody wrote.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let rows: String = (0..400).map(|i| format!("key{i}\tv{i}\n")).collect();
+    let rows = rows + "the-last-of-the-keys\tz\n";
+    // No block is free, and the file's own take every write. From the write `bad` on none goes through (0: each does).
+    let run = |name: &str, begun: &str, command: &[&str], bad: u32| {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(name);
+        fs::write(&file, begun).unwrap();
+        let mut run = tsvz();
+        run.current_dir(dir.path()).arg(command[0]).arg(name);
+        run.args(&command[1..]).env("LD_PRELOAD", &so);
+        run.env("SHIM_PAGES", "9999").env("SHIM_MORE", "1");
+        run.env("SHIM_ERRNO", libc::ENOSPC.to_string());
+        let out = run.env("SHIM_BAD", bad.to_string()).output().unwrap();
+        let left = fs::read_to_string(file).unwrap();
+        (out.status.code(), left, text(&out.stderr))
+    };
+    for (name, begun, command) in [
+        // (no version line and nothing to drop: longer by that line)
+        ("s.tsvz", rows.clone(), &["scrub"][..]),
+        // (the key that set one column goes, and a longer one takes its place)
+        (
+            "jobs.tsv",
+            "a\nthe-next-job\t1\nother\n".into(),
+            &["delete", "a"],
+        ),
+    ] {
+        for bad in 0..6 {
+            let (code, left, said) = run(name, &begun, command, bad);
+            assert!(left == begun, "{name} {bad} {code:?}: {said}\n{left}");
+            assert_eq!(code, Some(1), "{name} {bad}: {said}");
+            assert!(said.contains("No space left on device"), "{said}");
+            assert!(!said.contains("damaged"), "{said}");
+        }
+    }
+    // One that is as long, or shorter, goes through as before. (The first row is as long as the version line.)
+    for gone in ["key0\t12345678\n".to_string(), rows.replace("\tv", "\told")] {
+        let (code, left, said) = run("s.tsvz", &(gone + &rows), &["scrub"], 0);
+        assert_eq!(code, Some(0), "{said}");
+        assert_eq!(left, "#_version_#\t1\n".to_string() + &rows);
     }
 }
 

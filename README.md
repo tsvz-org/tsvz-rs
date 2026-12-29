@@ -163,9 +163,10 @@ as before. Restart a running `tsvz serve` after upgrading.
   or a deleted one back, an older value or a changed cell, a power cut in a compressed part also a missing row
   ([docs/limitations.md](docs/limitations.md)). A killed `pop` can still lose the row that it took, and a killed `clear` can leave rows.
 - **It needs room for the new content a second time** (up to twice that where rows are 2 KiB or longer). Without it (a full disk,
-  a quota, `ulimit -f`) a store of one part is written over at once, without a warning, and a kill can then leave it half written. One of
-  several parts is left as it was, exit 1; and so, on a full disk or over a quota, is any store on btrfs, ZFS, bcachefs, a network mount (NFS, SMB, Lustre,
-  GPFS, sshfs and others) or a Mac ([docs/limitations.md](docs/limitations.md)): there the room is tried first, with a file beside the store
+  a quota, `ulimit -f`) a store of one part is written over at once where that does not make it longer, without a warning, and a kill can
+  then leave it half written. One that would get longer, and one of several parts, is left as it was, exit 1; and so, on a full disk or over
+  a quota, is any store on btrfs, ZFS, bcachefs, a network mount (NFS, SMB, Lustre, GPFS, sshfs and others) or a Mac
+  ([docs/limitations.md](docs/limitations.md)): there the room is tried first, with a file beside the store
   (`.tsvz-room-...`) that goes again before the store changes. A kill can leave it, with rows in it: the next rewrite of the same file removes
   it, or you do. A write that fails before the cut is undone. With room for one copy and not for two or three, a rewrite there can still fail
   half way and say `the part can be damaged`: make room, then `scrub`.

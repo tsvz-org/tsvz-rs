@@ -288,7 +288,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### Without room for the new content twice, a kill can leave a store of one part half written
 - Kind: known limitation
 - What the operator sees: on a full disk, over a quota or under `ulimit -f`, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column writes
-  over the old content at once, but for the file systems of the entry "On btrfs, ZFS, a Mac ..." below, and under `ulimit -f` on those too;
+  over the old content at once (a rewrite that would make the file longer is refused there, exit 1), but for the file systems of the entry
+  "On btrfs, ZFS, a Mac ..." below, and under `ulimit -f` on those too;
   killed there, or cut by a power failure, it leaves the file half written: rows are missing or old. A write that fails before the cut is undone;
   TSVZ.py 5.31 to 5.33 do not undo it. Under `ulimit -f` 0.2.14 still kept a copy beside the store.
 - The way out: make room first; the disk needs the size of the store once more.
