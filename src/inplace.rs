@@ -856,6 +856,9 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
             _ => lock::end(file, nfs)?,
         };
         let known = from + came;
+        if end < known {
+            return Ok(()); // (another program has begun it anew: a cut would make it longer, with zero bytes)
+        }
         let mut more = bytes_at(file, known, end.saturating_sub(known) as usize)?;
         if more.is_empty() {
             let reach = match beside {
@@ -866,7 +869,7 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
                 meanwhile("sure");
                 // (On a disk of this host looked at once more: the wait above lets the next append go, and on a busy machine that program can have
                 // this one's processor just now, for some milliseconds.)
-                if there || file.seek(SeekFrom::End(0))? <= known {
+                if there || file.seek(SeekFrom::End(0))? == known {
                     return set_len(file, stop + came);
                 }
             }
@@ -1931,6 +1934,26 @@ pub(crate) mod tests {
             };
             cut_beside("cuts", "w\t1\n", Beside::Here, slow) == (1, true)
         }));
+    }
+
+    #[test]
+    fn a_file_that_is_begun_anew_while_the_cut_looks_stays_as_it_is_begun() {
+        // It was made as long as the cut had it, with thousands of zero bytes behind the rows.
+        for step in ["cuts", "sure"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz");
+            std::fs::write(&p, "a\t1\n".to_string() + &"\n".repeat(96)).unwrap();
+            let file = p.clone();
+            crate::write::another_program(move |at| {
+                if at == step {
+                    std::fs::write(&file, "b\n").unwrap(); // (`cp`, or a `>` of a script)
+                }
+            });
+            let form = strict("s.tsvz", "").form;
+            cut(&opened(&p), form, 4, 100, Beside::Nobody).unwrap();
+            crate::write::another_program(|_| ());
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), "b\n", "{step}");
+        }
     }
 
     #[test]
