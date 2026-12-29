@@ -351,15 +351,28 @@ impl First {
 
     /// Append to `file`, which ends at `now.end`, the place that the copy comes into, for a new content that ends at `stop`: empty lines, or zero
     /// bytes, which every reader passes over, and behind which any row that is appended is one of its own, wherever a kill ends the write. What another
-    /// program appends just before that is put into `came`, as [`append`] does.
-    fn place(&self, file: &File, now: &mut Ends, stop: u64, came: &mut Vec<u8>) -> io::Result<()> {
+    /// program appends just before that is put into `came`, as [`append`] does. `beside`: who appends ([`who_appends`]).
+    fn place(
+        &self,
+        mut file: &File,
+        now: &mut Ends,
+        stop: u64,
+        came: &mut Vec<u8>,
+        beside: Beside,
+    ) -> io::Result<()> {
         let before = (self.form.start(now.end, stop) - now.end) as usize;
         let len = before + self.bytes.len() + SLACK;
         let (lead, blank) = (
             &self.bytes[..self.lead],
             vec![self.form.blank(); CHUNK.min(len)],
         );
-        if !parts::served(file) {
+        // What a program on this host appends to a file of a server goes behind what this one appends, as on a disk; in front of the last page below it
+        // would be blanked over, but for [`SLACK`] bytes. (One that was still while `who_appends` looked shows by where the file ends.)
+        let appends = !parts::served(file)
+            || beside == Beside::Here
+            || file.seek(SeekFrom::End(0))? > now.end;
+        meanwhile("places");
+        if appends {
             let mut place = vec![IoSlice::new(lead)];
             let rest = len - lead.len();
             let pieces = (0..rest).step_by(CHUNK);
@@ -441,7 +454,7 @@ pub(crate) fn over(
         let whole = page && matches!(form.codec, None | Some(Codec::Gzip));
         cuts = match whole {
             true => at_once(file, &mut new, &mut now),
-            false => twice(file, path, old, &mut new, same, &mut now),
+            false => twice(file, path, old, &mut new, same, &mut now, beside),
         };
         if let Err(e) = &cuts {
             *touched = !now.back(file, form);
@@ -519,6 +532,7 @@ fn twice(
     new: &mut New,
     same: usize,
     now: &mut Ends,
+    beside: Beside,
 ) -> io::Result<bool> {
     let (form, at) = (new.form, now.at as usize);
     let open = match form.codec {
@@ -573,7 +587,7 @@ fn twice(
     first.add(&came);
     meanwhile("looked");
     let (copied, mut came) = (first.bytes.len(), Vec::new());
-    let put = first.place(file, now, new.bytes.len() as u64, &mut came);
+    let put = first.place(file, now, new.bytes.len() as u64, &mut came, beside);
     new.bytes.extend_from_slice(&came);
     put?;
     let stop = new.bytes.len() as u64;
@@ -1987,6 +2001,38 @@ pub(crate) mod tests {
             let (whole, open) = rows.split_at(rows.rfind('\n').map_or(0, |i| i + 1));
             let passed = "#_rewriting_#\t".to_string() + &"#".repeat(81) + "\n";
             assert_eq!(left, format!("a\t1\n{whole}{passed}{open}"));
+        }
+    }
+
+    #[test]
+    fn a_block_that_a_program_on_this_host_appends_to_a_store_on_a_share_stays() {
+        // 26 KB at once: the place was made from its last page on, and what stood behind the first 12 KB of the block was blanked over.
+        let rows = |from, to| {
+            (from..to)
+                .map(|i| format!("w{i}\t{}\n", "v".repeat(60)))
+                .collect::<String>()
+        };
+        // (seen as one of this host while `who_appends` looks, the block comes right before the place; else it comes before that is looked for)
+        for (seen, step) in [(true, "places"), (false, "looked")] {
+            parts::ON_NFS.with(|on| on.set(true));
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz");
+            std::fs::write(&p, set_again(60, 350, "", "")).unwrap();
+            let (file, mut first, mut block) = (p.clone(), seen, true);
+            crate::write::another_program(move |at| {
+                if at == "waits" && std::mem::take(&mut first) {
+                    appends(&file, rows(0, 1).as_bytes());
+                }
+                if at == step && std::mem::take(&mut block) {
+                    appends(&file, rows(1, 400).as_bytes());
+                }
+            });
+            scrub(&p, &Options::default()).unwrap();
+            crate::write::another_program(|_| ());
+            parts::ON_NFS.with(|on| on.set(false));
+            let store = Store::open(&p, Options::default()).unwrap();
+            let gone = (usize::from(!seen)..400).filter(|i| store.get(&format!("w{i}")).is_none());
+            assert_eq!(gone.collect::<Vec<_>>(), Vec::<usize>::new(), "{seen}");
         }
     }
 
