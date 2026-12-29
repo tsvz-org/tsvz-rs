@@ -10,7 +10,8 @@
 //!    that, what is left goes under lines that are passed over (zero bytes in a compressed part), and stays until the next rewrite.
 //!
 //! Page by page and not in one go, as a kill ends a write between two pages, and the last page first, as a line that begins
-//! in the page before is a piece of one until that page is there: so long it goes on the line that is passed over.
+//! in the page before is a piece of one until that page is there: so long it goes on the line that is passed over. On a network mount a
+//! write of the mount takes the page's place ([`piece`]).
 //! TSVZ.py's `_writeText` does the same, and leaves the same behind.
 
 use std::borrow::Cow;
@@ -590,10 +591,12 @@ fn twice(
     debug_assert!(start + copy.len() as u64 <= now.end);
     let mark = now.stays.max(stop + form.tail(&new.bytes).len() as u64);
     let mut there = vec![form.blank(); start.saturating_sub(mark) as usize];
+    let piece = piece(file) as u64;
     for (n, page) in copy.chunks(PAGE).enumerate() {
-        if form.codec.is_none() && !page.ends_with(b"\n") {
-            // (a row goes on into the next page, which is written first: what is there of it then goes on a comment's line)
-            write_at(file, b"#", start + ((n + 1) * PAGE - 1) as u64)?;
+        let next = start + ((n + 1) * PAGE) as u64;
+        if form.codec.is_none() && !page.ends_with(b"\n") && next % piece == 0 {
+            // (a row goes on into the next write, which is made first: what is there of it then goes on a comment's line)
+            write_at(file, b"#", next - 1)?;
         }
     }
     fill(file, start, &copy)?;
@@ -879,11 +882,23 @@ fn pass_over(file: &File, form: Form, stop: u64, left: usize, came: u64) -> io::
     write_at(file, &text, stop)
 }
 
-/// Write `text` at `at`, its last page first.
+/// How much of a text [`fill`] writes with one call: a page. On a network mount that is mounted `sync` each call waits for the server, and page by
+/// page a rewrite of 1 MB held the lock 3 to 7 s: there it is what the mount writes with one (a [`CHUNK`] at most).
+fn piece(file: &File) -> usize {
+    let size = match parts::served(file) {
+        true => statvfs(file).map_or(0, |fs| fs.f_frsize as usize),
+        false => 0,
+    };
+    (size / PAGE * PAGE).clamp(PAGE, CHUNK)
+}
+
+/// Write `text` at `at`, its last [`piece`] first. A kill ends a write between two pages: within a piece of several it can leave the front of it,
+/// and so a row of more than a page cut short in the first copy, or over the old content a line made of the pieces of two.
 fn fill(file: &File, at: u64, text: &[u8]) -> io::Result<()> {
+    let piece = piece(file) as u64;
     let mut end = at + text.len() as u64;
     while end > at {
-        let from = ((end - 1) / PAGE as u64 * PAGE as u64).max(at);
+        let from = ((end - 1) / piece * piece).max(at);
         write_at(file, &text[(from - at) as usize..(end - at) as usize], from)?;
         end = from;
     }
@@ -1024,11 +1039,20 @@ fn room(file: &File, path: &Path, end: u64, data: &[&[u8]], again: &[u8]) -> io:
     trial(file, path, &[data, &[again]].concat()).unwrap_or(Ok(()))
 }
 
-/// An error where the file system's own figure has no room for `len` bytes more.
-fn figure(file: &File, len: u64) -> io::Result<()> {
+/// What the file system of `file` says of itself (`fstatvfs`), where it answers.
+fn statvfs(file: &File) -> Option<libc::statvfs> {
     // SAFETY: an all-zero statvfs is valid, and fstatvfs only writes to it.
     let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
     let asked = unsafe { libc::fstatvfs(file.as_raw_fd(), &mut fs) };
+    (asked == 0).then_some(fs)
+}
+
+/// An error where the file system's own figure has no room for `len` bytes more.
+fn figure(file: &File, len: u64) -> io::Result<()> {
+    // (some network and FUSE file systems count nothing)
+    let Some(fs) = statvfs(file).filter(|fs| fs.f_blocks > 0) else {
+        return Ok(());
+    };
     // (root has the blocks too that ext4 keeps back for it: its nightly scrub is what makes room again)
     let blocks = match unsafe { libc::geteuid() } {
         0 => fs.f_bfree,
@@ -1036,8 +1060,7 @@ fn figure(file: &File, len: u64) -> io::Result<()> {
     };
     #[allow(clippy::unnecessary_cast)] // (narrower on some systems)
     let free = surely_free(blocks as u64, fs.f_frsize as u64);
-    // (some network and FUSE file systems count nothing)
-    if asked == 0 && fs.f_blocks > 0 && free < len {
+    if free < len {
         return Err(io::Error::from_raw_os_error(libc::ENOSPC));
     }
     Ok(())

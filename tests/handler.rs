@@ -1468,7 +1468,8 @@ fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
 /// `SHIM_QUOTA` bytes may be added, which no figure says; as on NFS a refused write behind the store is in it by a part. What a file took is back once
 /// it is cut to nothing. As the trial beside the store has its first bytes, `SHIM_THEN` is run; making it fails with `SHIM_SHUT`, and its new owner is
 /// told by a file at `SHIM_OWNED`. The figure has `SHIM_FREE` bytes free. With `SHIM_BUSY` removing a file that is open ends the command (on NFS that is a rename), and with `SHIM_KEEPS`
-/// the trial's file cannot be removed. With `SHIM_ANOTHERS` the store is another's: the trial's file has another user (0) or group (1) than the
+/// the trial's file cannot be removed. The figure counts in blocks of `SHIM_BLOCK` bytes, or of one, and each `pwrite` adds a byte to the file
+/// `SHIM_COUNT`. With `SHIM_ANOTHERS` the store is another's: the trial's file has another user (0) or group (1) than the
 /// store, and `SHIM_QUOTA` is the one of whoever runs the command, which the appends to the store do not count for. With `SHIM_ASYNC` the sync of the
 /// trial's file says that the quota is used up (an asynchronous NFS mount tells it only there).
 /// With `SHIM_PLANT` a link to that is put at the name of the trial's file as soon as a leftover is removed from there.
@@ -1570,6 +1571,13 @@ int fchown(int fd, uid_t u, gid_t g) {
 ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) {
 	ssize_t (*real)(int, const void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pwrite64");
 	off64_t most = set("SHIM_PAGES") * 4096;
+	char *count = getenv("SHIM_COUNT");
+	if (count) {
+		ssize_t (*put)(int, const void *, size_t) = dlsym(RTLD_NEXT, "write");
+		int to = open(count, O_WRONLY | O_APPEND | O_CREAT, 0600);
+		if (put(to, "w", 1) != 1) abort();
+		close(to);
+	}
 	if (bad()) return -1;
 	if (most >= 0 && at >= most) {
 		char *row = getenv("SHIM_LATE"), p[64];
@@ -1615,7 +1623,8 @@ int fstatfs(int fd, struct statfs *s) {
 }
 int fstatvfs(int fd, struct statvfs *s) {
 	memset(s, 0, sizeof *s);
-	s->f_blocks = s->f_frsize = 1;
+	s->f_blocks = 1;
+	s->f_frsize = set("SHIM_BLOCK") > 0 ? set("SHIM_BLOCK") : 1;
 	s->f_bavail = set("SHIM_FREE") >= 0 ? set("SHIM_FREE") : set("SHIM_PAGES") >= 0 || set("SHIM_ROOT") >= 0 ? 0 : 1 << 30;
 	s->f_bfree = set("SHIM_ROOT") >= 0 ? 1 << 30 : s->f_bavail;
 	return 0;
@@ -1868,6 +1877,35 @@ fn room_for_the_content_is_asked_a_second_time_on_btrfs_and_zfs_alone() {
         ext4.is_some() && ext4 == nfs4 && ext4 < btrfs,
         "{ext4:?} {nfs4:?} {btrfs:?}"
     );
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_rewrite_on_a_share_writes_in_the_pieces_that_the_mount_writes_with_one_call() {
+    // A mount that is mounted `sync` waits for the server at each call: page by page a rewrite of 1 MB held the lock 3 to 7 s.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    // (rows of more than a page: a piece that ends within one is marked)
+    let rows: String = (0..100)
+        .map(|i| format!("k{i}\t{}\n", "v".repeat(10_000)))
+        .collect();
+    let calls = |kind: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), &rows);
+        let (mounts, count) = (dir.path().join("mounts"), dir.path().join("calls"));
+        fs::write(&mounts, mounted(&s, kind)).unwrap();
+        let mut scrub = tsvz();
+        scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
+        scrub.env("LD_PRELOAD", &so).env("SHIM_MOUNTS", &mounts);
+        scrub.env("SHIM_BLOCK", "65536").env("SHIM_COUNT", &count);
+        let out = scrub.output().unwrap();
+        assert!(out.status.success(), "{kind}: {}", text(&out.stderr));
+        let left = fs::read_to_string(&s).unwrap();
+        assert_eq!(left, format!("#_version_#\t1\n{rows}"), "{kind}");
+        fs::metadata(&count).unwrap().len()
+    };
+    let (ext4, nfs4) = (calls("ext4"), calls("nfs4"));
+    assert!(ext4 > 500 && nfs4 < 80, "{ext4} {nfs4}");
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
