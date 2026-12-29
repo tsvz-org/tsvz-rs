@@ -2359,6 +2359,52 @@ fn the_lock_is_taken_once_but_on_nfs() {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
+fn a_compressed_store_on_a_share_is_left_whole_wherever_ulimit_f_ends() {
+    use std::os::unix::process::CommandExt;
+    // The last page of the place on a share ended past what the room was asked for: a write that the limit stopped there was not cut off
+    // again, and the next try took it for rows. `scrub` exited 0, and the store had a damaged member.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let rows: String = (0..300).map(|i| format!("k{}\t{i}\n", i % 200)).collect();
+    for (codec, ext) in [(tsvz::Codec::Bzip2, "bz2"), (tsvz::Codec::Xz, "xz")] {
+        if !codec.supported() {
+            continue;
+        }
+        let begun = tsvz::codec::encode_member(codec, rows.as_bytes()).unwrap();
+        for limit in (64..320).map(|step| step * 128) {
+            let dir = tempfile::tempdir().unwrap();
+            let s = dir.path().join(format!("s.tsvz.{ext}"));
+            fs::write(&s, &begun).unwrap();
+            let mounts = dir.path().join("mounts");
+            fs::write(&mounts, mounted(&s, "nfs4")).unwrap();
+            let mut scrub = tsvz();
+            scrub.arg("scrub").arg(&s).env("LD_PRELOAD", &so);
+            scrub.env("SHIM_MOUNTS", &mounts);
+            let most = libc::rlimit {
+                rlim_cur: limit,
+                rlim_max: limit,
+            };
+            // SAFETY: setrlimit may be called between fork and exec.
+            unsafe {
+                scrub.pre_exec(move || {
+                    libc::setrlimit(libc::RLIMIT_FSIZE, &most);
+                    Ok(())
+                })
+            };
+            let out = scrub.output().unwrap();
+            let checked = tsvz().arg("verify").arg(&s).output().unwrap();
+            assert!(
+                checked.status.success(),
+                "{codec:?} {limit}: {:?} {}",
+                out.status,
+                text(&checked.stderr)
+            );
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
 fn the_trial_beside_a_store_is_no_part_of_it() {
     // Seen by its name while it is written. It lies where the store grows, not where a link to that is.
     use std::os::unix::fs::MetadataExt;

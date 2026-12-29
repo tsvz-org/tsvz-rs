@@ -382,7 +382,8 @@ impl First {
         // On a network mount an append goes where this host last saw the end, over what another one has appended since. So one page goes in first, the last
         // one of the place: what others append from then on comes behind it, and what came before stands in front, where zero bytes are behind it yet. (It ends
         // where a page does: an NFS client that has the file locked writes whole pages, with zero bytes for what others have appended to one.)
-        let far = (now.end + len as u64).next_multiple_of(PAGE as u64) - PAGE as u64;
+        // (No byte past `len`, which the room was asked for: a write that `ulimit -f` stopped here would not be cut off again.)
+        let far = (now.end + len as u64) / PAGE as u64 * PAGE as u64 - PAGE as u64;
         write_at(file, &blank[..PAGE], far)?;
         lock::end(file, parts::on_nfs(file))?;
         let there = bytes_at(file, now.end, SLACK)?;
