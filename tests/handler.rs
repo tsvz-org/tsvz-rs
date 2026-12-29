@@ -1469,7 +1469,8 @@ fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
 /// it is cut to nothing. As the trial beside the store has its first bytes, `SHIM_THEN` is run; making it fails with `SHIM_SHUT`, and its new owner is
 /// told by a file at `SHIM_OWNED`. With `SHIM_BUSY` removing a file that is open ends the command (on NFS that is a rename), and with `SHIM_KEEPS`
 /// the trial's file cannot be removed. With `SHIM_ANOTHERS` the store is another's: the trial's file has another user (0) or group (1) than the
-/// store, and `SHIM_QUOTA` is the one of whoever runs the command, which the appends to the store do not count for.
+/// store, and `SHIM_QUOTA` is the one of whoever runs the command, which the appends to the store do not count for. With `SHIM_ASYNC` the sync of the
+/// trial's file says that the quota is used up (an asynchronous NFS mount tells it only there).
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const BAD_WRITE: &str = r#"#define _GNU_SOURCE
 #include <dlfcn.h>
@@ -1487,6 +1488,15 @@ static long set(const char *name) { char *s = getenv(name); return s ? atol(s) :
 static long took; // (of the quota)
 static int over_quota(size_t n) { long most = set("SHIM_QUOTA"); if (most < 0 || took + (long)n <= most) { took += n; return 0; } errno = EDQUOT; return 1; }
 static int bad(void) { static int n; long at = set("SHIM_BAD"); if (++n < at || at < 1 || (n > at && set("SHIM_MORE") < 0)) return 0; errno = set("SHIM_ERRNO"); return 1; }
+// (the name that an open file has, of this process)
+static const char *name_of(int fd) {
+	static char at[64], to[4096];
+	sprintf(at, "/proc/self/fd/%d", fd);
+	ssize_t n = readlink(at, to, sizeof to - 1);
+	to[n > 0 ? n : 0] = 0;
+	return to;
+}
+static int is_trial(int fd) { return !!strstr(name_of(fd), "/.tsvz-room-"); }
 ssize_t writev(int fd, const struct iovec *v, int c) {
 	ssize_t (*real)(int, const struct iovec *, int) = dlsym(RTLD_NEXT, "writev");
 	static int rows;
@@ -1524,15 +1534,6 @@ int ftruncate64(int fd, off64_t len) {
 	if (!len) took = 0;
 	return real(fd, len);
 }
-// (the name that an open file has, of this process)
-static const char *name_of(int fd) {
-	static char at[64], to[4096];
-	sprintf(at, "/proc/self/fd/%d", fd);
-	ssize_t n = readlink(at, to, sizeof to - 1);
-	to[n > 0 ? n : 0] = 0;
-	return to;
-}
-static int is_trial(int fd) { return !!strstr(name_of(fd), "/.tsvz-room-"); }
 int unlink(const char *p) {
 	int (*real)(const char *) = dlsym(RTLD_NEXT, "unlink");
 	if (set("SHIM_BUSY") > 0) for (int fd = 3; fd < 256; fd++) if (!strcmp(name_of(fd), p)) abort();
@@ -1560,7 +1561,10 @@ ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) {
 	if (most >= 0 && at >= most) { errno = ENOSPC; return -1; }
 	return real(fd, b, most >= 0 && at + (off64_t)n > most ? most - at : n, at);
 }
-int fsync(int fd) { return bad() ? -1 : 0; }
+int fsync(int fd) {
+	if (set("SHIM_ASYNC") > 0 && is_trial(fd)) { errno = EDQUOT; return -1; }
+	return bad() ? -1 : 0;
+}
 ssize_t fgetxattr(int fd, const char *name, void *to, size_t size) {
 	char *branch = getenv("SHIM_BRANCH");
 	if (!branch || strcmp(name, "user.mergerfs.fullpath") || strlen(branch) > size) { errno = ENODATA; return -1; }
@@ -1880,8 +1884,7 @@ fn a_rewrite_on_a_share_is_refused_before_it_touches_a_file_that_may_not_grow() 
         }
         assert!((10..78).contains(&refused), "{args:?}: {refused}");
         // An asynchronous mount tells it at the sync.
-        let quota = libc::EDQUOT.to_string();
-        let (what, same, _) = run(&[("SHIM_BAD", "1"), ("SHIM_ERRNO", &quota)]);
+        let (what, same, _) = run(&[("SHIM_ASYNC", "1")]);
         assert!(same && what.contains("Disk quota exceeded"), "{what}");
         // In a folder that takes no file, and where the trial's file cannot be made for another reason (a quota of files, a union below
         // its `minfreespace`: the rewrite has room), the figure decides.
