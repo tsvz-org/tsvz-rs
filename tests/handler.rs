@@ -1467,7 +1467,7 @@ fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
 /// piece goes in then. With `SHIM_ROOT` only the blocks are free that are kept back for root, which the command runs as where that is 1.
 /// `SHIM_QUOTA` bytes may be added, which no figure says; as on NFS a refused write behind the store is in it by a part. What a file took is back once
 /// it is cut to nothing. As the trial beside the store has its first bytes, `SHIM_THEN` is run; making it fails with `SHIM_SHUT`, and its new owner is
-/// told by a file at `SHIM_OWNED`. With `SHIM_BUSY` removing a file that is open ends the command (on NFS that is a rename), and with `SHIM_KEEPS`
+/// told by a file at `SHIM_OWNED`. The figure has `SHIM_FREE` bytes free. With `SHIM_BUSY` removing a file that is open ends the command (on NFS that is a rename), and with `SHIM_KEEPS`
 /// the trial's file cannot be removed. With `SHIM_ANOTHERS` the store is another's: the trial's file has another user (0) or group (1) than the
 /// store, and `SHIM_QUOTA` is the one of whoever runs the command, which the appends to the store do not count for. With `SHIM_ASYNC` the sync of the
 /// trial's file says that the quota is used up (an asynchronous NFS mount tells it only there).
@@ -1604,7 +1604,7 @@ int fstatfs(int fd, struct statfs *s) {
 int fstatvfs(int fd, struct statvfs *s) {
 	memset(s, 0, sizeof *s);
 	s->f_blocks = s->f_frsize = 1;
-	s->f_bavail = set("SHIM_PAGES") >= 0 || set("SHIM_ROOT") >= 0 ? 0 : 1 << 30;
+	s->f_bavail = set("SHIM_FREE") >= 0 ? set("SHIM_FREE") : set("SHIM_PAGES") >= 0 || set("SHIM_ROOT") >= 0 ? 0 : 1 << 30;
 	s->f_bfree = set("SHIM_ROOT") >= 0 ? 1 << 30 : s->f_bavail;
 	return 0;
 }
@@ -1727,6 +1727,99 @@ fn a_rewrite_whose_write_fails_leaves_the_file_as_it_was() {
         fs::read_to_string(s).unwrap(),
         format!("#_version_#\t1\n{}{row}", rows("v"))
     );
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn where_each_block_is_written_anew_room_is_asked_for_the_content_twice() {
+    // The new content goes over the old one there, which takes new room: with room for the copy alone a rewrite began, then failed, and a
+    // `pop` could be out of the file though the command failed. On ext4 that write takes none.
+    use std::os::unix::process::CommandExt;
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    // `args` on `files` on a mount of the type `kind`, with the environment and `ulimit -f` in bytes that are given: whether it goes through,
+    // and the first file then.
+    let run =
+        |args: &[&str], files: &[(&str, &str)], kind: &str, var: (&str, usize), limit: u64| {
+            let dir = tempfile::tempdir().unwrap();
+            for (name, text) in files {
+                fs::write(dir.path().join(name), text).unwrap();
+            }
+            let file = dir.path().join(files[0].0);
+            let mounts = tools.path().join("mounts");
+            fs::write(&mounts, mounted(&file, kind)).unwrap();
+            let mut run = tsvz();
+            run.current_dir(dir.path()).args(args);
+            run.env("LD_PRELOAD", &so).env("SHIM_MOUNTS", &mounts);
+            run.env(var.0, var.1.to_string());
+            let most = libc::rlimit {
+                rlim_cur: limit,
+                rlim_max: limit,
+            };
+            // SAFETY: setrlimit may be called between fork and exec.
+            unsafe {
+                run.pre_exec(move || {
+                    libc::setrlimit(libc::RLIMIT_FSIZE, &most);
+                    Ok(())
+                })
+            };
+            let out = run.output().unwrap();
+            let what = format!("{args:?} {kind} {var:?} {limit}: {}", text(&out.stderr));
+            assert!(!what.contains("was not given"), "{what}");
+            let left = fs::read_to_string(&file).unwrap();
+            assert!(out.status.success() || left == files[0].1, "{what}");
+            (out.status.success(), left)
+        };
+    let free = libc::RLIM_INFINITY;
+    let rows: String = (0..9000).map(|i| format!("k{}\t{i}\n", i % 6000)).collect();
+    let jobs: String = (0..9000).map(|i| format!("job{i}\n")).collect();
+    for (args, file) in [
+        (&["scrub", "s.tsvz"][..], ("s.tsvz", &*rows)),
+        (&["popitem", "jobs.tsv", "first"], ("jobs.tsv", &*jobs)),
+    ] {
+        let (done, left) = run(args, &[file], "ext4", ("SHIM_QUOTA", usize::MAX / 2), free);
+        assert!(done && left != file.1);
+        // Room for the content once, and not twice: by the figure, or by a quota that no figure shows.
+        let (once, twice) = (left.len() * 3 / 2 + 16_384, left.len() * 2 + 40_960);
+        for var in ["SHIM_QUOTA", "SHIM_FREE"] {
+            assert!(run(args, &[file], "ext4", (var, once), free).0, "{var}");
+            assert!(!run(args, &[file], "nfs4", (var, once), free).0, "{var}");
+            assert!(run(args, &[file], "nfs4", (var, twice), free).0, "{var}");
+        }
+    }
+    // What goes over the old content is what is behind the lines that are there already: for a job in the middle of the list, half of it.
+    for var in ["SHIM_QUOTA", "SHIM_FREE"] {
+        let middle = &["delete", "jobs.tsv", "job4500"];
+        let room = (var, jobs.len() + 40_960);
+        assert!(
+            run(middle, &[("jobs.tsv", &*jobs)], "nfs4", room, free).0,
+            "{var}"
+        );
+    }
+    // Under `ulimit -f` the trial's file is no longer than a file may be: the store needs none as long as the copy and the content
+    // together. Of several parts the one that the others are compacted into grows by all of them.
+    let all: String = (0..3000).map(|i| format!("k{i}\t{i}\n")).collect();
+    let files = [("s.tsvz", &*all), ("s.tsvz.1", "z\t1\n"), ("s.tsvz.2", "")];
+    let mut done = 0;
+    for limit in (8..48).map(|pages| pages * 4096) {
+        let goes = |kind| {
+            let args = &["scrub", "s.tsvz"];
+            run(args, &files, kind, ("SHIM_QUOTA", usize::MAX / 2), limit).0
+        };
+        assert_eq!(goes("nfs4"), goes("ext4"), "{limit}");
+        done += usize::from(goes("ext4"));
+    }
+    assert!((1..40).contains(&done), "{done}");
+    // On ext4 the figure asks for the copy alone. Of several parts none is written over without its copy, so the exit code shows that.
+    let least = |kind: &str| {
+        let goes = |room: &usize| {
+            let args = &["scrub", "s.tsvz"];
+            run(args, &files, kind, ("SHIM_FREE", *room), free).0
+        };
+        (8..48).map(|pages| pages * 4096).find(goes)
+    };
+    let (ext4, nfs4) = (least("ext4"), least("nfs4"));
+    assert!(ext4.is_some() && ext4 < nfs4, "{ext4:?} {nfs4:?}");
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

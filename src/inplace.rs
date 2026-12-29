@@ -419,8 +419,10 @@ pub(crate) fn over(
             *touched = !now.back(file, form);
             // (past a limit on the file's size the disk can have room)
             let limited = e.raw_os_error() == Some(libc::EFBIG);
-            let fits =
-                || parts::overwrites(file) || limited && room(file, path, 0, &[&new.bytes]).is_ok();
+            let fits = || {
+                parts::overwrites(file)
+                    || limited && room(file, path, 0, &[&new.bytes], &[]).is_ok()
+            };
             // (what stands there has the rows that came since the read, as the new content has; its last page has room to its end)
             let longer = new.bytes.len() as u64 > now.stays.next_multiple_of(PAGE as u64);
             if !whole && alone && !longer && !*touched && no_room(e) && fits() {
@@ -504,7 +506,13 @@ fn twice(
     let longer = new.bytes.get(now.end as usize..).unwrap_or_default();
     let longer = &longer[..longer.len().min(before)];
     let blank = vec![form.blank(); before - longer.len() + SLACK];
-    room(file, path, now.end, &[&first.bytes, longer, &blank])?;
+    room(
+        file,
+        path,
+        now.end,
+        &[&first.bytes, longer, &blank],
+        &new.bytes[now.at as usize..],
+    )?;
     meanwhile("tried");
     if open && form.codec.is_none() {
         // The last line has no end. It gets one, and that is synced, before the copy is there: where a power cut takes this page
@@ -864,12 +872,15 @@ fn synced(file: &File) -> io::Result<()> {
 /// An error where there is no room for `data` behind `end` in `file`, which is at `path`: a write finds that out only once it has taken all
 /// there is. What other programs write there just then fails, and one past a limit on the file's size can end this one. The file system's own
 /// figure says it; where that has room and a write that fails may not be undone (not [`parts::overwrites`]), a [`trial`] too, for what no figure
-/// shows. (The figure first: a trial that has to fail takes the last room there is from the others.)
-fn room(file: &File, path: &Path, end: u64, data: &[&[u8]]) -> io::Result<()> {
+/// shows. (The figure first: a trial that has to fail takes the last room there is from the others.) There a write over what the file holds
+/// takes new room too: `again`, what goes over it, is asked for as well.
+fn room(file: &File, path: &Path, end: u64, data: &[&[u8]], again: &[u8]) -> io::Result<()> {
     let len: u64 = data.iter().map(|d| d.len() as u64).sum();
     if end + len > limit() {
         return Err(io::Error::from_raw_os_error(libc::EFBIG));
     }
+    let anew = !parts::overwrites(file);
+    let again = if anew { again } else { &[] };
     // SAFETY: an all-zero statvfs is valid, and fstatvfs only writes to it.
     let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
     let asked = unsafe { libc::fstatvfs(file.as_raw_fd(), &mut fs) };
@@ -881,14 +892,17 @@ fn room(file: &File, path: &Path, end: u64, data: &[&[u8]]) -> io::Result<()> {
     #[allow(clippy::unnecessary_cast)] // (narrower on some systems)
     let free = surely_free(blocks as u64, fs.f_frsize as u64);
     // (some network and FUSE file systems count nothing)
-    if asked == 0 && fs.f_blocks > 0 && free < len {
+    if asked == 0 && fs.f_blocks > 0 && free < len + again.len() as u64 {
         return Err(io::Error::from_raw_os_error(libc::ENOSPC));
     }
-    match parts::overwrites(file) {
-        true => Ok(()),
-        // (None: no more is known than the figure says)
-        false => trial(file, path, data).unwrap_or(Ok(())),
+    if !anew {
+        return Ok(());
     }
+    // (the trial's file is no longer than this process may make one: the store needs none so long)
+    let most = usize::try_from(limit() - len).unwrap_or(usize::MAX);
+    let again = &again[..again.len().min(most)];
+    // (None: no more is known than the figure says)
+    trial(file, path, &[data, &[again]].concat()).unwrap_or(Ok(()))
 }
 
 /// The name of the file that a [`trial`] for `file`, which is at `path`, is made in: the store's own, by its number, beside it (where a link

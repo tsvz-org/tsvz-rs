@@ -277,13 +277,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A rewrite on a disk that writes each block anew can fail after its copy is there
 - Kind: deferred
-- What the operator sees: on btrfs, ZFS, bcachefs, a Mac or a share whose server writes so, with room for the new content once but not for two or three times, a
-  `scrub`, or a `delete` or `pop` in a file of one column, can exit 1 with `the part can be damaged`: the file is up to twice as long, and every row is in it but the job
-  of a `pop`, which the message names. Where a write stops within a 4 KiB page (seen with a stand-in alone) the file can also hold one line that nobody wrote:
-  pieces of two lines with a long run of `#` between them.
+- What the operator sees: on btrfs, ZFS, bcachefs, a Mac or a share whose server writes so, with room for the new content two to three times (seen on NFS with the
+  server on btrfs), a `scrub`, or a `delete` or `pop` in a file of one column, can exit 1 with `the part can be damaged`: the file is longer by up to twice its length
+  and some 20 KiB, and every row is in it but the job of a `pop`, which the message names. Where a write stops within a 4 KiB page the file can also hold one line
+  that nobody wrote: pieces of two lines with a long run of `#` between them.
 - The way out: make room, then `scrub`; delete such a line by hand (in a job list before the next `pop`): a `scrub` keeps it.
-- Why: the copy takes the room once, and writing over the old content needs it again there, as does putting it back.
-- Revisit when: 0.2.16, once it was run on a real btrfs.
+- Why: the server needs new room for each block that is written over, and can refuse one half way.
+- Revisit when: 0.2.16, which puts a synced filler between two texts in one place, so that no line can be pieced together.
 - Noted: 2026-12-28.
 
 ### Without room for the new content twice, a kill can leave a store of one part half written
@@ -312,10 +312,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: on btrfs, ZFS and bcachefs, on a network mount (NFS, SMB, Lustre, GPFS, BeeGFS, Ceph, AFS, OrangeFS, WekaFS, PanFS, 9p, virtiofs, sshfs,
   GlusterFS) and on a Mac, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column exits 1 on a full disk or over a quota (`No space left on device` or
-  `Disk quota exceeded`) and changes nothing, unless all that changes lies in the file's last 4 KiB. 0.2.14 refused a `scrub` there, not the others. On NFS the last
-  block, of the mount's write size (often 1 MiB), does not count: a small store is refused with less than that free. The room is tried with a file beside the store,
-  which goes again. On mergerfs the file system counts that it keeps the file on, and in a container's own layer (overlay, or rootless podman's fuse-overlayfs) on
-  btrfs it is refused as well. In one that lies on ZFS or bcachefs it is written over, and rows can then be lost; 0.2.14 refused a `scrub` there.
+  `Disk quota exceeded`), or with room for the new content once and not twice, and changes nothing, unless all that changes lies in the file's last 4 KiB. 0.2.14
+  refused a `scrub` there, not the others. On NFS the last block, of the mount's write size (often 1 MiB), does not count: a small store is refused with less than that
+  free. The room for the new content twice is tried with a file beside the store, which goes again. On mergerfs the file system counts that it keeps the file on, and in
+  a container's own layer (overlay, or rootless podman's fuse-overlayfs) on btrfs it is refused as well. In one
+  that lies on ZFS or bcachefs it is written over, and rows can then be lost; 0.2.14 refused a `scrub` there.
 - The way out: make room first.
 - Why: such a file system writes each block anew, so that writing over the old content needs room too, and so does putting it back: on a nearly full
   btrfs TSVZ.py 5.33 lost 3,493 to 10,000 of 20,000 rows. An overlay does not tell on which file system it lies; one on btrfs shows by its

@@ -166,10 +166,11 @@ as before. Restart a running `tsvz serve` after upgrading.
   a quota, `ulimit -f`) a store of one part is written over at once, without a warning, and a kill can then leave it half written, with a line in
   it pieced together from two. One that needs a 4 KiB block more than it has, and one of several parts, is left as it was, exit 1; and so, on a full disk or over
   a quota, is any store on btrfs, ZFS, bcachefs, a network mount (NFS, SMB, Lustre, GPFS, sshfs and others) or a Mac
-  ([docs/limitations.md](docs/limitations.md)): there the room is tried first, with a file beside the store
+  ([docs/limitations.md](docs/limitations.md)). There it needs that room twice, for the copy and for the content once more: a share with
+  room for one and not for two is refused, as a client cannot tell which servers need it. The room is tried first, with a file beside the store
   (`.tsvz-room-...`) that goes again before the store changes. A kill can leave it, with rows in it: the next rewrite of the same file removes
-  it, or you do. A write that fails before the cut is undone. With room for one copy and not for two or three, a rewrite there can still fail
-  half way and say `the part can be damaged`: make room, then `scrub`.
+  it, or you do. A write that fails before the cut is undone; on a share whose server writes each block anew, and nearly full, a rewrite can
+  still fail half way.
 - **A `scrub` gets through beside a program that appends whole lines with `>>`,** to a store of some MB too, where 0.2.14 mostly gave up. Beside one
   that appends more than some 2,000 rows a second and never pauses it exits 1 and changes nothing; a small store 0.2.14 mostly got through
   there. A row written in the instant of the cut is lost, as before ([docs/limitations.md](docs/limitations.md)).
@@ -179,7 +180,7 @@ as before. Restart a running `tsvz serve` after upgrading.
   `scrub` or `clear`, or a `delete` or `pop` in a file of one column, runs, or after a killed one: a job list read so can run a job twice.
 - A `scrub` takes up to a sixth longer (100 MB: 2.0 s for 1.9; a `.tsv` 1.8 for 1.6), and no more memory where rows are short. Other writers
   wait longer for it (0.80 s for 0.53; a `.tsv` 0.41 s for 0.12). Where the room is tried first, the new content is
-  written once more (0.08 s of 2.7 for 100 MB on a local disk; on a share, what the network takes for it). A `pop` from a file of one column
+  written twice more (1.0 s of 5.4 for 100 MB on the local disk of a busy machine; on a share, what the network takes for it). A `pop` from a file of one column
   syncs two or three times, not once, and once more where the room is tried: keep a queue in two columns. Reading a compressed store of many one-row appends takes about a tenth longer, until it is scrubbed.
 - For scripts: `verify -q` names the checksum lines that it does not check (`md5`, `sha1`, `sha512`) on stderr, so cron mails it;
   the exit code stays 0. `setdefault STORE ' ' v` on a `.tsvz`, `.csvz`, `.nsvz` or `.psvz` store that strips blanks (the default) exits 3 and writes nothing: it
