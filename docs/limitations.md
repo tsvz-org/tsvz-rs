@@ -191,7 +191,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   Where the program leaves no pause for the cut within 1 s (67 of 400 scrubs beside one without a pause, on a quiet machine), a plain store is not cut
   and no row lost: the `scrub` exits 0, and the file stays longer, up to three times as long, until the next `scrub`. What is left are lines that
   begin with `#_rewriting_#`, which every reader passes over. A compressed store is cut all the same, as it has nothing that every reader passes over,
-  and a row can be lost there: in 12 of 125 scrubs of a `.gz` store of 8 KB (0.2.14 gave up in each of 75 there and lost none).
+  and a row can be lost there: in 2 of 80 scrubs of a `.gz` store of 8 KB, in none of 125 others (0.2.14 gave up in each of 75 there and lost none).
   On Linux, on NFS it is the same beside a program on this host: 4 of 800 scrubs of 1 MB beside 20 to 1,000 rows a second lost a row (0.2.14: 37 of the
   376 that went through), and on a `sync` mount 5 of 580 beside 60 to 150 rows a second. **What another host appends there with `>>` can be lost at any
   time:** an NFS client writes an append where it last saw the end of the file, so that two hosts write over each other, whatever runs, and one that has
@@ -245,9 +245,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### On a share that is mounted `sync` a killed rewrite can leave a line that nobody wrote
 - Kind: known limitation
-- What the operator sees: a `scrub`, or a `delete` or `pop` in a file of one column, on a network mount with the option `sync` is killed within a write. A line made of
-  the pieces of two can then stand in the file, or a long row can be cut short: in a job list a job that nobody queued, which the next `pop` can give and a `scrub`
-  keeps. No row is gone. (On a stand-in share with 1 MiB writes: 6 of 24 kills of a `delete`; 0.2.14 6 of 6.)
+- What the operator sees: a `scrub`, or a `delete` or `pop` in a file of one column, on a network mount with the option `sync` (on NFS `noac` too) is killed within a write.
+  A line made of the pieces of two, nearly always with a long run of `#` in it, can then stand in the file, or a long row can be cut short: in a job list a job that
+  nobody queued, which the next `pop` can give and a `scrub` keeps. No row is gone. (On a stand-in share with 1 MiB writes: 6 of 24 kills placed within a write of a
+  `delete`; 0.2.14 6 of 6.)
 - The way out: delete that line by hand, or set the row again.
 - Why: each write waits for the server there. Page by page, which leaves no such line, a rewrite of 1 MB held the lock 3.9 s; in pieces of what the mount writes
   with one call 0.17 s.
@@ -307,8 +308,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   `scrub`, or a `delete` or `pop` in a file of one column, can exit 1 with `the part can be damaged`: the file is longer by up to twice its length and some
   20 KiB, the job of a `pop` is out of it though it was not given (the message names it), and it can hold a line that nobody wrote: pieces of two lines, on a
   share that is mounted `sync` with a long run of `#` between them; else it looks like any other line, so a later `pop` can give a job that nobody queued.
-  Every other row is in it. On NFS with the server on btrfs, room 1.3, 1.8 and 2.5 times: of 60 `pop`s on an `async` mount 18 took the job out though they
-  exited 1 and 22 left such a line, on a `sync` one 10 and 5; of 120 `scrub`s 14 left one in the file, none lost a row (0.2.14: 2 and 2 of 120 `pop`s).
+  Every other row is in it. On NFS with the server on btrfs, room 1.3, 1.8 and 2.5 times: of 60 `pop`s on an `async` mount 20 took the job out though they
+  exited 1 and 25 left such a line, on a `sync` one 8 and 3; of 120 `scrub`s 16 left one in the file, none lost a row (0.2.14: 5 and 5 of 120 `pop`s, and rows
+  lost or changed by 73 of 120 `scrub`s).
   bcachefs and a Mac are asked for the room once too: bcachefs was not run; on APFS with room for 1.2 to 3
   times the store nothing was damaged.
 - The way out: make room, put back the job that the message names, delete such a line by hand before the next `pop`, then `scrub`: a `scrub` keeps the line.
