@@ -852,6 +852,7 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         let late = form.codec.is_some() && start.elapsed() > LONGEST;
         let (still, least) = match pause.div_f64(part) {
             _ if beside == Beside::Nobody && came == 0 => (Duration::ZERO, 0),
+            // (and never longer than where none is known: others wait for the lock)
             some if some >= SHORT.0 => (some.min(long), SHORT.1),
             _ => (long, LONG.1),
         };
@@ -1917,11 +1918,34 @@ pub(crate) mod tests {
             // Rows that come one every so often: behind the first, as that came as long after nothing, and not anywhere before the next. (The rows go by
             // looks, not by a clock, which a slow machine outruns: ten looks are more than half of the fifteen in front of the first row.)
             assert!(once_in_ten(|| {
-                let slow = |look| {
+                let looked = std::rc::Rc::new(std::cell::Cell::new(0));
+                let at = looked.clone();
+                let slow = move |look| {
+                    at.set(look);
                     std::thread::sleep(Duration::from_micros(200));
                     look % 100 == 15 && look < 900
                 };
+                // (ten looks behind the row at the least, though a part of its pause is over before)
                 cut_beside("cuts", "w\t1\n", Beside::Some, slow) == (1, true)
+                    && looked.get() > 15 + SHORT.1 as usize
+            }));
+            // A pause of 100 ms is not waited for in part: never longer than where none is known.
+            assert!(once_in_ten(|| {
+                let held = std::rc::Rc::new(std::cell::Cell::new(Duration::MAX));
+                let (since, mut last) = (held.clone(), None::<Instant>);
+                let comes = move |look| {
+                    since.set(last.map_or(Duration::MAX, |last| last.elapsed()));
+                    if look == 2 {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    let row = look == 1 || look == 4; // (a look between them finds the pause)
+                    if row {
+                        last = Some(Instant::now());
+                    }
+                    row
+                };
+                cut_beside("cuts", "w\t1\n", Beside::Some, comes) == (2, true)
+                    && held.get() < LONG.0 * 10
             }));
             // Two at a time, as two `echo >>` of a script: not between the two, though the first came after a pause.
             assert!(once_in_ten(|| {
