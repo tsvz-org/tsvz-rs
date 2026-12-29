@@ -244,9 +244,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A `scrub` that finds a full NFS share only as it writes can leave the file longer
 - Kind: deferred
-- What the operator sees: the room is tried before a `scrub` writes to the store. Where another program takes the last of it after that, where the quota is that of the
-  store's owner and somebody else runs the `scrub`, or where a quota is used up and the store's folder takes no file, the `scrub` exits 1 and the file can keep up to its own length
-  in empty lines and zero bytes. Every row in it is there; a compressed store can read as damaged, as after a killed `scrub` (the next entry). The next `scrub` that has room ends it.
+- What the operator sees: the room is tried before a `scrub` writes to the store. Where another program takes the last of it after that, where the quota is that of
+  the store's owner and somebody else runs the `scrub` (or one who may not give a file the store's group), or where the store's folder takes no file (some servers
+  make none once the quota is used up), a `scrub`, or a `delete` or `pop` in a file of one column, exits 1 and the file can keep up to its own length in empty lines
+  and zero bytes. Every row in it is there; the store can read as damaged, as after a killed `scrub`. The next `scrub` with room mostly ends it; it can exit 1 once
+  more and leave a `.damaged-` copy; where the folder takes no file it cannot make that copy and stops: somebody who may write there runs it then.
 - The way out: make room, then `scrub`.
 - Why: NFS counts a refused write in the file's length, and the write does not say how far it got.
 - Revisit when: the next version.
@@ -254,8 +256,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### The next append makes a row of a compressed store's last line that has no end
 - Kind: known limitation
-- What the operator sees: a `.tsvz.gz` whose last line has no end (a store that was half written when it was compressed, or `printf ... | gzip`) reads without that line, and
-  the next `tsvz set` or `append` completes it: it is a row from then on. In a plain `.tsvz` the append takes such a line away. TSVZ.py does the same.
+- What the operator sees: a `.tsvz.gz`, `.bz2`, `.xz` or `.zst` whose last line has no end (a store that was half written when it was compressed, or `printf ... |
+  gzip`) reads without that line, and the next `tsvz set` or `append` completes it: it is a row from then on. In a plain `.tsvz` the append takes such a line away.
+  TSVZ.py does the same.
 - The way out: `scrub` such a file before anything writes to it: that drops the line.
 - Why: nobody can tell there whether the line was never finished or only never ended.
 - Revisit when: somebody meets it.
@@ -264,11 +267,22 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### After a killed `scrub` a compressed store that stops at damage takes a row that no read shows
 - Kind: deferred
-- What the operator sees: a `.tsvz.zst`, `.tsvz.bz2` or `.tsvz.xz` store (or one of the `.csvz`, `.nsvz` and `.psvz` kind) under `#_on_corruption_# stop` reads as damaged after a killed
-  `scrub`. A `set` exits 0 then, but no read shows its row, and the next `scrub` drops it; the `.damaged-` copy that this one leaves has it. 0.2.14 does the same, with `.gz` too.
+- What the operator sees: a compressed store (`.tsvz.gz`, `.tsvz.zst`, `.tsvz.bz2`, `.tsvz.xz`, or one of the `.csvz`, `.nsvz` and `.psvz` kind) under `#_on_corruption_# stop` can read
+  as damaged after a killed `scrub`. A `set` exits 0 then, but no read shows its row, and the next `scrub` drops it; the `.damaged-` copy that this one leaves keeps its bytes,
+  but a read of it stops at the same place. 0.2.14 does the same.
 - The way out: `scrub` before anything writes to the store again.
 - Why: under `stop` a read ends at the damage, and what is appended comes behind that.
 - Revisit when: the next version.
+- Noted: 2026-12-28.
+
+### A rewrite on a disk that writes each block anew can fail after its copy is there
+- Kind: deferred
+- What the operator sees: on btrfs, ZFS, bcachefs, a Mac or a share whose server writes so, with room for the new content once but not for two or three times, a
+  `scrub`, or a `delete` or `pop` in a file of one column, can exit 1 with `the part can be damaged`: the file is up to twice as long, and every row is in it but the job
+  of a `pop`, which the message names. A job list can then also hold one line that nobody wrote: pieces of two jobs' lines with a long run of `#` between them.
+- The way out: make room, then `scrub`; in a job list, delete such a line by hand before the next `pop`: a `scrub` keeps it.
+- Why: the copy takes the room once, and writing over the old content needs it again there, as does putting it back.
+- Revisit when: 0.2.16, once it was run on a real btrfs.
 - Noted: 2026-12-28.
 
 ### Without room for the new content twice, a kill can leave a store of one part half written
@@ -293,12 +307,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### On btrfs, ZFS, a Mac and network file systems nothing is rewritten without room for the new content twice
 - Kind: known limitation
-- What the operator sees: on btrfs, ZFS and bcachefs, on a network mount (NFS, SMB, Lustre, GPFS, BeeGFS, Ceph, AFS, OrangeFS,
-  WekaFS, PanFS, 9p, virtiofs, sshfs, GlusterFS) and on a Mac, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column exits 1
-  on a full disk or over a quota (`No space left on device`) and changes nothing, unless all that changes lies in the file's last 4 KiB. 0.2.14 refused a `scrub` there, not the others.
-  The room is tried with a file beside the store, which goes again, so that a used-up quota on the number of files refuses it too. On mergerfs the
-  file system counts that it keeps the file on, and in a container's own layer (overlay, or rootless podman's fuse-overlayfs)
-  on btrfs it is refused as well. In one that lies on ZFS or bcachefs it is written over, and rows can then be lost; 0.2.14 refused a `scrub` there.
+- What the operator sees: on btrfs, ZFS and bcachefs, on a network mount (NFS, SMB, Lustre, GPFS, BeeGFS, Ceph, AFS, OrangeFS, WekaFS, PanFS, 9p, virtiofs, sshfs,
+  GlusterFS) and on a Mac, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column exits 1 on a full disk or over a quota (`No space left on device` or
+  `Disk quota exceeded`) and changes nothing, unless all that changes lies in the file's last 4 KiB. 0.2.14 refused a `scrub` there, not the others. On NFS the last
+  block, of the mount's write size (often 1 MiB), does not count: a small store is refused with less than that free. The room is tried with a file beside the store,
+  which goes again. On mergerfs the file system counts that it keeps the file on, and in a container's own layer (overlay, or rootless podman's fuse-overlayfs) on
+  btrfs it is refused as well. In one that lies on ZFS or bcachefs it is written over, and rows can then be lost; 0.2.14 refused a `scrub` there.
 - The way out: make room first.
 - Why: such a file system writes each block anew, so that writing over the old content needs room too, and so does putting it back: on a nearly full
   btrfs TSVZ.py 5.33 lost 3,493 to 10,000 of 20,000 rows. An overlay does not tell on which file system it lies; one on btrfs shows by its

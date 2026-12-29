@@ -166,7 +166,9 @@ as before. Restart a running `tsvz serve` after upgrading.
   a quota, `ulimit -f`) a store of one part is written over at once, without a warning, and a kill can then leave it half written. One of
   several parts is left as it was, exit 1; and so, on a full disk or over a quota, is any store on btrfs, ZFS, bcachefs, a network mount (NFS, SMB, Lustre,
   GPFS, sshfs and others) or a Mac ([docs/limitations.md](docs/limitations.md)): there the room is tried first, with a file beside the store
-  (`.tsvz-room-...`) that goes again before the store changes. A write that fails before the cut is undone.
+  (`.tsvz-room-...`) that goes again before the store changes. A kill can leave it, with rows in it: the next rewrite of the same file removes
+  it, or you do. A write that fails before the cut is undone. With room for one copy and not for two or three, a rewrite there can still fail
+  half way and say `the part can be damaged`: make room, then `scrub`.
 - **A `scrub` gets through beside a program that appends whole lines with `>>`,** to a store of some MB too, where 0.2.14 mostly gave up. Beside one
   that appends more than some 2,000 rows a second and never pauses it exits 1 and changes nothing; a small store 0.2.14 mostly got through
   there. A row written in the instant of the cut is lost, as before ([docs/limitations.md](docs/limitations.md)).
