@@ -246,9 +246,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: deferred
 - What the operator sees: the room is tried before a `scrub` writes to the store. Where another program takes the last of it after that, where the quota is that of
   the store's owner and somebody else runs the `scrub` (or one who may not give a file the store's group), or where the store's folder takes no file (some servers
-  make none once the quota is used up), a `scrub`, or a `delete` or `pop` in a file of one column, exits 1 and the file can keep up to its own length in empty lines
-  and zero bytes. Every row in it is there; the store can read as damaged, as after a killed `scrub`. The next `scrub` with room mostly ends it; it can exit 1 once
-  more and leave a `.damaged-` copy; where the folder takes no file it cannot make that copy and stops: somebody who may write there runs it then.
+  make none once the quota is used up), a `scrub`, or a `delete` or `pop` in a file of one column, exits 1 and the file can keep up to twice its length and
+  some 20 KiB in empty lines and zero bytes. Every row in it is there; the store can read as damaged, as after a killed `scrub`. The next `scrub` with room
+  mostly ends it; it can exit 1 once more and leave a `.damaged-` copy; where the folder takes no file it cannot make that copy and stops: somebody who
+  may write there runs it then.
 - The way out: make room, then `scrub`.
 - Why: NFS counts a refused write in the file's length, and the write does not say how far it got.
 - Revisit when: the next version.
@@ -289,8 +290,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### Without room for the new content twice, a kill can leave a store of one part half written
 - Kind: known limitation
 - What the operator sees: on a full disk, over a quota or under `ulimit -f`, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column writes
-  over the old content at once (a rewrite that needs a 4 KiB block more than the file has is refused there, exit 1), but for the file systems of the entry
-  "On btrfs, ZFS, a Mac ..." below, and under `ulimit -f` on those too;
+  over the old content at once, but for the file systems of the entry "On btrfs, ZFS, a Mac ..." below, and under `ulimit -f` on those too
+  (a rewrite that needs a 4 KiB block more than the file has is refused, exit 1);
   killed there, or cut by a power failure, it leaves the file half written: rows are missing or old, and a line can be pieced together from two (a key, a
   value or a job that nobody wrote; 0.2.14 the same). A write that fails before the cut is undone;
   TSVZ.py 5.31 to 5.33 do not undo it. Under `ulimit -f` 0.2.14 still kept a copy beside the store.
@@ -298,6 +299,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a disk that cannot hold both has a moment with neither, and to refuse would take away the `scrub` that makes room.
 - Revisit when: somebody loses rows so.
 - Approved: chief's decision C1640, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "refuse a rewrite without room for both".
+  That a rewrite which needs a 4 KiB block more than the file has is refused: the main session's call of 2026-12-28, not the user's words.
 
 ### A `pop` from a file of one column whose rewrite fails can have taken its row
 - Kind: known limitation

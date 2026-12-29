@@ -166,8 +166,9 @@ as before. Restart a running `tsvz serve` after upgrading.
   a quota, `ulimit -f`) a store of one part is written over at once, without a warning, and a kill can then leave it half written, with a line in
   it pieced together from two. One that needs a 4 KiB block more than it has, and one of several parts, is left as it was, exit 1; and so, on a full disk or over
   a quota, is any store on btrfs, ZFS, bcachefs, a network mount (NFS, SMB, Lustre, GPFS, sshfs and others) or a Mac
-  ([docs/limitations.md](docs/limitations.md)). There it needs that room twice, for the copy and for the content once more: a share with
-  room for one and not for two is refused, as a client cannot tell which servers need it. The room is tried first, with a file beside the store
+  (on NFS already with less than one write block, often 1 MiB, free) ([docs/limitations.md](docs/limitations.md)). There it needs that room
+  twice, for the copy and for the content once more: a share with room for one and not for two is refused, as a client cannot tell which
+  servers need it. The room is tried first, with a file beside the store
   (`.tsvz-room-...`) that goes again before the store changes. A kill can leave it, with rows in it: the next rewrite of the same file removes
   it, or you do. A write that fails before the cut is undone; on a share whose server writes each block anew, and nearly full, a rewrite can
   still fail half way.
