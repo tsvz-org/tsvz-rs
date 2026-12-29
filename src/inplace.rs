@@ -404,7 +404,7 @@ impl First {
 /// Where there is no room for the content twice it goes over the old one at once, and a kill can leave the part half written;
 /// but not where `alone` is false, as the rows of a part of several would hide those before it then, nor where the file system writes
 /// each block anew (not [`parts::overwrites`]): on a full btrfs that stops half way, and the old content does not go back either. Those
-/// are errors, and so is a new content that needs a page more than the file has, which frees no room.
+/// are errors. So is a longer content that needs pages the file has not, where the disk has no room for these ([`at_once`]).
 pub(crate) fn over(
     file: &File,
     path: &Path,
@@ -450,9 +450,8 @@ pub(crate) fn over(
                 parts::overwrites(file)
                     || limited && room(file, path, 0, &[&new.bytes], &[]).is_ok()
             };
-            // (what stands there has the rows that came since the read, as the new content has; its last page has room to its end)
-            let longer = new.bytes.len() as u64 > now.stays.next_multiple_of(PAGE as u64);
-            if !whole && alone && !longer && !*touched && no_room(e) && fits() {
+            // (what stands there has the rows that came since the read, as the new content has)
+            if !whole && alone && !*touched && no_room(e) && fits() {
                 cuts = at_once(file, &mut new, &mut now);
                 *touched = cuts.is_err() && !now.back(file, form);
             }
@@ -669,12 +668,15 @@ fn lay(file: &File, form: Form, text: &[u8], at: usize) -> io::Result<()> {
 /// [`over`] without a copy, and without the cut: in one write from the front on, so that a kill leaves no piece of a row behind the old end, with blanks
 /// in the place of what the old content is longer (as far as a limit on the file's size lets this process write: others can have made
 /// it longer). Where it is longer, what has come since is looked for last and goes behind it: only a row that comes between that look and the write is
-/// lost.
+/// lost. Where it needs pages that the file has not, and the figure has no room for them, nothing is written.
 fn at_once(file: &File, new: &mut New, now: &mut Ends) -> io::Result<bool> {
     let (at, limit) = (
         now.at as usize,
         usize::try_from(limit()).unwrap_or(usize::MAX),
     );
+    // (a write that stops in front of such a page leaves the content cut off until the old one is put back)
+    let pages = now.stays.next_multiple_of(PAGE as u64);
+    figure(file, (new.bytes.len() as u64).saturating_sub(pages))?;
     now.keep(file)?;
     let mut text = new.bytes[at..].to_vec();
     meanwhile("kept");
@@ -694,9 +696,8 @@ fn at_once(file: &File, new: &mut New, now: &mut Ends) -> io::Result<bool> {
         now.old = None; // (nothing is written)
         return Err(io::Error::from_raw_os_error(libc::EFBIG));
     }
-    now.end = now.end.max(stop as u64);
     text.resize(until.min(limit).max(stop) - at, new.form.blank());
-    write_at(file, &text, now.at)?;
+    write_on(file, &text, now.at, &mut now.end)?;
     synced(file)?;
     Ok(true)
 }
@@ -971,6 +972,24 @@ fn write_at(file: &File, bytes: &[u8], at: u64) -> io::Result<()> {
     file.write_all_at(bytes, at)
 }
 
+/// [`write_at`], which moves `end` to as far as it gets, whatever stops it: what others append comes right behind that, and [`Ends::back`] has to
+/// keep it.
+fn write_on(file: &File, bytes: &[u8], at: u64, end: &mut u64) -> io::Result<()> {
+    #[cfg(test)]
+    tests::made(tests::Made::Wrote(at, bytes.to_vec()));
+    let mut done = 0;
+    while done < bytes.len() {
+        match file.write_at(&bytes[done..], at + done as u64) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => done += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+        *end = (*end).max(at + done as u64);
+    }
+    Ok(())
+}
+
 fn set_len(file: &File, len: u64) -> io::Result<()> {
     #[cfg(test)]
     tests::made(tests::Made::Cut(len));
@@ -994,6 +1013,19 @@ fn room(file: &File, path: &Path, end: u64, data: &[&[u8]], again: &[u8]) -> io:
         return Err(io::Error::from_raw_os_error(libc::EFBIG));
     }
     let again = if parts::asks_twice(file) { again } else { &[] };
+    figure(file, len + again.len() as u64)?;
+    if parts::overwrites(file) {
+        return Ok(());
+    }
+    // (the trial's file is no longer than this process may make one: the store needs none so long)
+    let most = usize::try_from(limit() - len).unwrap_or(usize::MAX);
+    let again = &again[..again.len().min(most)];
+    // (None: no more is known than the figure says)
+    trial(file, path, &[data, &[again]].concat()).unwrap_or(Ok(()))
+}
+
+/// An error where the file system's own figure has no room for `len` bytes more.
+fn figure(file: &File, len: u64) -> io::Result<()> {
     // SAFETY: an all-zero statvfs is valid, and fstatvfs only writes to it.
     let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
     let asked = unsafe { libc::fstatvfs(file.as_raw_fd(), &mut fs) };
@@ -1005,17 +1037,10 @@ fn room(file: &File, path: &Path, end: u64, data: &[&[u8]], again: &[u8]) -> io:
     #[allow(clippy::unnecessary_cast)] // (narrower on some systems)
     let free = surely_free(blocks as u64, fs.f_frsize as u64);
     // (some network and FUSE file systems count nothing)
-    if asked == 0 && fs.f_blocks > 0 && free < len + again.len() as u64 {
+    if asked == 0 && fs.f_blocks > 0 && free < len {
         return Err(io::Error::from_raw_os_error(libc::ENOSPC));
     }
-    if parts::overwrites(file) {
-        return Ok(());
-    }
-    // (the trial's file is no longer than this process may make one: the store needs none so long)
-    let most = usize::try_from(limit() - len).unwrap_or(usize::MAX);
-    let again = &again[..again.len().min(most)];
-    // (None: no more is known than the figure says)
-    trial(file, path, &[data, &[again]].concat()).unwrap_or(Ok(()))
+    Ok(())
 }
 
 /// The name of the file that a [`trial`] for `file`, which is at `path`, is made in: the store's own, by its number, beside it (where a link

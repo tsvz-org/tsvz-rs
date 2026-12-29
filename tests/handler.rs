@@ -1464,7 +1464,7 @@ fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
 /// keeps the file in `SHIM_BRANCH`. With `SHIM_PAGES` no block is free:
 /// then nothing goes into the file behind so many pages, as on a full disk where a copy shares its blocks
 /// (`cp` on XFS makes such ones). With `SHIM_ROW` another program appends that just before the place of the first copy, of which only a
-/// piece goes in then. With `SHIM_ROOT` only the blocks are free that are kept back for root, which the command runs as where that is 1.
+/// piece goes in then; with `SHIM_LATE` it appends that as a write finds no block behind the pages. With `SHIM_ROOT` only the blocks are free that are kept back for root, which the command runs as where that is 1.
 /// `SHIM_QUOTA` bytes may be added, which no figure says; as on NFS a refused write behind the store is in it by a part. What a file took is back once
 /// it is cut to nothing. As the trial beside the store has its first bytes, `SHIM_THEN` is run; making it fails with `SHIM_SHUT`, and its new owner is
 /// told by a file at `SHIM_OWNED`. The figure has `SHIM_FREE` bytes free. With `SHIM_BUSY` removing a file that is open ends the command (on NFS that is a rename), and with `SHIM_KEEPS`
@@ -1571,7 +1571,19 @@ ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) {
 	ssize_t (*real)(int, const void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pwrite64");
 	off64_t most = set("SHIM_PAGES") * 4096;
 	if (bad()) return -1;
-	if (most >= 0 && at >= most) { errno = ENOSPC; return -1; }
+	if (most >= 0 && at >= most) {
+		char *row = getenv("SHIM_LATE"), p[64];
+		if (row) {
+			ssize_t (*put)(int, const void *, size_t) = dlsym(RTLD_NEXT, "write");
+			sprintf(p, "/proc/self/fd/%d", fd);
+			int other = open(p, O_WRONLY | O_APPEND);
+			if (put(other, row, strlen(row)) < 0) return -1;
+			close(other);
+			unsetenv("SHIM_LATE");
+		}
+		errno = ENOSPC;
+		return -1;
+	}
 	return real(fd, b, most >= 0 && at + (off64_t)n > most ? most - at : n, at);
 }
 int fsync(int fd) {
@@ -1703,7 +1715,7 @@ fn a_rewrite_whose_write_fails_leaves_the_file_as_it_was() {
     // A row that comes just before the copy's place stays, and of that place no piece: what is appended next would go on its line.
     let (left, said) = scrub(&twice, &[("SHIM_ROW", "w\t1\n".into())]);
     assert!(left == twice.clone() + "w\t1\n", "{said}");
-    // One that needs a page more than the file has is refused, the store as it was.
+    // One that needs a page more than the file has is refused where there is none, the store as it was.
     let long = format!("k\t{}\n{}", "v".repeat(4080), "\n".repeat(7));
     let (left, said) = scrub(&long, &[("SHIM_PAGES", "1".into())]);
     assert!(left == long && !said.contains("damaged"), "{said}");
@@ -2478,13 +2490,53 @@ fn without_room_a_rewrite_leaves_no_row_that_nobody_wrote() {
             assert!(bad > 0 || code == Some(0) && left == done, "{name}: {said}");
         }
     }
-    // One that needs a page more than the file has frees no room: refused.
+    // One that needs a page more than the file has, where there is none: refused.
     let full = rows.clone() + &format!("last\t{}\n", "v".repeat(8192 - rows.len() - 6));
     for bad in 0..6 {
         let (code, left, said) = run("s.tsvz", &full, &["scrub"], bad);
         assert!(left == full && code == Some(1), "{bad} {code:?}: {said}");
         assert!(said.contains("No space left on device") && !said.contains("damaged"));
     }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn without_room_for_a_copy_a_longer_content_goes_over_the_old_one_where_its_new_page_has_room() {
+    // It was refused wherever it needed a page more than the file has, though the disk had that page. Where the disk then does not take
+    // it after all, the old content goes back, and what another program has appended behind the piece that went in stays.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let row = format!("k\t{}\n", "v".repeat(4080));
+    let (old, new) = (
+        row.clone() + &"\n".repeat(7),
+        format!("#_version_#\t1\n{row}"),
+    );
+    // (the figure has `SHIM_FREE` bytes less one: room for no copy. With `SHIM_PAGES` nothing goes in behind so many pages)
+    let run = |vars: &[(&str, &str)]| {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), &old);
+        let mut scrub = tsvz();
+        scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
+        let out = scrub.env("LD_PRELOAD", &so).envs(vars.iter().copied());
+        let out = out.output().unwrap();
+        let left = fs::read_to_string(&s).unwrap();
+        (out.status.code(), left, text(&out.stderr))
+    };
+    let (code, left, said) = run(&[("SHIM_FREE", "100")]);
+    assert_eq!((code, left), (Some(0), new), "{said}");
+    // (the figure has no byte to spare for the one that goes on the new page)
+    let (code, left, said) = run(&[("SHIM_FREE", "1")]);
+    assert_eq!((code, left), (Some(1), old.clone()), "{said}");
+    let (code, left, said) = run(&[
+        ("SHIM_FREE", "100"),
+        ("SHIM_PAGES", "1"),
+        ("SHIM_LATE", "w\t1\n"),
+    ]);
+    assert_eq!((code, left), (Some(1), old.clone() + "w\t1\n"), "{said}");
+    assert!(
+        said.contains("No space left on device") && !said.contains("damaged"),
+        "{said}"
+    );
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
