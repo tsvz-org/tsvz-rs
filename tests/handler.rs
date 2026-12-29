@@ -2039,6 +2039,156 @@ fn a_rewrite_on_a_share_is_refused_before_it_touches_a_file_that_may_not_grow() 
     }
 }
 
+/// A shim for `LD_PRELOAD`: the file `HOST_FILE` is on an NFS mount. The process goes by the length that it last saw of it, for its appends too, until it
+/// takes a lock on it, and a cut to that length does nothing. Another host appends what the file `HOST_ROW` holds, which is gone then, just before the
+/// call for it that has the number `HOST_AT` from the read under the lock on; it makes `HOST_SAID` where that is a cut. The mounts are those of the list `HOST_MOUNTS`.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const ANOTHER_HOST: &str = r#"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+static long seen = -1, calls, locked; // (1: read once more next)
+static off64_t seek(int fd, off64_t at, int whence) { return syscall(SYS_lseek, fd, at, whence); }
+static long asked(int fd) {
+	if (seen < 0) { off64_t at = seek(fd, 0, SEEK_CUR); seen = seek(fd, 0, SEEK_END); seek(fd, at, SEEK_SET); }
+	return seen;
+}
+static int is_it(int fd, int cuts) {
+	char at[64], to[4096], row[4096];
+	sprintf(at, "/proc/self/fd/%d", fd);
+	ssize_t n = readlink(at, to, sizeof to - 1);
+	to[n > 0 ? n : 0] = 0;
+	if (fd < 3 || strcmp(to, getenv("HOST_FILE"))) return 0;
+	if (locked < 2 || ++calls != atol(getenv("HOST_AT"))) return 1;
+	int from = syscall(SYS_openat, AT_FDCWD, getenv("HOST_ROW"), O_RDONLY, 0), other = syscall(SYS_openat, AT_FDCWD, to, O_WRONLY | O_APPEND, 0);
+	n = syscall(SYS_read, from, row, sizeof row);
+	if (n < 1 || syscall(SYS_write, other, row, n) != n || unlink(getenv("HOST_ROW"))) abort();
+	close(from);
+	close(other);
+	if (cuts) close(syscall(SYS_openat, AT_FDCWD, getenv("HOST_SAID"), O_WRONLY | O_CREAT, 0600));
+	return 1;
+}
+int fcntl(int fd, int cmd, ...) {
+	va_list more;
+	va_start(more, cmd);
+	void *with = va_arg(more, void *);
+	va_end(more);
+	int lock = (cmd == 37 || cmd == 38) && is_it(fd, 0); // (F_OFD_SETLK, F_OFD_SETLKW)
+	int answer = syscall(SYS_fcntl, fd, cmd, with);
+	if (lock) { seen = -1; locked += !locked; }
+	return answer;
+}
+off64_t lseek64(int fd, off64_t at, int whence) {
+	return whence == SEEK_END && is_it(fd, 0) ? seek(fd, asked(fd) + at, SEEK_SET) : seek(fd, at, whence);
+}
+// (struct statx by its fields' places: the size is in the bytes from 40 on)
+int statx(int dir, const char *p, int flags, unsigned mask, char *s) {
+	int (*real)(int, const char *, int, unsigned, char *) = dlsym(RTLD_NEXT, "statx");
+	int answer = real(dir, p, flags, mask, s);
+	if (!answer && p && !*p && is_it(dir, 0)) { long long size = asked(dir); memcpy(s + 40, &size, 8); }
+	return answer;
+}
+static size_t upto(int fd, size_t n, off64_t at) { return at >= asked(fd) ? 0 : at + (off64_t)n > asked(fd) ? (size_t)(asked(fd) - at) : n; }
+ssize_t read(int fd, void *b, size_t n) {
+	if (is_it(fd, 0)) { n = upto(fd, n, seek(fd, 0, SEEK_CUR)); locked += locked == 1; }
+	return syscall(SYS_read, fd, b, n);
+}
+ssize_t pread64(int fd, void *b, size_t n, off64_t at) {
+	if (is_it(fd, 0)) n = upto(fd, n, at);
+	return syscall(SYS_pread64, fd, b, n, at);
+}
+ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) {
+	int it = is_it(fd, 0);
+	ssize_t done = syscall(SYS_pwrite64, fd, b, n, at);
+	if (it && done > 0 && at + done > asked(fd)) seen = at + done;
+	return done;
+}
+ssize_t writev(int fd, const struct iovec *v, int c) {
+	ssize_t (*real)(int, const struct iovec *, int) = dlsym(RTLD_NEXT, "writev");
+	int flags = syscall(SYS_fcntl, fd, F_GETFL), it = is_it(fd, 0);
+	if (it) { seek(fd, asked(fd), SEEK_SET); syscall(SYS_fcntl, fd, F_SETFL, flags & ~O_APPEND); }
+	ssize_t done = real(fd, v, c);
+	if (it) { seen = seek(fd, 0, SEEK_CUR); syscall(SYS_fcntl, fd, F_SETFL, flags); }
+	return done;
+}
+int ftruncate64(int fd, off64_t len) {
+	if (is_it(fd, 1)) { if (len == asked(fd)) return 0; seen = len; }
+	return syscall(SYS_ftruncate, fd, len);
+}
+int open64(const char *p, int flags, ...) {
+	va_list more;
+	va_start(more, flags);
+	int mode = va_arg(more, int);
+	va_end(more);
+	return syscall(SYS_openat, AT_FDCWD, strcmp(p, "/proc/self/mountinfo") ? p : getenv("HOST_MOUNTS"), flags, mode);
+}
+"#;
+
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+#[test]
+fn a_row_that_another_host_appends_to_a_store_on_a_share_is_lost_in_the_cut_alone() {
+    // An NFS client does not see what another host appends, and writes over it: a `scrub` beside a job on another node lost rows each time, some 20.
+    use std::io::Write;
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), ANOTHER_HOST);
+    let packed = |name: &str, text: &str| {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(text.as_bytes()).unwrap();
+        match name.ends_with(".gz") {
+            true => gz.finish().unwrap(),
+            false => text.into(),
+        }
+    };
+    let rows: String = (0..3000).map(|i| format!("k{}\t{i}\n", i % 1500)).collect();
+    for (name, begun, keys) in [
+        ("s.tsvz", &rows[..], 1500),
+        (
+            "s.tsvz",
+            &format!("#_version_#\t1\n{0}{0}", &rows[..50]),
+            10,
+        ),
+        ("s.tsvz.gz", &rows, 1500),
+    ] {
+        let mut cut = Vec::new();
+        for at in 1.. {
+            let dir = tempfile::tempdir().unwrap();
+            let [file, row, said, mounts] =
+                [name, "row", "said", "mounts"].map(|name| dir.path().join(name));
+            fs::write(&file, packed(name, begun)).unwrap();
+            fs::write(&row, packed(name, "w\t1\n")).unwrap();
+            fs::write(&mounts, mounted(&file, "nfs4")).unwrap();
+            let mut scrub = tsvz();
+            scrub.arg("scrub").arg(&file).env("LD_PRELOAD", &so);
+            scrub.env("HOST_FILE", file.canonicalize().unwrap());
+            scrub.env("HOST_ROW", &row).env("HOST_SAID", &said);
+            scrub
+                .env("HOST_MOUNTS", &mounts)
+                .env("HOST_AT", at.to_string());
+            let out = scrub.output().unwrap();
+            let what = format!("{name} {keys} {at}: {}", text(&out.stderr));
+            assert!(out.status.success() && out.stderr.is_empty(), "{what}");
+            let read = tsvz().arg("read").arg(&file).output().unwrap();
+            assert!(read.stderr.is_empty(), "{what}{}", text(&read.stderr));
+            let (read, came) = (text(&read.stdout), !row.exists());
+            let stays = came && !said.exists();
+            assert_eq!(read.contains("w\t1\n"), stays, "{what}");
+            assert_eq!(read.lines().count(), keys + usize::from(stays), "{what}");
+            cut.extend(said.exists().then_some(at));
+            if !came {
+                assert!(at > 8, "{what}");
+                break;
+            }
+        }
+        assert_eq!(cut.len(), 1, "{name}: {cut:?}");
+    }
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn the_trial_beside_a_store_is_no_part_of_it() {
