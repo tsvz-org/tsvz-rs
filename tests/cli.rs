@@ -2069,7 +2069,7 @@ fn a_multi_part_clear_is_synced_before_it_answers() {
         .args([
             "-f",
             "-e",
-            "trace=openat,fsync,fdatasync",
+            "trace=?open,openat,fsync,fdatasync", // (open: glibc 2.17's; not every machine has the call)
             "-o",
             "trace.txt",
         ])
