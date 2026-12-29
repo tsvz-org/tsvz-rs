@@ -1990,7 +1990,8 @@ pub(crate) fn take_out(
         between();
         // A damaged file is backed up by the rewrite itself, under its lock: an attempt that finds the file
         // changed makes no copy (one that a program without the lock overtakes later has made it).
-        let new = stored(store, content, s.format(), codec, DEFAULT_MEMBER_SIZE)?;
+        let mut new = stored(store, content, s.format(), codec, DEFAULT_MEMBER_SIZE)?;
+        new.job_list = true; // (its `delete`, `pop` or `popitem`: not a `scrub`, which compacts such a file too)
         let mut kept = None;
         let damaged = s.damaged().then_some(&mut kept);
         let how = How {

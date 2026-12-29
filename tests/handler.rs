@@ -1781,10 +1781,11 @@ fn a_row_that_another_program_is_at_work_on_is_no_line_that_nobody_finished() {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
-fn room_for_the_content_is_asked_a_second_time_on_btrfs_and_zfs_alone() {
+fn room_for_the_content_is_asked_a_second_time_on_btrfs_and_zfs_and_for_a_job_list_on_a_share() {
     // The new content goes over the old one there, which takes new room: with room for the copy alone a rewrite began, then failed, and a
     // `pop` could be out of the file though the command failed. A share's server can do so too, but a client cannot tell which one does: there,
-    // on bcachefs and on ext4, the copy's room is asked for.
+    // a `pop` or a `delete` from a job list (a file of one column) asks twice as well, as its half-written line is a job that a later `pop` hands
+    // out. Every other rewrite on a share, and all of them on bcachefs and on ext4, ask for the copy's room.
     use std::os::unix::process::CommandExt;
     let tools = tempfile::tempdir().unwrap();
     let so = shim(tools.path(), BAD_WRITE);
@@ -1830,6 +1831,16 @@ fn room_for_the_content_is_asked_a_second_time_on_btrfs_and_zfs_alone() {
         assert!(!what.contains("was not given"), "{what}");
         let left = fs::read_to_string(&file).unwrap();
         assert!(out.status.success() || left == files[0].1, "{what}");
+        // (a job that was not taken out is not handed out, and the message says why)
+        let why = ["No space left on device", "Disk quota exceeded"];
+        assert!(
+            out.status.success()
+                || limit < libc::RLIM_INFINITY
+                || out.status.code() == Some(1)
+                    && out.stdout.is_empty()
+                    && why.iter().any(|why| what.contains(why)),
+            "{what}"
+        );
         (out.status.success(), left)
     };
     let free = libc::RLIM_INFINITY;
@@ -1846,12 +1857,21 @@ fn room_for_the_content_is_asked_a_second_time_on_btrfs_and_zfs_alone() {
     once_on.push(("fuse.mergerfs", "nfs4"));
     let rows: String = (0..9000).map(|i| format!("k{}\t{i}\n", i % 6000)).collect();
     let jobs: String = (0..9000).map(|i| format!("job{i}\n")).collect();
-    for (args, file) in [
-        (&["scrub", "s.tsvz"][..], ("s.tsvz", &*rows)),
-        (&["popitem", "jobs.tsv", "first"], ("jobs.tsv", &*jobs)),
+    // (jobs twice over at the front, which a scrub drops: all that is behind them goes over the old content)
+    let doubled = "job5\njob0\n".to_string() + &jobs;
+    for (args, file, takes_jobs) in [
+        (&["scrub", "s.tsvz"][..], ("s.tsvz", &*rows), false),
+        (&["scrub", "jobs.tsv"], ("jobs.tsv", &*doubled), false),
+        (
+            &["popitem", "jobs.tsv", "first"],
+            ("jobs.tsv", &*jobs),
+            true,
+        ),
+        (&["pop", "jobs.tsv", "job0"], ("jobs.tsv", &*jobs), true),
+        (&["delete", "jobs.tsv", "job0"], ("jobs.tsv", &*jobs), true),
     ] {
         let (done, left) = run(args, &[file], ext4, ("SHIM_QUOTA", usize::MAX / 2), free);
-        assert!(done && left != file.1);
+        assert!(done && left != file.1, "{args:?}");
         // Room for the content once, and not twice: by the figure, or by a quota that no figure shows.
         let (once, twice) = (left.len() * 3 / 2 + 16_384, left.len() * 2 + 40_960);
         for var in ["SHIM_QUOTA", "SHIM_FREE"] {
@@ -1861,21 +1881,31 @@ fn room_for_the_content_is_asked_a_second_time_on_btrfs_and_zfs_alone() {
                 assert!(run(args, &[file], on, (var, twice), free).0, "{var} {on:?}");
             }
             for &on in &once_on {
-                assert!(run(args, &[file], on, (var, once), free).0, "{var} {on:?}");
+                // (bcachefs is no share)
+                let asks_twice = takes_jobs && on.0 != "bcachefs";
+                let done = run(args, &[file], on, (var, once), free).0;
+                assert_eq!(done, !asks_twice, "{var} {on:?} {args:?}");
+                let done = run(args, &[file], on, (var, twice), free).0;
+                assert!(done, "{var} {on:?} {args:?}");
                 // (the copy's room is asked all the same)
                 let less = (var, left.len() / 2);
                 assert!(!run(args, &[file], on, less, free).0, "{var} {on:?}");
             }
         }
     }
+    // In a store a delete appends a line: a share's room for one text is as good as any.
+    let store_delete = &["delete", "s.tsvz", "k5"];
+    let once = ("SHIM_QUOTA", rows.len() * 3 / 2 + 16_384);
+    let files = [("s.tsvz", &*rows)];
+    assert!(run(store_delete, &files, ("nfs4", ""), once, free).0);
     // What goes over the old content is what is behind the lines that are there already: for a job in the middle of the list, half of it.
     for var in ["SHIM_QUOTA", "SHIM_FREE"] {
         let middle = &["delete", "jobs.tsv", "job4500"];
         let room = (var, jobs.len() + 40_960);
-        assert!(
-            run(middle, &[("jobs.tsv", &*jobs)], ("btrfs", ""), room, free).0,
-            "{var}"
-        );
+        for on in [("btrfs", ""), ("nfs4", "")] {
+            let done = run(middle, &[("jobs.tsv", &*jobs)], on, room, free).0;
+            assert!(done, "{var} {on:?}");
+        }
     }
     // Under `ulimit -f` the trial's file is no longer than a file may be: the store needs none as long as the copy and the content
     // together. Of several parts the one that the others are compacted into grows by all of them.

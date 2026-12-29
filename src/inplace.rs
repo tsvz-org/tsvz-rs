@@ -198,6 +198,8 @@ pub(crate) struct New {
     form: Form,
     /// As the part holds it: the new content, and behind it what others have appended to the old one.
     pub bytes: Vec<u8>,
+    /// A `pop` or `delete` takes lines out of a file of one column, a job list: on a share it asks for room twice ([`room`]).
+    pub job_list: bool,
     /// Of a compressed loose file: its first member, the lines up to the one that sets the column count. It goes over the
     /// old content before the rest and is not in the first copy, where line 1 would be a row to a program that is given
     /// it as the header.
@@ -220,6 +222,7 @@ impl New {
             rules: Vec::new(),
             change: false,
             first: Vec::new(),
+            job_list: false,
         };
         if let Some(codec) = form.codec {
             let content = std::mem::take(&mut new.bytes);
@@ -462,7 +465,7 @@ pub(crate) fn over(
             let limited = e.raw_os_error() == Some(libc::EFBIG);
             let fits = || {
                 parts::overwrites(file)
-                    || limited && room(file, path, 0, &[&new.bytes], &[]).is_ok()
+                    || limited && room(file, path, 0, &[&new.bytes], &[], false).is_ok()
             };
             // (what stands there has the rows that came since the read, as the new content has)
             if !whole && alone && !*touched && no_room(e) && fits() {
@@ -554,6 +557,7 @@ fn twice(
         now.end,
         &[&first.bytes, longer, &blank],
         &new.bytes[now.at as usize..],
+        new.job_list,
     )?;
     meanwhile("tried");
     if open && form.codec.is_none() {
@@ -1084,12 +1088,20 @@ fn synced(file: &File) -> io::Result<()> {
 /// figure says it; where that has room and a write that fails may not be undone (not [`parts::overwrites`]), a [`trial`] too, for what no figure
 /// shows. (The figure first: a trial that has to fail takes the last room there is from the others.) A write over what the file holds can
 /// take new room too: where [`parts::asks_twice`], `again`, what goes over it, is asked for as well.
-fn room(file: &File, path: &Path, end: u64, data: &[&[u8]], again: &[u8]) -> io::Result<()> {
+fn room(
+    file: &File,
+    path: &Path,
+    end: u64,
+    data: &[&[u8]],
+    again: &[u8],
+    job_list: bool,
+) -> io::Result<()> {
     let len: u64 = data.iter().map(|d| d.len() as u64).sum();
     if end + len > limit() {
         return Err(io::Error::from_raw_os_error(libc::EFBIG));
     }
-    let again = if parts::asks_twice(file) { again } else { &[] };
+    let twice = parts::asks_twice(file) || job_list && parts::served(file);
+    let again = if twice { again } else { &[] };
     figure(file, len + again.len() as u64)?;
     if parts::overwrites(file) {
         return Ok(());
