@@ -164,8 +164,8 @@ as before. Restart a running `tsvz serve` after upgrading.
   ([docs/limitations.md](docs/limitations.md)). A killed `pop` can still lose the row that it took, and a killed `clear` can leave rows.
 - **It needs room for the new content a second time** (up to twice that where rows are 2 KiB or longer). Without it (a full disk,
   a quota, `ulimit -f`) a store of one part is written over at once, without a warning, and a kill can then leave it half written, with a line in
-  it pieced together from two. One of several parts is left as it was, exit 1, as is one whose content gets longer where the disk has not even the blocks
-  that it adds; and so, on a full disk or over a quota, is any store on btrfs, ZFS, bcachefs, a network mount (NFS, SMB, Lustre, GPFS, sshfs and others)
+  it pieced together from two. One of several parts is left as it was, exit 1, as is one whose content gets longer where the disk has not the blocks
+  that it adds and one more; and so, on a full disk or over a quota, is any store on btrfs, ZFS, bcachefs, a network mount (NFS, SMB, Lustre, GPFS, sshfs and others)
   or a Mac (on NFS already with less than one write block, often 1 MiB, free) ([docs/limitations.md](docs/limitations.md)). On btrfs and ZFS it needs that
   room twice, for the copy and for the content once more. On all of these the room is tried first, with a file beside the store
   (`.tsvz-room-<number>`) that goes again before the store changes. A kill can leave it, with rows in it: the next rewrite of the same file removes it, or
@@ -173,19 +173,20 @@ as before. Restart a running `tsvz serve` after upgrading.
   A write that fails before the cut is undone; on a share whose server writes each block anew (btrfs, ZFS), and nearly full, a rewrite can still fail half
   way, and can then take the job of a `pop` or leave a line that nobody wrote.
 - **A `scrub` gets through beside a program that appends whole lines with `>>`,** however fast, to a store of some MB too, where 0.2.14 mostly gave up.
-  A row written in the instant of the cut is lost, as before, but that is rare ([docs/limitations.md](docs/limitations.md)). Where the program leaves no pause for the cut within
-  1 s, no row is lost, and the file stays longer until the next `scrub`. On a network mount a `scrub` beside a program on another host
-  that appends more than some 30 rows a second exits 1 and changes nothing, as 0.2.14 did.
-- **On NFS, `>>` from another host than the one that scrubs is still not safe.** A `scrub` keeps nearly every such row now, where 0.2.14 lost some or tore them
-  in every second one; but NFS has no append of its own, and two hosts that use `>>` write over each other, whatever runs. In jobs on many nodes write with
-  `tsvz append`, whose lock all of them see, or `scrub` when none of them runs.
+  A row written in the instant of the cut is lost, as before, or all that came in some milliseconds where a busy machine stops the `scrub` just there; that is
+  rare ([docs/limitations.md](docs/limitations.md)). Where the program leaves no pause for the cut within 1 s, no row of a plain store is lost, and the file
+  stays longer until the next `scrub`; a compressed store is cut all the same, and can lose a row there. On Linux, on a network mount a `scrub` beside a
+  program on another host that appends more than some 30 rows a second exits 1 and changes nothing (0.2.14 exited 1 too, but lost rows in one of three).
+- **On NFS, `>>` from another host than the one that scrubs is still not safe.** A `scrub` on Linux keeps nearly every such row now, where 0.2.14 lost some or
+  tore them in every second one beside 20 rows a second; but NFS has no append of its own, and two hosts that use `>>` write over each other, whatever runs. In
+  jobs on many nodes write with `tsvz append`, whose lock all of them see, or `scrub` when none of them runs.
 - **A `clear` of a store of several parts keeps a row that `tsvz` or TSVZ.py writes after it has read the newest part,** a new value of an old
   key too: 0.2.14 deleted that one.
 - **A script that reads the file itself, without `tsvz`,** can meet empty lines, lines that begin with `#` and each row twice while a
   `scrub` or `clear`, or a `delete` or `pop` in a file of one column, runs, or after a killed one: a job list read so can run a job twice.
 - A `scrub` takes up to a sixth longer (100 MB: 2.0 s for 1.9; a `.tsv` 1.8 for 1.6), and no more memory where rows are short. Other writers
   wait longer for it (0.80 s for 0.53; a `.tsv` 0.41 s for 0.12). Where the room is tried first, the new content is
-  written once more, on btrfs and ZFS twice (100 MB on a local disk of a busy machine: once 0.08 s of 2.7, twice 1.0 s of 5.4; on a share, what the network
+  written once more, on btrfs and ZFS twice (100 MB on a local disk of a busy machine: 0.1 to 1 s more, by how busy the disk is; on a share, what the network
   takes for it). A `pop` from a file of one column
   syncs two or three times, not once, and once more where the room is tried: keep a queue in two columns. Reading a compressed store of many one-row appends takes about a tenth longer, until it is scrubbed.
 - For scripts: `verify -q` names the checksum lines that it does not check (`md5`, `sha1`, `sha512`) on stderr, so cron mails it;

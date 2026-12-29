@@ -179,20 +179,25 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: nothing holds back a program that takes no lock (`>>`). What it appends while a `scrub` or `clear` reads
   a store of one part, or while a file is rewritten, stays (not what comes while a `clear` of a loose file reads, below). A
-  row that comes in the instant between the last look at the end of the file and the cut is lost, some 1 µs on a local disk, longer on a busy
-  machine. The cut comes right behind a row, as the next one is the furthest away then: of 2,400 scrubs of a store of 1 MB beside 1,000 to 4,000 rows
-  a second one lost a row, of 900 beside 10,000 a second one, of 600 of 1 MB or 8 KB beside a program without a pause seven (0.2.14 gave up in 96 of 100 there, and lost a row
-  in 4 of 2,700); of 2,700 of a store of 8 KB beside 100 to 10,000 rows a second two (0.2.14: two, and it gave up in 1,755).
-  Where the program leaves no pause for the cut within 1 s (67 of 400 scrubs beside one without a pause, on a quiet machine), nothing is cut and no row lost: the
-  `scrub` exits 0, and the file stays longer, up to three times as long, until the next `scrub`. What is left are lines that begin with
-  `#_rewriting_#`, which every reader passes over, or zero bytes in a compressed store: `zcat` stops at them, and a `.bz2`, `.xz` or `.zst` store reads as
-  damaged there, with every row (an `.xz` one slowly: 18 s for 2 MB of them).
-  On NFS it is the same beside a program on this host: 4 of 800 scrubs of 1 MB beside 20 to 1,000 rows a second lost a row (0.2.14: 37 of the 376 that went
-  through). **What another host appends there with `>>` can be lost at any time:** an NFS client writes an append where it last saw the end of the file,
-  so that two hosts write over each other, whatever runs, and one that has just looked as a `scrub` cuts the file goes on behind zero bytes. A
-  `scrub` asks the server where the file ends before it puts anything behind that, and before the cut, some 0.5 ms: beside 2 to 20 rows a second
-  of another host 4 of 1,100 scrubs of 1 MB lost a row (0.2.14: 103 of 500, and it tore others). Beside a program on another host that appends
-  more than some 30 rows a second it gives up before it writes, exit 1, as 0.2.14 did. Other writers can wait up to 1 s longer on a network mount.
+  row that comes in the instant between the last look at the end of the file and the cut is lost, some 1 µs on a local disk (or, without room for a
+  copy, between that look and the write of a longer content); a busy machine can stop the `scrub` just there for some milliseconds, and all that
+  comes then is lost (379 rows in two scrubs beside 10,000 a second). The cut comes right behind a row, as the next one is the furthest away then: of
+  2,400 scrubs of a store of 1 MB beside 1,000 to 4,000 rows a second at an even pace one lost a row, of 500 with rows in twos or at random gaps
+  (1,000 and 2,000 a second) three, of 900 beside 10,000 a second one (at even paces 0.2.14 gave up 96 times in 100 up to 4,000 and lost a row in 4 of
+  2,700 up to 10,000), of 600 of 1 MB or 8 KB beside a program without a pause seven (0.2.14 gave up in 156 of 200 there and lost none); of 2,700 of
+  a store of 8 KB beside 100 to 10,000 rows a second two (0.2.14: two, and it gave up in 1,755). Since the end is looked at once more just before the
+  cut, on a busy machine: of 900 of 8 KB beside a program without a pause none, of 1,900 beside 10,000 rows a second four.
+  Where the program leaves no pause for the cut within 1 s (67 of 400 scrubs beside one without a pause, on a quiet machine), a plain store is not cut
+  and no row lost: the `scrub` exits 0, and the file stays longer, up to three times as long, until the next `scrub`. What is left are lines that
+  begin with `#_rewriting_#`, which every reader passes over. A compressed store is cut all the same, as it has nothing that every reader passes over,
+  and a row can be lost there.
+  On Linux, on NFS it is the same beside a program on this host: 4 of 800 scrubs of 1 MB beside 20 to 1,000 rows a second lost a row (0.2.14: 37 of the
+  376 that went through), and on a `sync` mount 5 of 580 beside 60 to 150 rows a second. **What another host appends there with `>>` can be lost at any
+  time:** an NFS client writes an append where it last saw the end of the file, so that two hosts write over each other, whatever runs, and one that has
+  just looked as a `scrub` cuts the file goes on behind zero bytes. A `scrub` asks the server where the file ends before it puts anything behind that,
+  and before the cut, some 0.5 ms: beside 2 to 20 rows a second of another host 4 of 1,100 scrubs of 1 MB lost a row (0.2.14: 103 of 500, and it tore
+  others). Beside a program on another host that appends more than some 30 rows a second it gives up before it writes, exit 1 (0.2.14 exited 1 too,
+  but lost rows in one of three). Beside a program that never pauses other writers can wait up to 1 s longer, on a local disk too.
   A `clear` does not give up for such a program.
   In a loose file a `clear`, and a `delete` where it has one column, are tried again for a row that comes while they read, on a
   cifs (SMB) mount of a Linux client before 7.0 also for one of `tsvz set`. A `scrub` or `clear` is also tried again for a line that is not
@@ -207,14 +212,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   words; to undo, the user says: "a scrub gives up as soon as it sees a writer without the lock". Narrowed in 0.2.15: a row that
   comes while the file is rewritten no longer counts as a try, and none of those is lost on macOS either (read, not run). Widened in 0.2.15: beside a program that
   never pauses a row can be lost where 0.2.14 gave up, and the deletion beside a `clear`: chief's decision C1640, 2026-12-27, not the
-  user's words; to undo: "a scrub gives up as soon as it sees a writer without the lock". The figures of 0.2.15: chief's
-  decision C1730, 2026-12-28, not the user's words; to undo, the same words. The wait and its figures: measured again on 2026-12-28.
-  The cut that is left out, and what another host appends: found and measured on 2026-12-28; both lose fewer rows than 0.2.14 did.
+  user's words; to undo: "a scrub gives up as soon as it sees a writer without the lock". Chief's C1730 (2026-12-28) decided the figures of the cut
+  as first built. The cut built anew, its figures, the file left longer and what another host appends: the main session's call of 2026-12-28, not the
+  user's words.
 
 ### A `scrub` beside a program that appends in blocks can drop half a line
 - Kind: deferred
 - What the operator sees: a program whose `>>` output is written in blocks (as most programs do where it is no terminal) ends a write within a line; the half
-  line that stands at the end as a `scrub` rewrites the file is dropped, and its other half becomes a line of its own: 189 rows in 701
+  line that stands at the end as a `scrub` reads the file to rewrite it is dropped, and its other half becomes a line of its own: 189 rows in 701
   scrubs beside 4 KiB every 2 ms. 0.2.14 and TSVZ.py do the same.
 - The way out: write whole lines (`stdbuf -oL`, `tsvz append -`), or stop the writer for the scrub.
 - Why: a line without its end is taken for one that a killed program left.
@@ -227,8 +232,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   other row missing. In rare shapes a kill or a power cut can leave a row too many (a `.tsv.gz` job list whose last line has no end: `job1job1`), a
   deleted row again, an older value or a changed cell, and a power cut in a compressed part can lose a row. TSVZ.py since 5.31 does the same.
   And where more than 4 KiB of rows come from a program that takes no lock (`>>`) in the moment before the new content is first written, some 0.1 ms, a key that they
-  set reads as before until the rewrite is done, and for good after a kill. On a share a kill can also leave zero bytes in a plain store (3 of 85 kills): reads warn
-  of them until the next `scrub`.
+  set reads as before until the rewrite is done, and for good after a kill. On a share a kill within one write can leave a line made of the pieces of
+  two, or a long row cut short (0.2.14 left such a line in 6 of 6 kills there). A kill there can also leave zero bytes in a plain store (3 of 85
+  kills): reads warn of them until the next `scrub`; under `#_on_corruption_# stop` they end there, and a row written then is not shown and that
+  `scrub` drops it: `scrub` before writing again.
 - The way out: `scrub` again, and look at the rows that were written around that time.
 - Why: a kill ends a write between two pages (on a network mount one write holds up to 1 MiB of them, and can be ended within it), and a disk that loses its power
   may keep any of the pages that were not synced.
@@ -289,8 +296,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   `scrub`, or a `delete` or `pop` in a file of one column, can exit 1 with `the part can be damaged`: the file is longer by up to twice its length and some
   20 KiB, the job of a `pop` is out of it though it was not given (the message names it), and it can hold a line that nobody wrote: pieces of two lines with a
   long run of `#` between them. Every other row is in it. On NFS with the server on btrfs, room 1.3, 1.8 and 2.5 times, mounted `sync` and `async`: of 60 `pop`s
-  10 took the job out though they exited 1 and 9 left such a line; 0.2.14 took 2 out of 69. (Measured before a share's writes went in pieces of its write size.)
-  bcachefs and a Mac are asked for the room once too: bcachefs was not run; on a nearly full APFS nothing was damaged.
+  19 took the job out though they exited 1 and 17 left such a line; of 60 `scrub`s 18 left one, and none lost a row (0.2.14: 5 and 3 of 60 `pop`s; 37 of
+  60 `scrub`s, 34 of them with rows wrong). bcachefs and a Mac are asked for the room once too: bcachefs was not run; on APFS with room for 1.2 to 3
+  times the store nothing was damaged.
 - The way out: make room, put back the job that the message names, delete such a line by hand before the next `pop`, then `scrub`: a `scrub` keeps the line.
 - Why: a client cannot tell which servers write so, and to ask for room twice would refuse what goes through on the others.
 - Revisit when: somebody loses a job so, or 0.2.16's synced filler ends the made-up lines.
@@ -302,7 +310,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: on a full disk, over a quota or under `ulimit -f`, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column writes
   over the old content at once, but for the file systems of the entry "On btrfs, ZFS, a Mac ..." below, and under `ulimit -f` on those too
-  (a longer content is refused, exit 1, where the disk has not even the blocks that it adds);
+  (a longer content is refused, exit 1, where the disk has not the blocks that it adds and one more);
   killed there, or cut by a power failure, it leaves the file half written: rows are missing or old, and a line can be pieced together from two (a key, a
   value or a job that nobody wrote; 0.2.14 the same). A write that fails before the cut is undone;
   TSVZ.py 5.31 to 5.33 do not undo it. Under `ulimit -f` 0.2.14 still kept a copy beside the store.
@@ -326,8 +334,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: on btrfs, ZFS and bcachefs, on a network mount (NFS, SMB, Lustre, GPFS, BeeGFS, Ceph, AFS, OrangeFS, WekaFS, PanFS, 9p, virtiofs, sshfs,
   GlusterFS) and on a Mac, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column exits 1 on a full disk or over a quota (`No space left on device` or
-  `Disk quota exceeded`) and changes nothing, unless all that changes lies in the file's last 4 KiB; on btrfs and ZFS also with room for the new content once and
-  not twice. 0.2.14 refused a `scrub` there, not the others. On NFS the last block, of the mount's write size (often 1 MiB), does not count: a small store is refused
+  `Disk quota exceeded`) and changes nothing, unless all that changes lies in the file's last 4 KiB; on btrfs and ZFS also with room for one copy of the new
+  content and not for two. Two copies' room on btrfs and ZFS is not part of the pick: the main session's call of 2026-12-28, not the user's words; to undo:
+  "once on btrfs and ZFS too". 0.2.14 refused a `scrub` there, not the others. On NFS the last block, of the mount's write size (often 1 MiB), does not count: a small store is refused
   with less than that free. That sentence is not part of the pick: chief's decision C1768, 2026-12-28, not the user's words; to undo: "the trial with a file decides
   on NFS". The room is tried with a file beside the store, which goes again. On mergerfs the file system counts that it keeps the file on, and in
   a container's own layer (overlay, or rootless podman's fuse-overlayfs) on btrfs it is refused as well. In one
