@@ -811,7 +811,8 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         // (past `LONGEST` a compressed one is cut at the next look, or right behind what that finds: waited for as ever, so as not to cut a member
         // that is at work in two)
         let late = form.codec.is_some() && start.elapsed() > LONGEST;
-        let ends = late || now - moved >= still.0 && looks >= still.1;
+        // (and no longer than others may wait, where a look asks a slow server)
+        let ends = late || now - moved >= still.0 && (looks >= still.1 || now - moved >= LONGEST);
         if ends {
             // (a byte as it is: an append at work, which a busy disk can hold up for milliseconds, ends before this one and is seen. The cut would
             // wait for it, and take its row. It is only read where a server keeps the file: a read waits for it too in an NFS client from
@@ -1919,6 +1920,17 @@ pub(crate) mod tests {
             assert_eq!(std::fs::read(&p).unwrap(), b"a\t1\n");
         }
         parts::ON_NFS.with(|on| on.set(false));
+    }
+
+    #[test]
+    fn a_cut_that_asks_a_slow_server_holds_the_lock_no_longer_than_it_may() {
+        let start = Instant::now();
+        let done = cut_beside("cuts", "w\t1\n", Beside::Some, |_| {
+            std::thread::sleep(Duration::from_millis(10));
+            false
+        });
+        assert_eq!(done, (0, true));
+        assert!(start.elapsed() < LONGEST * 2, "{:?}", start.elapsed());
     }
 
     #[test]
