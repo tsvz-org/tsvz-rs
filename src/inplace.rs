@@ -1459,6 +1459,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_row_that_goes_on_into_the_next_write_on_a_share_is_no_line_of_its_own_before_that() {
+        // There the copy is written from its last piece on: what is there then of a row that begins in front of that would be a row nobody wrote.
+        let long = set_again(9, 60, "", "").replace(',', &"77,".repeat(900));
+        parts::ON_NFS.with(|on| on.set(true));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        let begun = held("s.tsvz", &long, false);
+        let act = || drop(scrub(&p, &Options::default()).unwrap());
+        cut_everywhere(&p, &p, &begun, act, "s.tsvz: long rows");
+        parts::ON_NFS.with(|on| on.set(false));
+    }
+
+    #[test]
     fn a_part_that_others_precede_says_every_row_where_its_rewrite_is_cut() {
         // Rows of the parts before it that it deletes are not to come back either.
         for name in names("s.tsvz") {
@@ -1926,12 +1939,13 @@ pub(crate) mod tests {
             };
             cut_beside("cuts", "w\t1\n", Beside::Some, slow) == (5, true)
         }));
-        // (but not for one on this host beside a file of a server: it is held up by the cut itself)
+        // (but not for one on this host beside a file of a server: it is held up by the cut itself. A row at every fifteenth look, so that no clock says
+        // when one comes, which a busy machine would make of it. The looks behind the first row take five times as long as those in front of it: for any
+        // other program the last one then took more than half the way to the next row, which is waited for.)
         assert!(once_in_ten(|| {
-            let mut due = every(Duration::from_millis(4), 5);
-            let slow = move |look| {
-                std::thread::sleep(Duration::from_micros(200));
-                due(look)
+            let slow = |look| {
+                std::thread::sleep(Duration::from_micros(if look <= 15 { 200 } else { 1000 }));
+                look % 15 == 0 && look <= 75
             };
             cut_beside("cuts", "w\t1\n", Beside::Here, slow) == (1, true)
         }));
