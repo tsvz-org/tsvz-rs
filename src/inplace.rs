@@ -853,17 +853,13 @@ fn synced(file: &File) -> io::Result<()> {
 }
 
 /// An error where there is no room for `data` behind `end` in `file`, which is at `path`: a write finds that out only once it has taken all
-/// there is. What other programs write there just then fails, and one past a limit on the file's size can end this one. Where a write that
-/// fails may not be undone (not [`parts::overwrites`]) a [`trial`] says it, else, and where none can be made, the file system's own figure.
+/// there is. What other programs write there just then fails, and one past a limit on the file's size can end this one. The file system's own
+/// figure says it; where that has room and a write that fails may not be undone (not [`parts::overwrites`]), a [`trial`] too, for what no figure
+/// shows. (The figure first: a trial that has to fail takes the last room there is from the others.)
 fn room(file: &File, path: &Path, end: u64, data: &[&[u8]]) -> io::Result<()> {
     let len: u64 = data.iter().map(|d| d.len() as u64).sum();
     if end + len > limit() {
         return Err(io::Error::from_raw_os_error(libc::EFBIG));
-    }
-    if !parts::overwrites(file) {
-        if let Some(tried) = trial(file, path, data) {
-            return tried;
-        }
     }
     // SAFETY: an all-zero statvfs is valid, and fstatvfs only writes to it.
     let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -879,7 +875,11 @@ fn room(file: &File, path: &Path, end: u64, data: &[&[u8]]) -> io::Result<()> {
     if asked == 0 && fs.f_blocks > 0 && free < len {
         return Err(io::Error::from_raw_os_error(libc::ENOSPC));
     }
-    Ok(())
+    match parts::overwrites(file) {
+        true => Ok(()),
+        // (None: no more is known than the figure says)
+        false => trial(file, path, data).unwrap_or(Ok(())),
+    }
 }
 
 /// Whether `data` has room, tried in a file beside `file`, which goes again: the figure of a network share knows no user's quota, and counts

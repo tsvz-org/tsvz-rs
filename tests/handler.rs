@@ -1867,6 +1867,8 @@ fn a_rewrite_on_a_share_is_refused_before_it_touches_a_file_that_may_not_grow() 
             assert!(!run(&[shut]).1);
             assert!(run(&[shut, ("SHIM_ROOT", "0")]).1);
         }
+        // The figure is asked first: where that has no room, nothing is tried. (`run` sees a file that the trial's first bytes made.)
+        assert!(run(&[("SHIM_ROOT", "0"), ("SHIM_THEN", "touch tried")]).1);
         // Where an open file cannot be removed it goes later.
         assert!(!run(&[("SHIM_BUSY", "1")]).1);
         // A kill as the trial is written.
