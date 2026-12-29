@@ -1910,11 +1910,16 @@ pub(crate) mod tests {
                 look % 2 == 1 && look < 40
             }) == (20, true)
         }));
-        // Rows that come one every so often: behind the first, as that came as long after nothing, and not anywhere before the next.
+        // Rows that come one every so often: behind the first, as that came as long after nothing, and not anywhere before the next. (The rows go by looks,
+        // not by a clock, which a slow machine outruns: the looks in front of the first row take long, and the next row comes before a long pause can end.)
         assert!(once_in_ten(|| {
-            let start = Instant::now();
-            let done = cut_beside("cuts", "w\t1\n", Beside::Some, every(LONG.0 / 2, 9));
-            done == (1, true) && start.elapsed() < LONG.0
+            let slow = |look| {
+                if look <= 15 {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                look % 400 == 15 && look < 3600
+            };
+            cut_beside("cuts", "w\t1\n", Beside::Some, slow) == (1, true)
         }));
         // One that is at work as the pause ends is in the file once it has been waited for.
         assert!(once_in_ten(|| {

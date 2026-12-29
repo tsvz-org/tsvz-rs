@@ -1402,13 +1402,13 @@ fn a_row_taken_and_not_printed_is_not_put_back_on_the_files_beside_a_handler_tha
 }
 
 /// Build the C `source` of a shim for `LD_PRELOAD` in `dir`, with `cc`, which the crate's own C
-/// dependencies need as well.
+/// dependencies need as well. (By name: the gcc of CentOS 7 takes C90 by default.)
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn shim(dir: &Path, source: &str) -> PathBuf {
     let (c, so) = (dir.join("shim.c"), dir.join("shim.so"));
     fs::write(&c, source).unwrap();
     let built = Command::new("cc")
-        .args(["-shared", "-fPIC", "-o"])
+        .args(["-std=gnu99", "-shared", "-fPIC", "-o"])
         .args([&so, &c])
         .arg("-ldl")
         .output()
@@ -2162,6 +2162,7 @@ fn a_rewrite_on_a_share_is_refused_before_it_touches_a_file_that_may_not_grow() 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const ANOTHER_HOST: &str = r#"#define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -2207,8 +2208,16 @@ off64_t lseek64(int fd, off64_t at, int whence) {
 // (struct statx by its fields' places: the size is in the bytes from 40 on)
 int statx(int dir, const char *p, int flags, unsigned mask, char *s) {
 	int (*real)(int, const char *, int, unsigned, char *) = dlsym(RTLD_NEXT, "statx");
+	if (!real) { errno = ENOSYS; return -1; }
 	int answer = real(dir, p, flags, mask, s);
 	if (!answer && p && !*p && is_it(dir, 0)) { long long size = asked(dir); memcpy(s + 40, &size, 8); }
+	return answer;
+}
+// (glibc before 2.28 has no statx, and Rust asks fstat64 there, which is __fxstat64: the size is in its bytes from 48 on)
+int __fxstat64(int ver, int fd, char *s) {
+	int (*real)(int, int, char *) = dlsym(RTLD_NEXT, "__fxstat64");
+	int answer = real(ver, fd, s);
+	if (!answer && is_it(fd, 0)) { long long size = asked(fd); memcpy(s + 48, &size, 8); }
 	return answer;
 }
 static size_t upto(int fd, size_t n, off64_t at) { return at >= asked(fd) ? 0 : at + (off64_t)n > asked(fd) ? (size_t)(asked(fd) - at) : n; }
