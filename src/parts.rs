@@ -563,6 +563,19 @@ pub(crate) fn served(file: &std::fs::File) -> bool {
     }
 }
 
+/// Whether a rewrite asks for room for what goes over the old content of `file` too, beside the copy's: on btrfs and ZFS, and in an overlay on
+/// btrfs, where one that asked for the copy's alone failed half way, could not put the old content back and could take a job out of its list. Not
+/// where a server keeps the file, though it may write so: a client cannot tell, and to ask for both would refuse what goes through on the others.
+/// TSVZ.py has the same rule (`_ROOM_TWICE`): change both.
+#[cfg(target_os = "linux")]
+pub(crate) fn asks_twice(file: &std::fs::File) -> bool {
+    match type_of(file).as_deref() {
+        Some("fuse.mergerfs") => branch(file).is_some_and(|kept| asks_twice(&kept)),
+        Some("overlay" | "fuse.fuse-overlayfs") => counts_no_inodes(file),
+        kind => matches!(kind, Some("btrfs" | "zfs")),
+    }
+}
+
 /// The type of the mount that `file` is on.
 #[cfg(target_os = "linux")]
 fn type_of(file: &std::fs::File) -> Option<String> {
@@ -619,6 +632,12 @@ fn branch(file: &std::fs::File) -> Option<std::fs::File> {
 /// APFS writes each block anew; of others nothing is known.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn overwrites(_file: &std::fs::File) -> bool {
+    false
+}
+
+/// A Mac's APFS was not seen to fail so; of others nothing is known.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn asks_twice(_file: &std::fs::File) -> bool {
     false
 }
 

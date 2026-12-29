@@ -986,15 +986,14 @@ fn synced(file: &File) -> io::Result<()> {
 /// An error where there is no room for `data` behind `end` in `file`, which is at `path`: a write finds that out only once it has taken all
 /// there is. What other programs write there just then fails, and one past a limit on the file's size can end this one. The file system's own
 /// figure says it; where that has room and a write that fails may not be undone (not [`parts::overwrites`]), a [`trial`] too, for what no figure
-/// shows. (The figure first: a trial that has to fail takes the last room there is from the others.) There a write over what the file holds
-/// takes new room too: `again`, what goes over it, is asked for as well.
+/// shows. (The figure first: a trial that has to fail takes the last room there is from the others.) A write over what the file holds can
+/// take new room too: where [`parts::asks_twice`], `again`, what goes over it, is asked for as well.
 fn room(file: &File, path: &Path, end: u64, data: &[&[u8]], again: &[u8]) -> io::Result<()> {
     let len: u64 = data.iter().map(|d| d.len() as u64).sum();
     if end + len > limit() {
         return Err(io::Error::from_raw_os_error(libc::EFBIG));
     }
-    let anew = !parts::overwrites(file);
-    let again = if anew { again } else { &[] };
+    let again = if parts::asks_twice(file) { again } else { &[] };
     // SAFETY: an all-zero statvfs is valid, and fstatvfs only writes to it.
     let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
     let asked = unsafe { libc::fstatvfs(file.as_raw_fd(), &mut fs) };
@@ -1009,7 +1008,7 @@ fn room(file: &File, path: &Path, end: u64, data: &[&[u8]], again: &[u8]) -> io:
     if asked == 0 && fs.f_blocks > 0 && free < len + again.len() as u64 {
         return Err(io::Error::from_raw_os_error(libc::ENOSPC));
     }
-    if !anew {
+    if parts::overwrites(file) {
         return Ok(());
     }
     // (the trial's file is no longer than this process may make one: the store needs none so long)
