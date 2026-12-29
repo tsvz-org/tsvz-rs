@@ -314,7 +314,7 @@ pub(crate) struct Took {
     known: Known,
     codec: Option<Codec>,
     /// They end within a line, or within a member of a compressed part.
-    open: bool,
+    pub(crate) open: bool,
 }
 
 impl Took {

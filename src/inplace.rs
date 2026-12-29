@@ -780,6 +780,25 @@ pub(crate) fn who_appends(mut file: &File) -> io::Result<Option<Beside>> {
     Ok(None)
 }
 
+/// Wait for an append at work, which a busy disk can hold up for milliseconds: a byte of `file` is written as it is, which that ends before. (A write of
+/// nothing would not do: XFS returns from it before it takes its lock. The byte is only read where a server keeps the file (`there`): a read waits for
+/// the append too in an NFS client from Linux 4.8 on, and a write can take milliseconds there, and goes over what another host has appended to the same
+/// page.)
+fn settle(file: &File, there: bool) {
+    meanwhile("settles");
+    let byte = bytes_at(file, 0, 1);
+    if !there {
+        let _ = byte.and_then(|byte| write_at(file, &byte, 0));
+    }
+}
+
+/// Whether `file`, which was read as `len` bytes that end within a line or a member, is longer once an append that is at work has ended: its size shows
+/// page by page, and what is there of its row would be taken for a line that nobody finished.
+pub(crate) fn grows(file: &File, len: usize) -> io::Result<bool> {
+    settle(file, parts::served(file));
+    Ok(lock::end(file, parts::on_nfs(file))? > len as u64)
+}
+
 /// Cut `file` to its first `stop` bytes, and behind them what programs that take no lock have appended behind `from`. What comes between the last look
 /// at the end and the cut is lost: so beside such a program the cut comes right behind a row ([`SHORT`]), where the one before it was twice as far
 /// away or more, as the next one will be; or once none has come for long ([`LONG`]). Where there is none of that within [`LONGEST`] a plain file is not
@@ -814,14 +833,7 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         // (and no longer than others may wait, where a look asks a slow server)
         let ends = late || now - moved >= still.0 && (looks >= still.1 || now - moved >= LONGEST);
         if ends {
-            // (a byte as it is: an append at work, which a busy disk can hold up for milliseconds, ends before this one and is seen. The cut would
-            // wait for it, and take its row. It is only read where a server keeps the file: a read waits for it too in an NFS client from
-            // Linux 4.8 on, and a write can take milliseconds there, and goes over what another host has appended to the same page)
-            meanwhile("settles");
-            let byte = bytes_at(file, 0, 1);
-            if !there {
-                let _ = byte.and_then(|byte| write_at(file, &byte, 0));
-            }
+            settle(file, there); // (an append at work is seen then: the cut would wait for it, and take its row)
         }
         meanwhile("cuts");
         // (a program on this host is seen without the server, for which its rows would have to be synced at each look)
@@ -1341,7 +1353,8 @@ pub(crate) mod tests {
             assert_eq!(found, None, "{what}: kill {n}");
             // (what `>>` appends next is a line of its own, but where a row is longer than a page)
             let end = state.last().is_none_or(|b| *b == b'\n');
-            let any = !plain || what.contains("long rows") || state == new;
+            // (as it began, its last line can be open: the byte that waits for an append at work changes nothing)
+            let any = !plain || what.contains("long rows") || state == new || state == begun;
             assert!(end || any, "{what}: kill {n}");
             (n, last) = (n + 1, state);
         });

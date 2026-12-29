@@ -347,6 +347,11 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
         }
         _ => return Ok(None),
     };
+    // A line or member that the read ended within can be one that a program without the lock is writing now: it is waited for, and all read anew.
+    // (Only where the read ended so and something is to be written: the wait writes a byte, which changes the file's time.)
+    if took.open && old != new.bytes && inplace::grows(file, old.len()).map_err(io)? {
+        return Ok(None);
+    }
     // From here on a Ctrl-C waits until the part is whole again, no longer than its content, with the mode of the rows in it.
     uninterrupted(|| {
         let narrowed = narrow(file, path, how.rows_of)?;

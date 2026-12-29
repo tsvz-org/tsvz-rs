@@ -1473,6 +1473,7 @@ fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
 /// store, and `SHIM_QUOTA` is the one of whoever runs the command, which the appends to the store do not count for. With `SHIM_ASYNC` the sync of the
 /// trial's file says that the quota is used up (an asynchronous NFS mount tells it only there).
 /// With `SHIM_PLANT` a link to that is put at the name of the trial's file as soon as a leftover is removed from there.
+/// With `SHIM_REST` another program is at work on a row, whose rest that is: the write of a file's first byte waits for it.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const BAD_WRITE: &str = r#"#define _GNU_SOURCE
 #include <dlfcn.h>
@@ -1571,6 +1572,15 @@ int fchown(int fd, uid_t u, gid_t g) {
 ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) {
 	ssize_t (*real)(int, const void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pwrite64");
 	off64_t most = set("SHIM_PAGES") * 4096;
+	char *rest = getenv("SHIM_REST"), at_it[64];
+	if (n == 1 && !at && rest) { // (which waits for the other program)
+		ssize_t (*put)(int, const void *, size_t) = dlsym(RTLD_NEXT, "write");
+		sprintf(at_it, "/proc/self/fd/%d", fd);
+		int other = open(at_it, O_WRONLY | O_APPEND);
+		if (put(other, rest, strlen(rest)) < 0) abort();
+		close(other);
+		unsetenv("SHIM_REST");
+	}
 	char *count = getenv("SHIM_COUNT");
 	if (count) {
 		ssize_t (*put)(int, const void *, size_t) = dlsym(RTLD_NEXT, "write");
@@ -1748,6 +1758,24 @@ fn a_rewrite_whose_write_fails_leaves_the_file_as_it_was() {
         fs::read_to_string(s).unwrap(),
         format!("#_version_#\t1\n{}{row}", rows("v"))
     );
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_row_that_another_program_is_at_work_on_is_no_line_that_nobody_finished() {
+    // The file ends within it, at the end of a page, for as long as the disk holds the append up: a `scrub` dropped that piece, and the rest
+    // became a line of its own.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let rows: String = (0..400).map(|i| format!("key{i}\tv{i}\n")).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), &(rows.clone() + "w\tha"));
+    let mut scrub = tsvz();
+    scrub.arg("scrub").arg(&s).env("LD_PRELOAD", &so);
+    let out = scrub.env("SHIM_REST", "lf\n").output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let left = fs::read_to_string(&s).unwrap();
+    assert!(left == format!("#_version_#\t1\n{rows}w\thalf\n"), "{left}");
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
