@@ -180,7 +180,7 @@ as before. Restart a running `tsvz serve` after upgrading.
   length and once more with each `scrub` that is not cut either; a compressed store is cut all the same, and can lose a row there. On Linux, on NFS a `scrub`
   beside a program on another host that appends more than some 30 rows a second exits 1 and changes nothing (0.2.14 exited 1 too, but often lost rows).
 - **On NFS, `>>` from another host than the one that scrubs is still not safe.** A `scrub` on Linux keeps nearly every such row now, where 0.2.14 lost rows in
-  44 of 580 `scrub`s beside 2 to 20 rows a second; but NFS has no append of its own, and two hosts that use `>>` write over each other, whatever runs. In
+  93 of 840 `scrub`s beside 2 to 20 rows a second (now 3); but NFS has no append of its own, and two hosts that use `>>` write over each other, whatever runs. In
   jobs on many nodes write with `tsvz append`, whose lock all of them see, or `scrub` when none of them runs.
 - **A `clear` of a store of several parts keeps a row that `tsvz` or TSVZ.py writes after it has read the newest part,** a new value of an old
   key too: 0.2.14 deleted that one.

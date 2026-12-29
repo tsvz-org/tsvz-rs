@@ -193,15 +193,15 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
   | beside | 0.2.15 lost a row | 0.2.14 lost a row |
   |---|---|---|
-  | scripts and loggers (bash loops, Python's logging: 1 to 20 rows at a time, 2 to 100 ms between) | 3 of 5,300 | 20; gave up in 915 |
+  | scripts and loggers (bash loops, Python's logging: 1 to 20 rows at a time, 2 to 100 ms between) | 5 of 7,500 | 23; gave up in 1,635 |
   | single rows at an even pace, 1,000 a second, on one processor | 3 of 1,100 (10 longer) | none; gave up in 376 |
   | the same, 4,000 a second (1 MB) | 10 of 600 (2 longer) | none; gave up in all 600 |
   | the same, 10,000 a second (8 KB) | 41 of 600 (33 longer) | none; gave up in 598 |
   | a program without a pause | 22 of 1,000 (72 longer) | none; gave up in 999 |
-  | `.gz`: in twos, or even, 1,000 to 3,000 a second | none of 800 | 1; gave up in 79 |
+  | `.gz`: in twos, or even, 1,000 to 3,000 a second | none of 1,000 | 3; gave up in 142 |
   | `.gz`: 10,000 a second; without a pause | 11 of 200; 4 of 40 | not measured |
-  | NFS, the program on this host, 60 to 1,000 a second, `sync` and `async` | 5 of 1,500 | 34 of 700; gave up in 284 |
-  | NFS, the program on another host (a second mount), 2 to 20 a second | none of 580 | 44 of 580; gave up in 5 |
+  | NFS, the program on this host, 60 to 1,000 a second, `sync` and `async` | 5 of 1,800 | 34 of 1,000; gave up in 425 |
+  | NFS, the program on another host (a second mount), 2 to 20 a second | 3 of 840 | 93; gave up in 40 |
   | the same, 100 a second | gives up in 40 of 40: exit 1, nothing changed | 30 of 40; gave up in 37 |
 
   **What another host appends there with `>>` can be lost at any time:** an NFS client writes an append where it last saw the end of
