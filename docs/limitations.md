@@ -179,25 +179,27 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: nothing holds back a program that takes no lock (`>>`). What it appends while a `scrub` or `clear` reads
   a store of one part, or while a file is rewritten, stays (not what comes while a `clear` of a loose file reads, below). A
-  row that comes in the instant between the last look at the file's size and the cut is lost, some 4 µs, longer on a busy machine: beside 1,000
-  rows a second (a Python loop, on a busy disk) 61 of 12,911 scrubs of a small store lost one or a few (0.2.14: 42 of 7,983, of which
-  2,075 gave up); beside 1,000 to 2,000 a second about one scrub in 600 of a store of 1 MB lost a row, and one in 100 of a `.gz` one (0.2.14 gave
-  up nearly every time there and lost none). Beside some 4,000 rows a second on a busy machine about one `scrub` in 15 of those that go through
-  loses a row. Beside a program that appends row after row, sixteen of them without a pause of 0.5 ms, a `scrub` gives
-  up before it writes, exit 1; where it finds a pause it goes on, and before the cut waits until half as long has passed without a row,
-  0.1 s at most. So on a quiet machine it gives up beside more than some
-  2,000 rows a second, where 0.2.14 got through a small store in 889 of 1,039 tries at 10,000 a second and lost 15 rows; on a busy one such a program
-  pauses now and then (at 10,000 a second 2 of 103 gave up, 0.2.14: 75; of a store of 4 MB none of 30, 0.2.14: 29). A `clear` does not give up for
-  that: a row that it takes in the end is as one that came before it. Beside a shell loop (some 100,000 rows a second)
-  781 of 800 scrubs of a small store gave up and 6 lost a row (0.2.14: 787, none); beside a compiled program (some 500,000 a second) 34 of
-  100 of a store of 4 MB gave up and none lost one (0.2.14: 89, none). Where each look at the size asks a server (a network mount without its
-  cache) the instant is as long as a look, and the pause at least ten.
+  row that comes in the instant between the last look at the end of the file and the cut is lost, some 1 µs on a local disk, longer on a busy
+  machine. The cut comes right behind a row, as the next one is the furthest away then: of 2,400 scrubs of a store of 1 MB beside 1,000 to 4,000 rows
+  a second one lost a row, of 900 beside 10,000 a second one, of 600 of 1 MB or 8 KB beside a program without a pause seven (0.2.14 gave up in 96 of 100 there, and lost a row
+  in 4 of 2,700); of 2,700 of a store of 8 KB beside 100 to 10,000 rows a second two (0.2.14: two, and it gave up in 1,755).
+  Where the program leaves no pause for the cut within 1 s (67 of 400 scrubs beside one without a pause, on a quiet machine), nothing is cut and no row lost: the
+  `scrub` exits 0, and the file stays longer, up to three times as long, until the next `scrub`. What is left are lines that begin with
+  `#_rewriting_#`, which every reader passes over, or zero bytes in a compressed store: `zcat` stops at them, and a `.bz2`, `.xz` or `.zst` store reads as
+  damaged there, with every row (an `.xz` one slowly: 18 s for 2 MB of them).
+  On NFS it is the same beside a program on this host: 4 of 800 scrubs of 1 MB beside 20 to 1,000 rows a second lost a row (0.2.14: 37 of the 376 that went
+  through). **What another host appends there with `>>` can be lost at any time:** an NFS client writes an append where it last saw the end of the file,
+  so that two hosts write over each other, whatever runs, and one that has just looked as a `scrub` cuts the file goes on behind zero bytes. A
+  `scrub` asks the server where the file ends before it puts anything behind that, and before the cut, some 0.5 ms: beside 2 to 20 rows a second
+  of another host 4 of 1,100 scrubs of 1 MB lost a row (0.2.14: 103 of 500, and it tore others). Beside a program on another host that appends
+  more than some 30 rows a second it gives up before it writes, exit 1, as 0.2.14 did. Other writers can wait up to 1 s longer on a network mount.
+  A `clear` does not give up for such a program.
   In a loose file a `clear`, and a `delete` where it has one column, are tried again for a row that comes while they read, on a
   cifs (SMB) mount of a Linux client before 7.0 also for one of `tsvz set`. A `scrub` or `clear` is also tried again for a line that is not
   whole. After three tries they exit 1 (`the store kept changing`; a `delete` says `the file`) and rewrite nothing. A deletion (a key alone)
   that comes while a `clear` of a loose file writes is kept, and reads as a row there.
-- The way out: write with `tsvz set` or `append`; on such a mount, or with `>>`, stop the writers for the scrub.
-- Why: a rewrite in place cannot hold back an append that takes no lock.
+- The way out: write with `tsvz set` or `append`, from any host; on such a mount, or with `>>`, stop the writers for the scrub.
+- Why: a rewrite in place cannot hold back an append that takes no lock, and NFS has none that the server puts at the end.
 - Revisit when: somebody's nightly `scrub` fails this way, or loses a row.
 - Approved: chief's decision C1252, 2026-12-24, not the user's words. To undo, the user says: "no entry for it".
   Narrowed in what is lost, widened in what counts as a try: chief's decision C1427, 2026-12-25; to undo: "tsvz-rs Q18 again".
@@ -207,6 +209,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   never pauses a row can be lost where 0.2.14 gave up, and the deletion beside a `clear`: chief's decision C1640, 2026-12-27, not the
   user's words; to undo: "a scrub gives up as soon as it sees a writer without the lock". The figures of 0.2.15: chief's
   decision C1730, 2026-12-28, not the user's words; to undo, the same words. The wait and its figures: measured again on 2026-12-28.
+  The cut that is left out, and what another host appends: found and measured on 2026-12-28; both lose fewer rows than 0.2.14 did.
 
 ### A `scrub` beside a program that appends in blocks can drop half a line
 - Kind: deferred

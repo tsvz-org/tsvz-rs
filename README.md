@@ -170,9 +170,13 @@ as before. Restart a running `tsvz serve` after upgrading.
   (`.tsvz-room-...`) that goes again before the store changes. A kill can leave it, with rows in it: the next rewrite of the same file removes
   it, or you do. A write that fails before the cut is undone. With room for one copy and not for two or three, a rewrite there can still fail
   half way and say `the part can be damaged`: make room, then `scrub`.
-- **A `scrub` gets through beside a program that appends whole lines with `>>`,** to a store of some MB too, where 0.2.14 mostly gave up. Beside one
-  that appends more than some 2,000 rows a second and never pauses it exits 1 and changes nothing; a small store 0.2.14 mostly got through
-  there. A row written in the instant of the cut is lost, as before ([docs/limitations.md](docs/limitations.md)).
+- **A `scrub` gets through beside a program that appends whole lines with `>>`,** however fast, to a store of some MB too, where 0.2.14 mostly gave up.
+  A row written in the instant of the cut is lost, as before, but that is rare ([docs/limitations.md](docs/limitations.md)). Where the program leaves no pause for the cut within
+  1 s, no row is lost, and the file stays longer until the next `scrub`. On a network mount a `scrub` beside a program on another host
+  that appends more than some 30 rows a second exits 1 and changes nothing, as 0.2.14 did.
+- **On NFS, `>>` from another host than the one that scrubs is still not safe.** A `scrub` keeps nearly every such row now, where 0.2.14 lost some or tore them
+  in every second one; but NFS has no append of its own, and two hosts that use `>>` write over each other, whatever runs. In jobs on many nodes write with
+  `tsvz append`, whose lock all of them see, or `scrub` when none of them runs.
 - **A `clear` of a store of several parts keeps a row that `tsvz` or TSVZ.py writes after it has read the newest part,** a new value of an old
   key too: 0.2.14 deleted that one.
 - **A script that reads the file itself, without `tsvz`,** can meet empty lines, lines that begin with `#` and each row twice while a
