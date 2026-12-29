@@ -1968,21 +1968,22 @@ pub(crate) mod tests {
             DRAWN.with(|d| d.set(Some(drawn)));
             let pause = LONG.0.mul_f64(drawn);
             assert!(once_in_ten(|| {
-                let last = std::rc::Rc::new(std::cell::Cell::new(None::<Instant>));
-                let (at, mut second) = (last.clone(), false);
+                // From the last row to the last look: what the test does behind the cut takes time too.
+                let held = std::rc::Rc::new(std::cell::Cell::new(None::<Duration>));
+                let (since, mut last, mut second) = (held.clone(), None::<Instant>, false);
                 let twos = move |_| {
                     let now = Instant::now();
-                    let due = at.get().is_none_or(|last| now - last >= pause);
+                    since.set(last.map(|last| now - last));
+                    let due = last.is_none_or(|last| now - last >= pause);
                     let comes = due || std::mem::take(&mut second);
                     if comes {
                         second = due;
-                        at.set(Some(now));
+                        last = Some(now);
                     }
                     comes
                 };
                 let (rows, cut) = cut_beside("cuts", "w\t1\n", Beside::Some, twos);
-                let since = last.get().map(|last| last.elapsed());
-                rows > 2 && cut && since < Some(pause * 3 / 4)
+                rows > 2 && cut && held.get() < Some(pause * 3 / 4)
             }));
         }
         DRAWN.with(|d| d.set(None));
