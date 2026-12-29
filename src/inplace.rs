@@ -7,7 +7,7 @@
 //! 2. The new content goes over the old one, from offset 0 ([`lay`]): first one line that is passed over, from the front
 //!    on, which takes each old line before the ones that replace it; then the content over that, its last page first.
 //! 3. What programs that take no lock (`>>`) have appended meanwhile is moved up behind it, and the file is cut ([`cut`]); where they never pause for
-//!    that, what is left goes under lines that are passed over (zero bytes in a compressed part), and stays until the next rewrite.
+//!    that, what is left of a plain file goes under lines that are passed over, and stays until the next rewrite. A compressed one is cut all the same.
 //!
 //! Page by page and not in one go, as a kill ends a write between two pages, and the last page first, as a line that begins
 //! in the page before is a piece of one until that page is there: so long it goes on the line that is passed over. On a network mount a
@@ -781,8 +781,9 @@ pub(crate) fn who_appends(mut file: &File) -> io::Result<Option<Beside>> {
 
 /// Cut `file` to its first `stop` bytes, and behind them what programs that take no lock have appended behind `from`. What comes between the last look
 /// at the end and the cut is lost: so beside such a program the cut comes right behind a row ([`SHORT`]), where the one before it was twice as far
-/// away or more, as the next one will be; or once none has come for long ([`LONG`]). Where there is none of that within [`LONGEST`] nothing is cut,
-/// and no row lost: what is left goes under what every reader passes over, until the next rewrite.
+/// away or more, as the next one will be; or once none has come for long ([`LONG`]). Where there is none of that within [`LONGEST`] a plain file is not
+/// cut and no row is lost: what is left goes under what every reader passes over, until the next rewrite. A compressed one has nothing that all readers
+/// pass over, so it is cut right behind what comes, and a row can be lost.
 fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io::Result<()> {
     // (no longer where another program has cut it)
     if stop >= from.min(lock::end(file)?) {
@@ -806,7 +807,10 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
     loop {
         // (before the look: a stall of this process is no pause)
         let now = Instant::now();
-        let ends = now - moved >= still.0 && looks >= still.1;
+        // (past `LONGEST` a compressed one is cut at the next look, or right behind what that finds: waited for as ever, so as not to cut a member
+        // that is at work in two)
+        let late = form.codec.is_some() && start.elapsed() > LONGEST;
+        let ends = late || now - moved >= still.0 && looks >= still.1;
         if ends {
             // (a byte as it is: an append at work, which a busy disk can hold up for milliseconds, ends before this one and is seen. The cut would
             // wait for it, and take its row. It is only read where a server keeps the file: a read waits for it too in an NFS client from
@@ -849,7 +853,10 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         }
         write_at(file, &more, at)?;
         came += n as u64;
-        if start.elapsed() > LONGEST {
+        if late {
+            return set_len(file, stop + came);
+        }
+        if form.codec.is_none() && start.elapsed() > LONGEST {
             return pass_over(file, form, stop, left, came);
         }
         gap = if looks < SHORT.1 {
@@ -862,27 +869,32 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
     }
 }
 
-/// Put what every reader passes over in the place of the `left` bytes of `file` that are to go, behind `stop`, where the `came` bytes that others have
-/// appended behind those stand now too: these stay behind it, with the piece of a line that they can end with.
+/// Put what every reader passes over in the place of the `left` bytes of a plain `file` that are to go, behind the `came` bytes that others have appended and
+/// the cut has moved up behind `stop`: in front of a line of them whose end is still to come, which goes behind, right in front of where it goes on.
 fn pass_over(file: &File, form: Form, stop: u64, left: usize, came: u64) -> io::Result<()> {
-    if came > left as u64 {
-        // (Else they stand there as they were appended. Behind the end of a line, as what is in front of them till then can end with a piece of one.)
-        let came = bytes_at(file, stop, came as usize)?;
-        let came = [&[form.blank()], &came[..]].concat();
-        fill(file, stop + left as u64 - 1, &came)?;
-    }
-    let mut text = vec![form.blank(); left];
-    if form.codec.is_none() {
-        // (lines of a page, as a reader holds one whole, from the first on: what follows goes on the last one that is there)
-        let marker = [b"#_rewriting_#", &[form.delimiter][..]].concat();
-        let long = |line: &&mut [u8]| line.len() > marker.len();
-        for line in text.chunks_mut(PAGE).filter(long) {
-            let end = line.len() - 1;
-            line[..end].fill(b'#');
-            line[..marker.len()].copy_from_slice(&marker);
+    // That line, behind a line end of its own. (It can have begun in front of `stop`, where the content ends within one.)
+    let (end, mut back) = (stop + came, PAGE as u64);
+    let piece = loop {
+        let text = bytes_at(file, end.saturating_sub(back), end.min(back) as usize)?;
+        match memchr::memrchr(b'\n', &text) {
+            None if back < end => back *= 2,
+            at => break [b"\n", &text[at.map_or(0, |i| i + 1)..]].concat(),
         }
+    };
+    let line = end + 1 - piece.len() as u64;
+    // It goes to its new place first, and stays where it was until the filler goes over that: a loose file's last line without an end is a row. A line
+    // of `left` bytes or more stands in both places at once, and a kill can leave neither whole.
+    fill(file, line + left as u64 - 1, &piece)?;
+    let mut text = vec![b'\n'; left];
+    // (lines of a page, as a reader holds one whole, from the first on: what follows goes on the last one that is there)
+    let marker = [b"#_rewriting_#", &[form.delimiter][..]].concat();
+    let long = |line: &&mut [u8]| line.len() > marker.len();
+    for line in text.chunks_mut(PAGE).filter(long) {
+        let end = line.len() - 1;
+        line[..end].fill(b'#');
+        line[..marker.len()].copy_from_slice(&marker);
     }
-    write_at(file, &text, stop)
+    write_at(file, &text, line)
 }
 
 /// How much of a text [`fill`] writes with one call: a page. On a network mount that is mounted `sync` each call waits for the server, and page by
@@ -1778,7 +1790,7 @@ pub(crate) mod tests {
     }
 
     /// Cut a file beside a program that appends `row` at each `step` of it for whose number `comes` is true: how many do, all of which stay, and
-    /// whether it was cut. (Else what is left is under one line, in front of them.)
+    /// whether it was cut. (Else what is left is under one line, behind their whole lines and in front of one whose end is still to come.)
     fn cut_beside(
         step: &'static str,
         row: &str,
@@ -1803,7 +1815,11 @@ pub(crate) mod tests {
         let rows = row.repeat(count.get());
         let passed = "#_rewriting_#\t".to_string() + &"#".repeat(81) + "\n";
         let cut = left == "a\t1\n".to_string() + &rows;
-        assert!(cut || left == "a\t1\n".to_string() + &passed + &rows);
+        let (whole, open) = rows.split_at(rows.rfind('\n').map_or(0, |i| i + 1));
+        assert!(
+            cut || left == format!("a\t1\n{whole}{passed}{open}"),
+            "{left:?}"
+        );
         (count.get(), cut)
     }
 
@@ -1921,60 +1937,213 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn rows_just_as_long_as_what_is_left_uncut_stay() {
+        // The mark that stood behind them once they were moved up was on the first of them as it had come.
+        for last in ["w\t1\n", "w\t1"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz");
+            std::fs::write(&p, "a\t1\n".to_string() + &"\n".repeat(96)).unwrap();
+            let (file, mut look) = (p.clone(), 0);
+            crate::write::another_program(move |at| {
+                look += usize::from(at == "cuts");
+                if at == "cuts" && look < 24 {
+                    appends(&file, b"w\t1\n");
+                } else if at == "cuts" && look == 24 {
+                    std::thread::sleep(LONGEST);
+                    appends(&file, last.as_bytes());
+                }
+            });
+            let form = strict("s.tsvz", "").form;
+            cut(&opened(&p), form, 4, 100, Beside::Nobody).unwrap();
+            crate::write::another_program(|_| ());
+            let left = std::fs::read_to_string(&p).unwrap();
+            let rows = "w\t1\n".repeat(23) + last;
+            let (whole, open) = rows.split_at(rows.rfind('\n').map_or(0, |i| i + 1));
+            let passed = "#_rewriting_#\t".to_string() + &"#".repeat(81) + "\n";
+            assert_eq!(left, format!("a\t1\n{whole}{passed}{open}"));
+        }
+    }
+
+    #[test]
+    fn a_compressed_store_is_cut_beside_a_program_that_never_pauses_too() {
+        // Left longer it had zero bytes behind what was moved up: under `#_on_corruption_# stop` a `.zst` or `.bz2` store read no further than those.
+        for name in names("s.tsvz").into_iter().filter(|name| name != "s.tsvz") {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(&name);
+            let (new, row) = (held(&name, "a\t1\n", false), held(&name, "w\t1\n", false));
+            std::fs::write(&p, [&new[..], &[0; 96]].concat()).unwrap();
+            let count = std::rc::Rc::new(std::cell::Cell::new(0));
+            let (file, one, came) = (p.clone(), row.clone(), count.clone());
+            let (mut look, mut rest) = (0, Vec::new());
+            crate::write::another_program(move |at| {
+                // (what is at work ends while it is waited for)
+                if at == "settles" && !rest.is_empty() {
+                    appends(&file, &std::mem::take(&mut rest));
+                    came.set(came.get() + 1);
+                }
+                if at == "cuts" && rest.is_empty() {
+                    look += 1;
+                    if look == 3 {
+                        // (the disk holds this one up half way, and the cut is past `LONGEST` by the next look)
+                        std::thread::sleep(LONGEST);
+                        appends(&file, &one[..one.len() / 2]);
+                        rest = one[one.len() / 2..].to_vec();
+                    } else {
+                        std::thread::sleep(Duration::from_micros(50));
+                        appends(&file, &one);
+                        came.set(came.get() + 1);
+                    }
+                }
+            });
+            let start = Instant::now();
+            cut(
+                &opened(&p),
+                strict(&name, "").form,
+                new.len() as u64,
+                new.len() as u64 + 96,
+                Beside::Nobody,
+            )
+            .unwrap();
+            crate::write::another_program(|_| ());
+            let whole = [new, row.repeat(count.get())].concat();
+            assert!(
+                std::fs::read(&p).unwrap() == whole,
+                "{name}: {}",
+                count.get()
+            );
+            assert!(start.elapsed() < LONGEST * 5, "{name}");
+        }
+    }
+
+    #[test]
     fn what_is_left_uncut_is_passed_over_wherever_a_kill_ends_that() {
-        // What another program has appended stands behind it as it came: more than there is to pass over, or a line that is not whole, too.
-        for name in names("s.tsvz") {
-            let new = held(&name, &set_again(40, 40, "", ""), false);
-            for left in [1, 5, 14, 15, 90, 3 * PAGE] {
-                for (n, end) in [(0, ""), (1, ""), (40, ""), (3, "w0\tha")] {
-                    let what = format!("{name} {left} {n} {end:?}");
-                    let rows: String = (0..n).map(|i| format!("w{i}\t{i}\n")).collect();
-                    let came = held(&name, &(rows.clone() + end), true);
-                    let plain = name == "s.tsvz";
+        // What another program has appended stays where the cut has moved it up, but a line whose end is still to come: that one, which can have
+        // begun in the content, goes behind what every reader passes over, right in front of where it goes on. It is there once at least at any kill.
+        let rows = |from: usize, to: usize, wide: usize| {
+            (from..to)
+                .map(|i| format!("w{i}\t{}{i}\n", "v".repeat(wide)))
+                .collect::<String>()
+        };
+        type Sets = Vec<(&'static str, String)>;
+        let long = "h".repeat(5000);
+        // (the content's own end, what the cut has moved up, what the program appends then, and how each key that they set reads at last)
+        let cases: [(&str, String, &str, Sets); 9] = [
+            ("", rows(1, 2, 0), "", vec![("w1", "1".into())]),
+            ("", rows(1, 40, 0), "", vec![("w39", "39".into())]),
+            (
+                "",
+                rows(1, 4, 0) + "w0\tha",
+                "lf\n",
+                vec![("w3", "3".into()), ("w0", "half".into())],
+            ),
+            ("", "w0\tha".into(), "lf\n", vec![("w0", "half".into())]),
+            (
+                "q\tha",
+                "lf\n".to_string() + &rows(1, 4, 0),
+                "",
+                vec![("q", "half".into()), ("w3", "3".into())],
+            ),
+            ("q\tha", "l".into(), "f\n", vec![("q", "half".into())]),
+            (
+                &format!("q\t{long}"),
+                "l".into(),
+                "f\n",
+                vec![("q", long.clone() + "lf")],
+            ),
+            (
+                "",
+                format!("w0\t{long}"),
+                "lf\n",
+                vec![("w0", long.clone() + "lf")],
+            ),
+            (
+                "",
+                rows(1, 3, 9000) + "w0\tha",
+                "lf\n",
+                vec![("w2", "v".repeat(9000) + "2"), ("w0", "half".into())],
+            ),
+        ];
+        for name in ["s.tsvz", "s.tsv"] {
+            for left in [1, 5, 14, 15, 20, 90, 100, 1000, 5000, 3 * PAGE, 6 * PAGE] {
+                for (n, (own, came, next, sets)) in cases.iter().enumerate() {
+                    let what = format!("{name} {left} {n}");
+                    let new = set_again(40, 40, "", "") + own;
                     let dir = tempfile::tempdir().unwrap();
-                    let (p, killed) = (dir.path().join(&name), dir.path().join(format!("k{name}")));
-                    // (as the cut has it by then: what came is moved up over it, and stands behind it too)
-                    let blank = strict(&name, "").form.blank();
-                    let mut begun = [&new[..], &vec![blank; left], &came].concat();
-                    let moved = new.len()..new.len() + came.len();
-                    begun[moved].copy_from_slice(&came);
+                    let (p, killed) = (dir.path().join(name), dir.path().join(format!("k{name}")));
+                    // (as the cut has it by then: what came is moved up over what is left, with what hides the rest behind it)
+                    let came = came.as_bytes();
+                    let form = strict(name, "").form;
+                    let mut moved = came.to_vec();
+                    match form.tail(came).len() < left {
+                        true => moved.extend_from_slice(form.tail(came)),
+                        false => moved.resize(came.len() + left, b'\n'),
+                    }
+                    let mut begun = [new.as_bytes(), &vec![b'\n'; left], came].concat();
+                    begun[new.len()..new.len() + moved.len()].copy_from_slice(&moved);
                     std::fs::write(&p, &begun).unwrap();
-                    let form = strict(&name, "").form;
                     let made = recorded(|| {
                         let (stop, came) = (new.len() as u64, came.len() as u64);
                         pass_over(&opened(&p), form, stop, left, came).unwrap();
                     });
                     let done = std::fs::read(&p).unwrap();
-                    assert!(done.len() == begun.len() && done.ends_with(&came), "{what}");
-                    let passed = &done[new.len()..new.len() + left];
-                    assert!(done.starts_with(&new), "{what}");
+                    // (the line that is not whole, from its beginning)
+                    let whole = [new.as_bytes(), came].concat();
+                    let line = whole.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+                    let piece = &whole[line..];
+                    assert_eq!(done.len(), begun.len(), "{what}");
+                    assert!(done.starts_with(&whole[..line]), "{what}");
+                    let passed = &done[line..line + left];
+                    assert!(passed.ends_with(b"\n"), "{what}");
+                    assert_eq!(&done[line + left..], piece, "{what}");
                     assert!(
-                        passed.iter().all(|b| *b == blank)
-                            || passed.starts_with(b"#_rewriting_#\t") && passed.ends_with(b"\n"),
+                        passed.iter().all(|b| *b == b'\n')
+                            || passed.starts_with(b"#_rewriting_#\t"),
                         "{what}"
                     );
-                    if plain && left > 14 {
+                    if left > 14 {
                         let lines = passed.split_inclusive(|b| *b == b'\n');
                         assert_eq!(lines.clone().count(), left.div_ceil(PAGE), "{what}");
                         assert!(lines.clone().all(|line| line.len() <= PAGE), "{what}");
                     }
-                    let next = held(&name, if end.is_empty() { "" } else { "lf\n" }, false);
                     kills(&begun, &made, &mut |state| {
-                        // (the line that is not whole is no row before its rest is there)
-                        let read = read(&killed, &killed, &[&state[..], &next].concat());
-                        let value = |key: String| read.get(&key).map(|row| row[0].clone());
-                        let all = (0..n).filter(|i| *i > 0 || end.is_empty());
-                        for i in all {
-                            assert_eq!(value(format!("w{i}")), Some(i.to_string()), "{what}");
+                        // (a line of `left` bytes or more stands in both places at once)
+                        if piece.len() < left {
+                            let there = state.windows(piece.len().max(1)).any(|w| w == piece);
+                            assert!(there || piece.is_empty(), "{what}: the line is gone");
                         }
-                        if plain && !end.is_empty() {
-                            assert_eq!(value("w0".into()), Some("half".into()), "{what}");
+                        // (before its new place is whole, what the program appends then does not go on behind it: the line is read without
+                        // that, as it is where the cut is killed right after it has moved what came)
+                        let placed = state[line + left..] == done[line + left..];
+                        let read = read(&killed, &killed, &[&state[..], next.as_bytes()].concat());
+                        let value = |key: &str| read.get(key).map(|row| row[0].clone());
+                        assert_eq!(value("key39"), Some(value_of(&new, "key39")), "{what}");
+                        for (key, last) in sets {
+                            let open = !piece.is_empty() && piece.starts_with(key.as_bytes());
+                            let got = value(key);
+                            if !open || piece.len() < left && placed {
+                                assert_eq!(got.as_ref(), Some(last), "{what}: {key}");
+                            } else if piece.len() < left {
+                                let got = got.unwrap_or_default();
+                                assert!(
+                                    last.starts_with(&got) && !got.is_empty(),
+                                    "{what}: {key} {}",
+                                    got.len()
+                                );
+                            }
                         }
-                        assert_eq!(read.len(), 40 + n, "{what}: {read:?}");
                     });
                 }
             }
         }
+    }
+
+    /// The first cell that the last line of `key` in `text` sets.
+    fn value_of(text: &str, key: &str) -> String {
+        let line = text
+            .lines()
+            .rev()
+            .find(|l| l.split('\t').next() == Some(key));
+        line.unwrap().split('\t').nth(1).unwrap().to_string()
     }
 
     #[test]
