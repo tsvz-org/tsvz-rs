@@ -161,7 +161,8 @@ as before. Restart a running `tsvz serve` after upgrading.
   exits 1, under `#_on_corruption_# stop` reads too) with every row in it, and the next `scrub` keeps a `.damaged-` copy: `scrub` it before you write to it again. TSVZ.py up to 5.30 stops at such a place in a
   compressed `.tsv`-family file: read that with 5.31 or newer. In rare shapes a kill or a power cut can still leave a row too many
   or a deleted one back, an older value or a changed cell, a power cut in a compressed part also a missing row
-  ([docs/limitations.md](docs/limitations.md)). A killed `pop` can still lose the row that it took, and a killed `clear` can leave rows.
+  ([docs/limitations.md](docs/limitations.md)). A killed `pop` can still lose the row that it took, and a killed `clear` can leave rows. On a share that is mounted `sync` a kill can also
+  leave a line that nobody wrote.
 - **It needs room for the new content a second time** (up to twice that where rows are 2 KiB or longer). Without it (a full disk,
   a quota, `ulimit -f`) a store of one part is written over at once, without a warning, and a kill can then leave it half written, with a line in
   it pieced together from two. One of several parts is left as it was, exit 1, as is one whose content gets longer where the disk has not the blocks

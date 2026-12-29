@@ -233,17 +233,27 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   other row missing. In rare shapes a kill or a power cut can leave a row too many (a `.tsv.gz` job list whose last line has no end: `job1job1`), a
   deleted row again, an older value or a changed cell, and a power cut in a compressed part can lose a row. TSVZ.py since 5.31 does the same.
   And where more than 4 KiB of rows come from a program that takes no lock (`>>`) in the moment before the new content is first written, some 0.1 ms, a key that they
-  set reads as before until the rewrite is done, and for good after a kill. On a share that is mounted `sync` a kill within one write can leave a line made of
-  the pieces of two, or a long row cut short (on a stand-in share with 1 MiB writes: 6 of 24 kills of a `delete`; 0.2.14 6 of 6). A kill on a share can also
-  leave zero bytes in a plain store (3 of 85 kills): reads warn of them until the next `scrub`; under `#_on_corruption_# stop` they end there, and a row written
-  then is not shown and that `scrub` drops it: `scrub` before writing again.
+  set reads as before until the rewrite is done, and for good after a kill. A kill on a share can also leave zero bytes in a plain store (3 of 85 kills): reads
+  warn of them until the next `scrub`; under `#_on_corruption_# stop` they end there, and a row written then is not shown and that `scrub` drops it: `scrub`
+  before writing again. On a share that is mounted `sync` see the next entry too.
 - The way out: `scrub` again, and look at the rows that were written around that time.
-- Why: a kill ends a write between two pages (on a share that is mounted `sync` one write holds up to 1 MiB of them, and can be ended within it), and a disk
-  that loses its power may keep any of the pages that were not synced.
+- Why: a kill ends a write between two pages, and a disk that loses its power may keep any of the pages that were not synced.
 - Revisit when: somebody meets it.
 - Approved: chief's decision C1640, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "look for a rewrite that leaves none of these".
   The sentence on more than 4 KiB of rows: chief's decision C1730, 2026-12-28, not the user's words. The sentence on zero bytes on a share: the main session's
-  call of 2026-12-28, not the user's words. The sentence on a line of two on a share: the main session's call, not the user's words.
+  call of 2026-12-28, not the user's words.
+
+### On a share that is mounted `sync` a killed rewrite can leave a line that nobody wrote
+- Kind: known limitation
+- What the operator sees: a `scrub`, or a `delete` or `pop` in a file of one column, on a network mount with the option `sync` is killed within a write. A line made of
+  the pieces of two can then stand in the file, or a long row can be cut short: in a job list a job that nobody queued, which the next `pop` can give and a `scrub`
+  keeps. No row is gone. (On a stand-in share with 1 MiB writes: 6 of 24 kills of a `delete`; 0.2.14 6 of 6.)
+- The way out: delete that line by hand, or set the row again.
+- Why: each write waits for the server there. Page by page, which leaves no such line, a rewrite of 1 MB held the lock 3.9 s; in pieces of what the mount writes
+  with one call 0.17 s.
+- Revisit when: somebody finds such a line.
+- Approved: 2026-12-29, chief's decision C1789 (not the user's words; the user is told). The user did not ask for it. Undo: "page by page on `sync` mounts too, with
+  those seconds under the lock".
 
 ### After a killed `scrub` a large store can be slow to read for TSVZ.py until the next one
 - Kind: deferred
