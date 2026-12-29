@@ -226,6 +226,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   as first built. The cut built anew, its figures, the file left longer and what another host appends: the main session's call of 2026-12-28, not the
   user's words.
 
+### One long pause can make a `scrub` wait 1 s and leave the file longer
+- Kind: deferred
+- What the operator sees: beside a program that pauses once and then appends without a break, or an even stream on a busy machine, a `scrub` can hold the lock for up to 1 s and leave the file longer; no row of a plain store is lost by it.
+- The way out: `tsvz append`, or `scrub` while that program is still.
+- Why: the longest pause seen sets how long the cut waits, and what comes after it may never pause that long again.
+- Revisit when: 0.2.16 looks at the cut from the top.
+- Noted: 2026-12-29.
+
 ### A `scrub` beside a program that appends in blocks can drop half a line
 - Kind: deferred
 - What the operator sees: a program whose `>>` output is written in blocks (as most programs do where it is no terminal) ends a write within a line; the half
