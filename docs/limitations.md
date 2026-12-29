@@ -252,6 +252,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: the next version.
 - Noted: 2026-12-28.
 
+### The next append makes a row of a compressed store's last line that has no end
+- Kind: known limitation
+- What the operator sees: a `.tsvz.gz` whose last line has no end (a store that was half written when it was compressed, or `printf ... | gzip`) reads without that line, and
+  the next `tsvz set` or `append` completes it: it is a row from then on. In a plain `.tsvz` the append takes such a line away. TSVZ.py does the same.
+- The way out: `scrub` such a file before anything writes to it: that drops the line.
+- Why: nobody can tell there whether the line was never finished or only never ended.
+- Revisit when: somebody meets it.
+- Approved: chief's decision C1754, 2026-12-28, not the user's words. The user did not ask for it. To undo, the user says: "the last piece of a compressed file is
+  written anew at an append".
+
 ### After a killed `scrub` a compressed store that stops at damage takes a row that no read shows
 - Kind: deferred
 - What the operator sees: a `.tsvz.zst`, `.tsvz.bz2` or `.tsvz.xz` store (or one of the `.csvz`, `.nsvz` and `.psvz` kind) under `#_on_corruption_# stop` reads as damaged after a killed
