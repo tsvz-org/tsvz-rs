@@ -933,18 +933,29 @@ fn pass_over(file: &File, form: Form, stop: u64, left: usize, came: u64) -> io::
     write_at(file, &text, line)
 }
 
-/// How much of a text [`fill`] writes with one call: a page. On a network mount that is mounted `sync` each call waits for the server, and page by
-/// page a rewrite of 1 MB held the lock 3 to 7 s: there it is what the mount writes with one (a [`CHUNK`] at most).
+/// How much of a text [`fill`] writes with one call: a page, and on a share that is mounted `sync` what the mount writes with one (a [`CHUNK`] at most).
+/// There each call waits for the server, and page by page a rewrite of 1 MB held the lock 3 to 7 s. Not elsewhere, where the client hands the pages on
+/// by itself: a kill within one call of several pages can leave a line made of two, in a job list a job that nobody queued.
+#[cfg(target_os = "linux")]
 fn piece(file: &File) -> usize {
     let size = match parts::served(file) {
-        true => statvfs(file).map_or(0, |fs| fs.f_frsize as usize),
+        true => statvfs(file)
+            .filter(|fs| fs.f_flag & libc::ST_SYNCHRONOUS != 0)
+            .map_or(0, |fs| fs.f_frsize as usize),
         false => 0,
     };
     (size / PAGE * PAGE).clamp(PAGE, CHUNK)
 }
 
-/// Write `text` at `at`, its last [`piece`] first. A kill ends a write between two pages: within a piece of several it can leave the front of it,
-/// and so a row of more than a page cut short in the first copy, or over the old content a line made of the pieces of two.
+/// No share is told elsewhere ([`parts::served`]).
+#[cfg(not(target_os = "linux"))]
+fn piece(_file: &File) -> usize {
+    PAGE
+}
+
+/// Write `text` at `at`, its last [`piece`] first. A kill ends a write between two pages: within a piece of several, as a share that is mounted `sync`
+/// is written, it can leave the front of it, and so a row of more than a page cut short in the first copy, or over the old content a line made of the
+/// pieces of two.
 fn fill(file: &File, at: u64, text: &[u8]) -> io::Result<()> {
     let piece = piece(file) as u64;
     let mut end = at + text.len() as u64;
