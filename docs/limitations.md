@@ -295,10 +295,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: on a network mount whose server writes each block anew (btrfs, ZFS), with room for the new content once to three times, a
   `scrub`, or a `delete` or `pop` in a file of one column, can exit 1 with `the part can be damaged`: the file is longer by up to twice its length and some
-  20 KiB, the job of a `pop` is out of it though it was not given (the message names it), and it can hold a line that nobody wrote: pieces of two lines with a
-  long run of `#` between them. Every other row is in it. On NFS with the server on btrfs, room 1.3, 1.8 and 2.5 times, mounted `sync` and `async`: of 60 `pop`s
-  19 took the job out though they exited 1 and 17 left such a line; of 60 `scrub`s at least 18 left one, and none lost a row (0.2.14: 5 and 3 of 60 `pop`s; 37 of
-  60 `scrub`s, 34 of them with rows wrong). bcachefs and a Mac are asked for the room once too: bcachefs was not run; on APFS with room for 1.2 to 3
+  20 KiB, the job of a `pop` is out of it though it was not given (the message names it), and it can hold a line that nobody wrote: pieces of two lines, on a
+  share that is mounted `sync` with a long run of `#` between them; else it looks like any other line, so a later `pop` can give a job that nobody queued.
+  Every other row is in it. On NFS with the server on btrfs, room 1.3, 1.8 and 2.5 times: of 60 `pop`s on an `async` mount 20 took the job out though they
+  exited 1 and 29 left such a line, on a `sync` one 10 and 5; of 120 `scrub`s 15 left one in the file, none lost a row (0.2.14: 2 and 2 of 120 `pop`s).
+  bcachefs and a Mac are asked for the room once too: bcachefs was not run; on APFS with room for 1.2 to 3
   times the store nothing was damaged.
 - The way out: make room, put back the job that the message names, delete such a line by hand before the next `pop`, then `scrub`: a `scrub` keeps the line.
 - Why: a client cannot tell which servers write so, and to ask for room twice would refuse what goes through on the others.
