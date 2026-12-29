@@ -382,11 +382,10 @@ impl First {
         // On a network mount an append goes where this host last saw the end, over what another one has appended since. So one page goes in first, the last
         // one of the place: what others append from then on comes behind it, and what came before stands in front, where zero bytes are behind it yet. (It ends
         // where a page does: an NFS client that has the file locked writes whole pages, with zero bytes for what others have appended to one.)
-        // (No byte past `len`, which the room was asked for: a write that `ulimit -f` stopped here would not be cut off again.)
-        let far = (now.end + len as u64) / PAGE as u64 * PAGE as u64 - PAGE as u64;
-        write_at(file, &blank[..PAGE], far)?;
+        let far = (now.end + len as u64).next_multiple_of(PAGE as u64) - PAGE as u64;
+        write_on(file, &blank[..PAGE], far, &mut now.end)?; // (what is there of it where `ulimit -f` stops it is cut off again)
         lock::end(file, parts::on_nfs(file))?;
-        let there = bytes_at(file, now.end, SLACK)?;
+        let there = bytes_at(file, now.stays, SLACK)?;
         let mut n = there.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
         if let Some(codec) = self.form.codec {
             // (a member can end with zero bytes of its own)
@@ -397,7 +396,7 @@ impl First {
             n = (n..=there.len().min(n + 8)).find(whole).unwrap_or(n);
         }
         came.extend_from_slice(&there[..n]);
-        (now.stays, now.end) = (now.end + n as u64, far + PAGE as u64);
+        now.stays += n as u64;
         write_at(file, lead, now.stays)?;
         for at in (now.stays + lead.len() as u64..far).step_by(CHUNK) {
             write_at(file, &blank[..blank.len().min((far - at) as usize)], at)?;
@@ -2085,6 +2084,42 @@ pub(crate) mod tests {
             let store = Store::open(&p, Options::default()).unwrap();
             let gone = (usize::from(!seen)..400).filter(|i| store.get(&format!("w{i}")).is_none());
             assert_eq!(gone.collect::<Vec<_>>(), Vec::<usize>::new(), "{seen}");
+        }
+    }
+
+    #[test]
+    fn some_kilobytes_that_another_host_appends_right_before_the_place_of_a_compressed_copy_stay() {
+        // The place ended up to a page short of what the copy and they need: from some 8 KB on the last page went over their end, and the store
+        // was damaged there.
+        let digits = |n: usize| {
+            let all = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut dice = Dice(n as u64);
+            let some = (0..n).map(|_| char::from(all[dice.next(64)]));
+            some.collect::<String>()
+        };
+        for name in names("s.tsvz").into_iter().filter(|name| name != "s.tsvz") {
+            for size in (4000..15_000).step_by(500) {
+                let dir = tempfile::tempdir().unwrap();
+                let p = dir.path().join(&name);
+                std::fs::write(&p, held(&name, &set_again(60, 350, "", ""), false)).unwrap();
+                let row = format!("w\t{}\n", digits(size));
+                let mut block = held(&name, &row, false);
+                let file = p.clone();
+                parts::ON_NFS.with(|on| on.set(true));
+                crate::write::another_program(move |at| {
+                    if at == "places" {
+                        appends(&file, &std::mem::take(&mut block));
+                    }
+                });
+                scrub(&p, &Options::default()).unwrap();
+                crate::write::another_program(|_| ());
+                parts::ON_NFS.with(|on| on.set(false));
+                let store = Store::open(&p, Options::default()).unwrap();
+                assert!(
+                    !store.damaged() && store.get("w").is_some(),
+                    "{name} {size}"
+                );
+            }
         }
     }
 

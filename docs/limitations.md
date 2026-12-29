@@ -185,12 +185,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   2,400 scrubs of a store of 1 MB beside 1,000 to 4,000 rows a second at an even pace one lost a row, of 500 with rows in twos or at random gaps
   (1,000 and 2,000 a second) three, of 900 beside 10,000 a second one (at even paces 0.2.14 gave up 96 times in 100 up to 4,000 and lost a row in 4 of
   2,700 up to 10,000), of 600 of 1 MB or 8 KB beside a program without a pause seven (0.2.14 gave up in 156 of 200 there and lost none); of 2,700 of
-  a store of 8 KB beside 100 to 10,000 rows a second two (0.2.14: two, and it gave up in 1,755). Since the end is looked at once more just before the
-  cut, on a busy machine: of 900 of 8 KB beside a program without a pause none, of 1,900 beside 10,000 rows a second four.
+  a store of 8 KB beside 100 to 10,000 rows a second two (0.2.14: two, and it gave up in 1,755). As it is now, with
+  the end looked at once more just before the cut, on a very busy machine: of 5,400 of 8 KB or 1 MB beside a program without a pause eleven (3,319 rows,
+  nearly all of them in four), of 3,600 beside 10,000 rows a second nine.
   Where the program leaves no pause for the cut within 1 s (67 of 400 scrubs beside one without a pause, on a quiet machine), a plain store is not cut
   and no row lost: the `scrub` exits 0, and the file stays longer, up to three times as long, until the next `scrub`. What is left are lines that
   begin with `#_rewriting_#`, which every reader passes over. A compressed store is cut all the same, as it has nothing that every reader passes over,
-  and a row can be lost there.
+  and a row can be lost there: in 12 of 125 scrubs of a `.gz` store of 8 KB (0.2.14 gave up in each of 75 there and lost none).
   On Linux, on NFS it is the same beside a program on this host: 4 of 800 scrubs of 1 MB beside 20 to 1,000 rows a second lost a row (0.2.14: 37 of the
   376 that went through), and on a `sync` mount 5 of 580 beside 60 to 150 rows a second. **What another host appends there with `>>` can be lost at any
   time:** an NFS client writes an append where it last saw the end of the file, so that two hosts write over each other, whatever runs, and one that has
