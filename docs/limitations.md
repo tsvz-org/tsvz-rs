@@ -193,18 +193,19 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
   | beside | 0.2.15 lost a row | 0.2.14 lost a row |
   |---|---|---|
-  | scripts and loggers (bash loops, Python's logging: 1 to 20 rows at a time, 2 to 100 ms between) | 5 of 7,500 | 23; gave up in 1,635 |
+  | what scripts and loggers write (bash loops, Python's logging, a test program that writes as they do: 1 to 20 rows at a time, 2 to 100 ms between) | 5 of 7,500 | 23; gave up in 1,635 |
   | single rows at an even pace, 1,000 a second, on one processor | 3 of 1,100 (10 longer) | none; gave up in 376 |
-  | the same, 4,000 a second (1 MB) | 10 of 600 (2 longer) | none; gave up in all 600 |
+  | the same, 3,333 a second (8 KB) | none of 300 (104 longer) | none; gave up in 110 |
+  | single rows at an even pace, 4,000 a second (1 MB), on 2 and 4 processors | 10 of 600 (2 longer) | none; gave up in all 600 |
   | the same, 10,000 a second (8 KB) | 41 of 600 (33 longer) | none; gave up in 598 |
-  | a program without a pause | 22 of 1,000 (72 longer) | none; gave up in 999 |
+  | a program without a pause, on 2 and 4 processors | 22 of 1,000 (72 longer; on 32 processors 22 of 30) | none; gave up in 999 |
   | `.gz`: in twos, or even, 1,000 to 3,000 a second | none of 1,000 | 3; gave up in 142 |
   | `.gz`: 10,000 a second; without a pause | 11 of 200; 4 of 40 | not measured |
   | NFS, the program on this host, 60 to 1,000 a second, `sync` and `async` | 5 of 1,800 | 34 of 1,000; gave up in 425 |
   | NFS, the program on another host (a second mount), 2 to 20 a second | 3 of 840 | 93; gave up in 40 |
   | the same, 100 a second | gives up in 40 of 40: exit 1, nothing changed | 30 of 40; gave up in 37 |
 
-  **What another host appends there with `>>` can be lost at any time:** an NFS client writes an append where it last saw the end of
+  **What another host appends to a store on NFS with `>>` can be lost at any time:** an NFS client writes an append where it last saw the end of
   the file, so that two hosts write over each other, whatever runs, and one that has just looked as a `scrub` cuts the file goes on
   behind zero bytes. A `scrub` asks the server where the file ends before it puts anything behind that, and before the cut. Beside a
   program on another host that appends more than some 30 rows a second it gives up before it writes, exit 1.
@@ -223,7 +224,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   comes while the file is rewritten no longer counts as a try, and none of those is lost on macOS either (read, not run). Widened in 0.2.15: beside a program that
   never pauses a row can be lost where 0.2.14 gave up, and the deletion beside a `clear`: chief's decision C1640, 2026-12-27, not the
   user's words; to undo: "a scrub gives up as soon as it sees a writer without the lock". Chief's C1730 (2026-12-28) decided the figures of the cut
-  as first built. The cut built anew, its figures, the file left longer and what another host appends: the main session's call of 2026-12-28, not the
+  as first built. The cut built anew, its figures, the file left longer and what another host appends: the main session's calls of 2026-12-28 and 2026-12-29, not the
   user's words.
 
 ### One long pause can make a `scrub` wait 1 s and leave the file longer
@@ -265,7 +266,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: a `scrub`, or a `delete` or `pop` in a file of one column, on a network mount with the option `sync` (on NFS `noac` too) is killed within a write.
   A line made of the pieces of two, nearly always with a long run of `#` in it, can then stand in the file, or a long row can be cut short: in a job list a job that
   nobody queued, which the next `pop` can give and a `scrub` keeps. No row is gone. (On a real share mounted `sync`: such a line after 0 of 97 kills within a
-  `delete` or `pop`; 0.2.14 4 of 99.)
+  `delete` or `pop`; 0.2.14 4 of 99. On a stand-in share with 1 MiB writes 6 of 24 kills placed within a write left one.)
 - The way out: delete that line by hand, or set the row again.
 - Why: each write waits for the server there. Page by page, which leaves no such line, a rewrite of 1 MB held the lock 3.9 s; in pieces of what the mount writes
   with one call 0.17 s.
@@ -327,7 +328,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   share that is mounted `sync` with a long run of `#` between them; else it looks like any other line, so a later `pop` can give a job that nobody queued.
   Every other row is in it. On NFS with the server on btrfs, room 1.3, 1.8 and 2.5 times: of 60 `pop`s on an `async` mount 20 took the job out though they
   exited 1 and 25 left such a line, on a `sync` one 8 and 3; of 120 `scrub`s 16 left one in the file, none lost a row (0.2.14: 5 and 5 of 120 `pop`s, and rows
-  lost or changed by 73 of 120 `scrub`s).
+  lost or changed by 69 of 120 `scrub`s). Of these 120 `pop`s 12 went through (0.2.14: 115), and 51 were refused with the file as it was.
   bcachefs and a Mac are asked for the room once too: bcachefs was not run; on APFS with room for 1.2 to 3
   times the store nothing was damaged.
 - The way out: make room, put back the job that the message names, delete such a line by hand before the next `pop`, then `scrub`: a `scrub` keeps the line.
