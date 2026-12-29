@@ -158,14 +158,15 @@ as before. Restart a running `tsvz serve` after upgrading.
 - **A `scrub`, or a `delete` or `pop` in a file of one column, that is killed no longer leaves other rows missing,** with room
   for the new content twice. The new content goes behind the old one first, then over it, then the file is cut. After a kill the file is longer until its next
   `scrub`, holds rows twice, and can list its keys in another order; a compressed part then reads as damaged (a warning, `verify`
-  exits 1, under `#_on_corruption_# stop` reads too) with every row in it, and the next `scrub` keeps a `.damaged-` copy. TSVZ.py up to 5.30 stops at such a place in a
+  exits 1, under `#_on_corruption_# stop` reads too) with every row in it, and the next `scrub` keeps a `.damaged-` copy: `scrub` it before you write to it again. TSVZ.py up to 5.30 stops at such a place in a
   compressed `.tsv`-family file: read that with 5.31 or newer. In rare shapes a kill or a power cut can still leave a row too many
   or a deleted one back, an older value or a changed cell, a power cut in a compressed part also a missing row
   ([docs/limitations.md](docs/limitations.md)). A killed `pop` can still lose the row that it took, and a killed `clear` can leave rows.
 - **It needs room for the new content a second time** (up to twice that where rows are 2 KiB or longer). Without it (a full disk,
   a quota, `ulimit -f`) a store of one part is written over at once, without a warning, and a kill can then leave it half written. One of
-  several parts is left as it was, exit 1; and so, on a full disk, is any store on btrfs, ZFS, bcachefs, a network mount (NFS, SMB, Lustre,
-  GPFS, sshfs and others) or a Mac ([docs/limitations.md](docs/limitations.md)). A write that fails before the cut is undone.
+  several parts is left as it was, exit 1; and so, on a full disk or over a quota, is any store on btrfs, ZFS, bcachefs, a network mount (NFS, SMB, Lustre,
+  GPFS, sshfs and others) or a Mac ([docs/limitations.md](docs/limitations.md)): there the room is tried first, with a file beside the store
+  (`.tsvz-room-...`) that goes again before the store changes. A write that fails before the cut is undone.
 - **A `scrub` gets through beside a program that appends whole lines with `>>`,** to a store of some MB too, where 0.2.14 mostly gave up. Beside one
   that appends more than some 2,000 rows a second and never pauses it exits 1 and changes nothing; a small store 0.2.14 mostly got through
   there. A row written in the instant of the cut is lost, as before ([docs/limitations.md](docs/limitations.md)).
@@ -174,8 +175,9 @@ as before. Restart a running `tsvz serve` after upgrading.
 - **A script that reads the file itself, without `tsvz`,** can meet empty lines, lines that begin with `#` and each row twice while a
   `scrub` or `clear`, or a `delete` or `pop` in a file of one column, runs, or after a killed one: a job list read so can run a job twice.
 - A `scrub` takes up to a sixth longer (100 MB: 2.0 s for 1.9; a `.tsv` 1.8 for 1.6), and no more memory where rows are short. Other writers
-  wait longer for it (0.80 s for 0.53; a `.tsv` 0.41 s for 0.12). A `pop` from a file of one column syncs two or three times, not once:
-  keep a queue in two columns. Reading a compressed store of many one-row appends takes about a tenth longer, until it is scrubbed.
+  wait longer for it (0.80 s for 0.53; a `.tsv` 0.41 s for 0.12). Where the room is tried first, the new content is
+  written once more (0.08 s of 2.7 for 100 MB on a local disk; on a share, what the network takes for it). A `pop` from a file of one column
+  syncs two or three times, not once, and once more where the room is tried: keep a queue in two columns. Reading a compressed store of many one-row appends takes about a tenth longer, until it is scrubbed.
 - For scripts: `verify -q` names the checksum lines that it does not check (`md5`, `sha1`, `sha512`) on stderr, so cron mails it;
   the exit code stays 0. `setdefault STORE ' ' v` on a `.tsvz`, `.csvz`, `.nsvz` or `.psvz` store that strips blanks (the default) exits 3 and writes nothing: it
   printed a row that no read shows. Bulk input to a `.tsv` takes `#_defaults_# ` as the line of defaults, which changes how rows
