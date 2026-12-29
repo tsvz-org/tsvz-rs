@@ -863,7 +863,12 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
                 _ => last.elapsed(),
             };
             if ends && (still != short || reach * 2 <= gap) {
-                return set_len(file, stop + came);
+                meanwhile("sure");
+                // (On a disk of this host looked at once more: the wait above lets the next append go, and on a busy machine that program can have
+                // this one's processor just now, for some milliseconds.)
+                if there || file.seek(SeekFrom::End(0))? <= known {
+                    return set_len(file, stop + came);
+                }
             }
             if ends {
                 still = LONG;
@@ -1926,6 +1931,15 @@ pub(crate) mod tests {
             };
             cut_beside("cuts", "w\t1\n", Beside::Here, slow) == (1, true)
         }));
+    }
+
+    #[test]
+    fn a_row_that_comes_between_the_last_look_and_the_cut_is_seen_by_one_more() {
+        // On a busy machine it was hundreds of rows: the program that the wait lets go can have this one's processor just then.
+        assert_eq!(
+            cut_beside("sure", "w\t1\n", Beside::Nobody, |look| look == 1),
+            (1, true)
+        );
     }
 
     #[test]
