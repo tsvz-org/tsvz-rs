@@ -679,7 +679,10 @@ fn at_once(file: &File, new: &mut New, now: &mut Ends) -> io::Result<bool> {
     );
     // (a write that stops in front of such a page leaves the content cut off until the old one is put back)
     let pages = now.stays.next_multiple_of(PAGE as u64);
-    figure(file, (new.bytes.len() as u64).saturating_sub(pages))?;
+    let added = (new.bytes.len() as u64).saturating_sub(pages);
+    if added > 0 {
+        figure(file, added)?; // (a server is asked else for nothing)
+    }
     now.keep(file)?;
     let mut text = new.bytes[at..].to_vec();
     meanwhile("kept");
