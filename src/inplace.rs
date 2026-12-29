@@ -1329,6 +1329,9 @@ pub(crate) mod tests {
         assert_eq!(of(&opened(&p)), Some(true));
         // (as where the file alone is mounted into a container)
         assert_eq!(of(&File::open("/dev/null").unwrap()), None);
+        // (/dev/null is root's, which alone tells an ordinary user's store from it: this one is the runner's own)
+        #[cfg(target_os = "linux")]
+        assert_eq!(of(&File::open("/proc/self/status").unwrap()), None);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 

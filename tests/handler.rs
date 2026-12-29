@@ -1471,6 +1471,7 @@ fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
 /// the trial's file cannot be removed. With `SHIM_ANOTHERS` the store is another's: the trial's file has another user (0) or group (1) than the
 /// store, and `SHIM_QUOTA` is the one of whoever runs the command, which the appends to the store do not count for. With `SHIM_ASYNC` the sync of the
 /// trial's file says that the quota is used up (an asynchronous NFS mount tells it only there).
+/// With `SHIM_PLANT` a link to that is put at the name of the trial's file as soon as a leftover is removed from there.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const BAD_WRITE: &str = r#"#define _GNU_SOURCE
 #include <dlfcn.h>
@@ -1501,7 +1502,7 @@ ssize_t writev(int fd, const struct iovec *v, int c) {
 	ssize_t (*real)(int, const struct iovec *, int) = dlsym(RTLD_NEXT, "writev");
 	static int rows;
 	char *row = getenv("SHIM_ROW"), p[64];
-	if (row && rows++) { errno = EIO; return -1; }
+	if (row && rows++) { errno = set("SHIM_ERRNO") > 0 ? set("SHIM_ERRNO") : EIO; return -1; }
 	if (row) {
 		struct iovec some = {v[0].iov_base, 100};
 		sprintf(p, "/proc/self/fd/%d", fd);
@@ -1538,7 +1539,11 @@ int unlink(const char *p) {
 	int (*real)(const char *) = dlsym(RTLD_NEXT, "unlink");
 	if (set("SHIM_BUSY") > 0) for (int fd = 3; fd < 256; fd++) if (!strcmp(name_of(fd), p)) abort();
 	if (set("SHIM_KEEPS") > 0 && strstr(p, "/.tsvz-room-")) { errno = EPERM; return -1; }
-	return real(p);
+	int done = real(p);
+	// (somebody puts a link at the name, between the removal of a leftover and the trial)
+	char *plant = getenv("SHIM_PLANT");
+	if (plant && strstr(p, "/.tsvz-room-")) { unsetenv("SHIM_PLANT"); if (symlink(plant, p)) abort(); }
+	return done;
 }
 // (struct statx by its fields' places, so that an old libc's headers do: the user is s[5], the group s[6])
 int statx(int dir, const char *p, int flags, unsigned mask, unsigned *s) {
@@ -1547,6 +1552,14 @@ int statx(int dir, const char *p, int flags, unsigned mask, unsigned *s) {
 	int answer = real(dir, p, flags, mask, s);
 	long who = set("SHIM_ANOTHERS");
 	if (!answer && who >= 0 && is_trial(dir)) s[5 + who]++;
+	return answer;
+}
+// (glibc before 2.28 has no statx, and Rust asks fstat64 there, which is __fxstat64: of its struct the user is the 8th unsigned, the group the 9th)
+int __fxstat64(int ver, int fd, unsigned *s) {
+	int (*real)(int, int, unsigned *) = dlsym(RTLD_NEXT, "__fxstat64");
+	int answer = real(ver, fd, s);
+	long who = set("SHIM_ANOTHERS");
+	if (!answer && who >= 0 && is_trial(fd)) s[7 + who]++;
 	return answer;
 }
 int fchown(int fd, uid_t u, gid_t g) {
@@ -1694,6 +1707,26 @@ fn a_rewrite_whose_write_fails_leaves_the_file_as_it_was() {
     let long = format!("k\t{}\n{}", "v".repeat(4080), "\n".repeat(7));
     let (left, said) = scrub(&long, &[("SHIM_PAGES", "1".into())]);
     assert!(left == long && !said.contains("damaged"), "{said}");
+    // Rows that came before the copy found no room are in what goes over at once, and count as standing there. (This one is longer than
+    // what is left of the file's last page.)
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(
+        dir.path(),
+        &format!("#_version_#\t1\nkey0\tx\n{}", rows("v")),
+    );
+    let row = format!("w\t{}\n", "y".repeat(4000));
+    let mut scrub = tsvz();
+    scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
+    scrub.env("LD_PRELOAD", &so).env("SHIM_ROW", &row);
+    let out = scrub
+        .env("SHIM_ERRNO", libc::ENOSPC.to_string())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        fs::read_to_string(s).unwrap(),
+        format!("#_version_#\t1\n{}{row}", rows("v"))
+    );
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -2009,6 +2042,10 @@ fn what_a_killed_trial_leaves_beside_a_store_the_next_rewrite_takes_away() {
     }
     there(&[&a, &b, "a.tsvz", "b.tsvz"]);
     assert!(holds(&a).contains("k999\t2999\n"));
+    assert_eq!(
+        fs::metadata(dir.path().join(&a)).unwrap().mode() & 0o777,
+        0o600
+    );
     // The next rewrite of a store takes its file away, also where the figure has no room and nothing is tried; the other's stays.
     let (status, said) = scrub("a.tsvz", &[("SHIM_ROOT", "0")]);
     assert!(!status.success() && holds("a.tsvz") == rows, "{said}");
@@ -2031,6 +2068,8 @@ fn what_a_killed_trial_leaves_beside_a_store_the_next_rewrite_takes_away() {
         assert_eq!(holds(&a), "");
         fs::write(dir.path().join("a.tsvz"), &rows).unwrap();
     }
+    let (status, said) = scrub("a.tsvz", &[("SHIM_PLANT", "victim")]);
+    assert!(status.success() && holds("victim") == "x", "{said}");
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
