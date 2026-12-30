@@ -952,7 +952,7 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: it asked whether the file had changed since the read, and took any change for one that spoils it. A row that is only added spoils nothing; and what stands half written at the end is no damage while its
   writer is there.
 - What it costs: what a killed writer left at the end of a compressed list stays until a member stands behind it, or a `scrub`, where something else has the file open or that cannot be told (a share, a Mac, another
-  user's file). Where nobody has it open its writer is gone, and it is damage as before: left there too, `popitem` answered 3 for ever while `keys` showed jobs of it. A text that ends within a line is waited for, 1 s at most.
+  user's file). Where nobody has it open its writer is gone, and it is damage as before: left there too, `popitem` answered 3 for ever while `keys` showed jobs of it. A text that ends within a line is waited for, 1 s at most, unless what comes begins with a line end, which ends that line.
   (TSVZ.py 5.36 leaves a half block in every case, and its reads leave those jobs out too.)
 - Lesson: a file that others go on adding to has no end of its own: set one at the first look, before what is still being written, and let every later step go by it.
 
