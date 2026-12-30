@@ -2193,7 +2193,12 @@ fn a_scrub_of_parts_whose_group_may_have_no_number_in_its_user_namespace_exits_1
         ([0o644, 0o666], 2, 0),
         ([0o600, 0o600], 2, 0),
     ] {
-        for active in ["s.tsvz.3", "s.tsvz.8"] {
+        // (and once where /proc/sys, which says what number stands for all that have none, is not shown)
+        for (active, hides) in [
+            ("s.tsvz.3", ""),
+            ("s.tsvz.8", ""),
+            ("s.tsvz.3", "mount -t tmpfs none /proc/sys && "),
+        ] {
             let d = store("a\t1\na\t2\n");
             let at = |name: &str| d.path().join(name);
             fs::write(at("s.tsvz.2"), "b\t1\nb\t2\n").unwrap();
@@ -2208,16 +2213,17 @@ fn a_scrub_of_parts_whose_group_may_have_no_number_in_its_user_namespace_exits_1
                 }
             }
             // (one that has a number for this user alone)
-            let mut within = Command::new("unshare");
-            let within = within.args(["-U", "-r"]).current_dir(d.path());
-            if !within.arg("true").status().is_ok_and(|s| s.success()) {
-                eprintln!("skipped: no user namespaces here");
-                return;
+            let within = |run: &str| {
+                let mut within = Command::new("unshare");
+                within.args(["-U", "-r", "-m", "sh", "-c", &format!("{hides}exec {run}")]);
+                within.arg(env!("CARGO_BIN_EXE_tsvz")).current_dir(d.path());
+                within.output()
+            };
+            if !within("true").is_ok_and(|done| done.status.success()) {
+                eprintln!("skipped: no user namespaces here, or no mounts in them");
+                continue;
             }
-            let mut within = Command::new("unshare");
-            let within = within.args(["-U", "-r"]).current_dir(d.path());
-            let done = within.args([env!("CARGO_BIN_EXE_tsvz"), "scrub", "s.tsvz"]);
-            let done = done.output().unwrap();
+            let done = within("\"$0\" scrub s.tsvz").unwrap();
             let err = String::from_utf8_lossy(&done.stderr);
             assert_eq!(done.status.code(), Some(exits), "{modes:?} {active}: {err}");
             if exits == 1 {

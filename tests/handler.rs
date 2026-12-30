@@ -3300,6 +3300,123 @@ fn a_write_that_waits_long_for_a_lock_says_so_once_and_goes_on() {
     assert_eq!(fs::read_to_string(&s).unwrap(), "a\t1\nb\t2\n");
 }
 
+/// A pipe that nobody reads, filled, so that a write to it does not end (`2>&1 | less`): its read end, which has to stay open that long, and the
+/// write end.
+fn full_pipe() -> (fs::File, fs::File) {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let mut fds = [0; 2];
+    // SAFETY: pipe writes the two descriptors, each of which a `File` takes over.
+    let (unread, to) = unsafe {
+        assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+        (fs::File::from_raw_fd(fds[0]), fs::File::from_raw_fd(fds[1]))
+    };
+    // SAFETY: these calls only use the descriptors.
+    let flags = |fd, flag, value: libc::c_int| unsafe { libc::fcntl(fd, flag, value) };
+    flags(unread.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+    flags(to.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+    flags(to.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+    let page = [b'x'; 4096];
+    while (&to).write(&page).is_ok() {}
+    while (&to).write(&page[..1]).is_ok() {}
+    flags(to.as_raw_fd(), libc::F_SETFL, 0);
+    (unread, to)
+}
+
+/// Whether `child` ends within `time`; it is killed else.
+fn ends_within(child: &mut Child, time: Duration) -> bool {
+    let deadline = Instant::now() + time;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// What a command says of a long wait, on a standard error that nobody reads, does not keep the lock that it then has.
+#[test]
+fn a_command_that_waited_and_cannot_say_so_still_lets_the_lock_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "a\t1\n");
+    let file = fs::File::options().read(true).write(true).open(&s).unwrap();
+    let held = tsvz::lock::lock(&file).unwrap();
+    let (_unread, to) = full_pipe();
+    let mut waits = tsvz()
+        .arg("set")
+        .arg(&s)
+        .args(["b", "2"])
+        .stderr(to)
+        .spawn()
+        .unwrap();
+    // (past the 5 s after which it says so)
+    std::thread::sleep(Duration::from_secs(7));
+    // The thread that says it takes no signal: a Ctrl-C during the rewrite that comes later would end the program through it.
+    #[cfg(target_os = "linux")]
+    {
+        let main = waits.id();
+        let others = fs::read_dir(format!("/proc/{main}/task"))
+            .unwrap()
+            .map(|task| task.unwrap().path())
+            .filter(|task| !task.ends_with(main.to_string()))
+            .map(|task| fs::read_to_string(task.join("status")).unwrap())
+            .collect::<Vec<_>>();
+        assert!(!others.is_empty());
+        for status in others {
+            let held = status.lines().find_map(|l| l.strip_prefix("SigBlk:"));
+            let held = u64::from_str_radix(held.unwrap().trim(), 16).unwrap();
+            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                assert!(held & (1 << (signal - 1)) != 0, "{signal}: {status}");
+            }
+        }
+    }
+    drop(held);
+    assert!(ends_within(&mut waits, Duration::from_secs(60)));
+    assert_eq!(fs::read_to_string(&s).unwrap(), "a\t1\nb\t2\n");
+}
+
+/// What a `popitem` that a signal ends says of its job, on a standard error that nobody reads, keeps no lock: other workers go on.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn an_interrupted_pop_that_cannot_say_its_job_keeps_no_lock() {
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(
+        tools.path(),
+        "#include <signal.h>\n#include <unistd.h>\nint fsync(int fd) { static int n; if (++n == 1) kill(getpid(), SIGINT); return 0; }\n",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("jobs.tsv");
+    fs::write(&list, "job0\njob1\njob2\n").unwrap();
+    let (_unread, to) = full_pipe();
+    let pop = |args: &[&str]| {
+        let mut pop = tsvz();
+        pop.current_dir(dir.path()).args(args);
+        pop
+    };
+    let mut first = pop(&["popitem", "jobs.tsv", "first"])
+        .env("LD_PRELOAD", &so)
+        .stdout(Stdio::null())
+        .stderr(to)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while fs::read_to_string(&list).unwrap().contains("job0\n") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(500)); // (it is at its message now)
+    let mut second = pop(&["popitem", "jobs.tsv"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let went = ends_within(&mut second, Duration::from_secs(10));
+    first.kill().unwrap();
+    first.wait().unwrap();
+    assert!(went);
+    assert_eq!(fs::read_to_string(&list).unwrap(), "job1\n");
+}
+
 #[test]
 fn an_idle_handler_stops_after_its_timeout() {
     let dir = tempfile::tempdir().unwrap();

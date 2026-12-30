@@ -98,24 +98,24 @@ fn at_once(file: &File) -> bool {
     false
 }
 
-/// `wait`, of which [`WAITS`] is told where it takes long. (By a thread of its own, which has ended when this returns: a kernel that waits for a server runs no
-/// signal's handler, and hangs in a lock that is not to be waited for, too. Where no thread can be had, or there is no room for one ([`crate::codec::limited`]), nothing is told.)
+/// `wait`, of which [`WAITS`] is told where it takes long. (By a thread of its own, which ends by itself: a kernel that waits for a server runs no
+/// signal's handler, and hangs in a lock that is not to be waited for, too. It is not waited for: where nobody reads what it says it can stand still, and
+/// this program has the lock by then. Where no thread can be had, or there is no room for one ([`crate::codec::limited`]), nothing is told.)
 fn told_of_a_wait<T>(wait: impl FnOnce() -> T) -> T {
     let Some(tell) = WAITS.get().filter(|_| !crate::codec::limited()) else {
         return wait();
     };
-    std::thread::scope(|scope| {
-        let (done, waits) = mpsc::channel::<()>();
-        let tells = move || {
-            if waits.recv_timeout(LONG_WAIT) == Err(mpsc::RecvTimeoutError::Timeout) {
-                tell();
-            }
-        };
-        let _ = std::thread::Builder::new().spawn_scoped(scope, tells);
-        let got = wait();
-        drop(done);
-        got
-    })
+    let (done, waits) = mpsc::channel::<()>();
+    let tells = move || {
+        if waits.recv_timeout(LONG_WAIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+            tell();
+        }
+    };
+    // (it takes no signal, as it can still be there as a part is rewritten: a Ctrl-C would end the program through it)
+    let _ = crate::maint::uninterrupted(|_| std::thread::Builder::new().spawn(tells));
+    let got = wait();
+    drop(done);
+    got
 }
 
 /// Linux's SMB client goes on for a second with the size and times it has of a file, under the lock

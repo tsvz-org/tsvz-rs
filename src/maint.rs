@@ -392,6 +392,7 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
             let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
         }
         if let (Some(say), true) = (how.ends, (*touched || written.is_ok()) && ending(before)) {
+            drop(held); // (where nobody reads what it says, that can stand still: others go on)
             say();
         }
         written.map(|()| Some(true))
@@ -1251,7 +1252,7 @@ fn opening(
     use std::os::unix::fs::MetadataExt;
     if let Some(i) = metas.iter().position(nameless) {
         return Ok(Err(format!(
-            "the owner or the group of {} may be one that has no number in this user namespace, so that nothing says who may read the rows; scrub outside the namespace, first",
+            "the owner or the group of {} may be one that has no number in this user namespace, so that nothing says who may read the rows; scrub outside the namespace, or take from the group what all others may not do (chmod g=o), first",
             parts[i].path.display()
         )));
     }
@@ -1285,12 +1286,14 @@ fn opening(
 /// without a number in the user namespace of this process. Each of those reads as one and the same number.
 fn nameless(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let read = |path: String| std::fs::read_to_string(path).unwrap_or_default();
+    let read = |path: String, or: &str| std::fs::read_to_string(path).unwrap_or(or.into());
     let stands_for_all = |id: u32, kind: &str| {
-        read(format!("/proc/sys/kernel/overflow{kind}id")).trim() == id.to_string()
-            && !all_numbered(&read(format!("/proc/self/{kind}id_map")))
+        // (65534 unless somebody has set another: so it is taken to be where /proc/sys is not shown, as to a service with `ProcSubset=pid`)
+        read(format!("/proc/sys/kernel/overflow{kind}id"), "65534").trim() == id.to_string()
+            && !all_numbered(&read(format!("/proc/self/{kind}id_map"), ""))
     };
-    (meta.mode() >> 3 ^ meta.mode()) & 0o7 != 0
+    cfg!(target_os = "linux")
+        && (meta.mode() >> 3 ^ meta.mode()) & 0o7 != 0
         && (stands_for_all(meta.uid(), "u") || stands_for_all(meta.gid(), "g"))
 }
 
