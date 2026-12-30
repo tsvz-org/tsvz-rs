@@ -470,21 +470,58 @@ fn clear_and_scrub_from_the_command_line() {
     assert!(code == 1 && err.contains("damaged-"), "{err}");
 }
 
+/// `p` as a program has it open that appends to it.
+fn appends(p: &Path) -> fs::File {
+    fs::OpenOptions::new().append(true).open(p).unwrap()
+}
+
+/// Whether the file system of `p` gives leases, by which `tsvz` tells that nobody else has the file open.
+fn leases(p: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let file = fs::OpenOptions::new().read(true).write(true).open(p);
+        let fd = file.as_ref().unwrap().as_raw_fd();
+        // SAFETY: this only uses the descriptor, which goes right after it, and the lease with it.
+        let given = unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK) } == 0;
+        given || std::io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = p;
+        false
+    }
+}
+
+/// `act` comes true, now or soon: a child that another test starts has every file that is open here open too until it runs, and `tsvz` finds one of those
+/// open elsewhere then. Not asked where there are no `leases`.
+fn soon(leases: bool, what: &str, mut act: impl FnMut() -> bool) {
+    let mut tries = 0;
+    while leases && !act() {
+        tries += 1;
+        assert!(tries < 100, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Half a line at the end of a store is dropped by a `scrub` or `clear` where nobody else has the file open: the program that wrote it is gone, and the
 /// next `>>` would be joined to it. A program that has the file open can be within that line: it stays, and is whole once that program ends it.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_half_line_stays_only_while_a_program_has_the_file_open() {
     use std::io::Write;
-    let appends = |p: &Path| fs::OpenOptions::new().append(true).open(p).unwrap();
     for op in ["scrub", "clear"] {
         let d = store("#_version_#\t1\na\t1\nk9\tx");
-        assert_eq!(records(d.path(), &[op, "s.tsvz"]).0, 0);
         let p = d.path().join("s.tsvz");
-        appends(&p).write_all(b"k1\tva\n").unwrap(); // (as `>>`)
-        let got = records(d.path(), &["get", "s.tsvz", "k1"]);
-        assert_eq!(got, (0, "k1\tva\n".into(), String::new()), "{op}");
-        assert!(!file(d.path(), "s.tsvz").contains("k9"), "{op}");
+        soon(leases(&p), op, || {
+            assert_eq!(records(d.path(), &[op, "s.tsvz"]).0, 0);
+            !file(d.path(), "s.tsvz").contains("k9")
+        });
+        if leases(&p) {
+            appends(&p).write_all(b"k1\tva\n").unwrap(); // (as `>>`)
+            let got = records(d.path(), &["get", "s.tsvz", "k1"]);
+            assert_eq!(got, (0, "k1\tva\n".into(), String::new()), "{op}");
+        }
 
         let d = store("#_version_#\t1\na\t1\n");
         let mut writes = appends(&d.path().join("s.tsvz"));
