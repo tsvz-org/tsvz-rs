@@ -627,11 +627,12 @@ fn twice(
     let stop = new.bytes.len() as u64;
     let start = form.start(now.stays, stop);
     // Those that came just before the place are in the copy too, where that has the room. (Else their keys can read as before until the new content
-    // is there.) And of a job list the last line without an end, with what has come of it since: it is most often a whole job, of a program that
-    // writes the line end in front, and a kill would lose it.
+    // is there.)
     late.append(&mut came);
-    let upto = if new.list { late.len() } else { whole(&late) };
-    first.add(&late[..upto]);
+    first.add(&late[..whole(&late)]);
+    if let (true, Some(codec)) = (new.list, form.codec) {
+        first.add(&codec::encode_member(codec, b"\n")?); // (a last line without an end is none where zero bytes stand behind it)
+    }
     if start + first.bytes.len() as u64 > now.end {
         first.bytes.truncate(copied);
     }
@@ -692,8 +693,10 @@ fn twice(
     Ok(false)
 }
 
-/// Write `text` from `at` on over what `file` holds there: what hides it first, then the text over that. The line that sets a
-/// loose file's column count is there from the first page on.
+/// Write `text` from `at` on over what `file` holds there: what hides it first, up to the page in which the text ends, then that page, then the text in front
+/// of it. That page takes the place of the old one at once: so the last line of what others have appended, which has no end yet and is in no copy, is there at
+/// any time (it is a whole job where a program writes the line end in front, `printf "\njob" >> list`), but where it goes on from the page before. The line
+/// that sets a loose file's column count is there from the first page on.
 fn lay(file: &File, form: Form, text: &[u8], at: usize) -> io::Result<()> {
     let tail = form.tail(text);
     let end = text.len() + tail.len();
@@ -713,13 +716,20 @@ fn lay(file: &File, form: Form, text: &[u8], at: usize) -> io::Result<()> {
         None => ([shown, b"#_rewriting_#", &[form.delimiter]].concat(), b'#'),
         Some(_) => (Vec::new(), 0),
     };
-    hides.resize(CHUNK.min(end - at), fills);
-    for from in (at..end).step_by(CHUNK) {
-        write_at(file, &hides[..CHUNK.min(end - from)], from as u64)?;
+    let last = ((text.len() - 1) / PAGE * PAGE).max(at);
+    // (all, where `tail` goes on into the next page)
+    let hidden = if end <= last / PAGE * PAGE + PAGE {
+        last
+    } else {
+        end
+    };
+    hides.resize(CHUNK.min(hidden - at), fills);
+    for from in (at..hidden).step_by(CHUNK) {
+        write_at(file, &hides[..CHUNK.min(hidden - from)], from as u64)?;
         hides.fill(fills);
     }
-    write_at(file, tail, text.len() as u64)?;
-    fill(file, at as u64, &text[at..])
+    fill(file, last as u64, &[&text[last..], tail].concat())?;
+    fill(file, at as u64, &text[at..last])
 }
 
 /// [`over`] without a copy, and without the cut: in one write from the front on, so that a kill leaves no piece of a row behind the old end, with blanks
@@ -951,9 +961,11 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         }
         let (at, n) = (stop + came, more.len());
         // (at most as far as what came goes: past that it would be read as more that came, again and again; and line ends where it
-        // ends the file, as `#` would hide the row that is appended after a kill)
+        // ends the file, as `#` would hide the row that is appended after a kill. Of a gzip file that went in at once so little is left that what came can
+        // go over its own front: the rest of it would be damage, which takes a last line without an end with it. Zero bytes are passed over there)
         let tail = form.tail(&more);
         match tail.len() < left {
+            _ if form.codec == Some(Codec::Gzip) && left <= PAGE => more.resize(n + left, 0),
             true => more.extend_from_slice(tail),
             false => more.resize(n + left, b'\n'),
         }
@@ -1601,47 +1613,68 @@ pub(crate) mod tests {
     #[cfg(feature = "cli")]
     fn a_killed_pop_keeps_the_job_whose_line_end_is_still_to_come() {
         // A program that writes the line end first (`printf '\njob' >> list`) leaves its newest job without one. That job was not in the first copy, and a kill
-        // while the new content went over the old one lost it.
+        // while the new content went over the old one lost it; in a compressed list it was there, but without an end, and zero bytes behind it.
         let jobs: Vec<String> = (0..2000).map(|i| format!("j{i}")).collect();
-        for (step, comes) in [("sized", 2), ("looked", 1)] {
-            let dir = tempfile::tempdir().unwrap();
-            let p = dir.path().join("jobs.tsv");
-            std::fs::write(&p, jobs.join("\n")).unwrap();
-            let (file, mut came) = (p.clone(), 0);
-            crate::write::another_program(move |at| {
-                if at == step && came < comes {
-                    came += 1;
-                    appends(&file, format!("\nlate{came}").as_bytes());
+        for name in names("jobs.tsv") {
+            let plain = name == "jobs.tsv";
+            let first = if plain { ("sized", 2) } else { ("held", 1) };
+            for (step, comes, jobs) in [
+                (first.0, first.1, &jobs[..]),
+                ("looked", 1, &jobs),
+                ("places", 1, &jobs),
+                ("cuts", 2, &jobs),
+                ("cuts", 2, &jobs[..300]),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let p = dir.path().join(&name);
+                // (the last two of them came so too, each in a member of its own: 26 bytes are left of the small .gz list then, and one that comes has 27)
+                let (old, two) = jobs.split_at(jobs.len() - 2);
+                let mut begun = held(&name, &old.join("\n"), false);
+                for job in two {
+                    begun.extend(held(&name, &format!("\n{job}"), false));
                 }
-            });
-            let made = recorded(|| {
-                let mut keys = |_| Ok(vec!["j0".to_string()]);
-                let none = &mut false;
-                let done =
-                    crate::maint::take_out(&p, &Options::default(), none, &mut keys, &|_| ());
-                done.unwrap();
-            });
-            crate::write::another_program(|_| ());
-            // (they are in the file before the `pop` writes anything of its own there)
-            let theirs = |one: &Made| matches!(one, Made::Wrote(_, b) if b.len() == 6 && b.starts_with(b"\nlate"));
-            let from = made.iter().rposition(theirs).unwrap() + 1;
-            let mut state = jobs.join("\n").into_bytes();
-            for one in &made[..from] {
-                if let Made::Wrote(_, bytes) = one {
-                    state = after(&state, one, bytes.len());
+                std::fs::write(&p, &begun).unwrap();
+                let late = (1..=comes).map(|i| held(&name, &format!("\nlater{i}"), false));
+                let late: Vec<Vec<u8>> = late.collect();
+                let (file, mut come) = (p.clone(), late.clone().into_iter());
+                crate::write::another_program(move |at| {
+                    if at == step {
+                        come.next().into_iter().for_each(|row| appends(&file, &row));
+                    }
+                });
+                let made = recorded(|| {
+                    let mut keys = |_| Ok(vec!["j0".to_string()]);
+                    let none = &mut false;
+                    let done =
+                        crate::maint::take_out(&p, &Options::default(), none, &mut keys, &|_| ());
+                    done.unwrap();
+                });
+                crate::write::another_program(|_| ());
+                // (from where the last of them came; the cut writes it once more, further up)
+                let last = |one: &Made| matches!(one, Made::Wrote(_, b) if late.last() == Some(b));
+                let from = made.iter().position(last).unwrap() + 1;
+                let mut state = begun;
+                for one in &made[..from] {
+                    if let Made::Wrote(_, bytes) = one {
+                        state = after(&state, one, bytes.len());
+                    }
                 }
+                let late = (1..=comes).map(|i| format!("later{i}"));
+                let all = jobs[1..].iter().cloned().chain(late);
+                let all: std::collections::BTreeSet<String> = all.collect();
+                let (r, mut n) = (dir.path().join(format!("r{name}")), 0);
+                kills(&state, &made[from..], &mut |state| {
+                    let mut got: std::collections::BTreeSet<String> =
+                        read(&r, &r, &state).into_keys().collect();
+                    got.remove("j0");
+                    // (a kill can leave one job too many in a compressed list: `later1j1`)
+                    assert!(
+                        got == all || !plain && all.is_subset(&got),
+                        "{name}: {step}: kill {n}"
+                    );
+                    n += 1;
+                });
             }
-            let late = (1..=comes).map(|i| format!("late{i}"));
-            let all: Vec<String> = jobs[1..].iter().cloned().chain(late).collect();
-            let all: std::collections::BTreeSet<String> = all.into_iter().collect();
-            let (r, mut n) = (dir.path().join("r.tsv"), 0);
-            kills(&state, &made[from..], &mut |state| {
-                let mut got: std::collections::BTreeSet<String> =
-                    read(&r, &r, &state).into_keys().collect();
-                got.remove("j0");
-                assert!(got == all, "{step}: kill {n}");
-                n += 1;
-            });
         }
     }
 
@@ -1677,6 +1710,39 @@ pub(crate) mod tests {
                 read(&r, &r, &state).into_keys().collect();
             got.remove("j0");
             assert!(got == all, "kill {n}");
+            n += 1;
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn a_killed_pop_keeps_the_whole_jobs_where_the_unfinished_one_has_no_room() {
+        // Both come between the look behind what was read and the place of the copy. The last has no end yet, and is too long for the place: the one before it is in the copy all the same.
+        let jobs: Vec<String> = (0..2000).map(|i| format!("j{i}")).collect();
+        let begun = jobs.join("\n") + "\n";
+        let (a, b) = ("a".repeat(5000), "b".repeat(9000));
+        let both = format!("{a}\n{b}");
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("jobs.tsv");
+        std::fs::write(&p, &begun).unwrap();
+        let (file, two) = (p.clone(), both.clone());
+        crate::write::another_program(move |at| {
+            if at == "looked" {
+                appends(&file, two.as_bytes());
+            }
+        });
+        let made = recorded(|| {
+            let mut keys = |_| Ok(vec!["j0".to_string()]);
+            crate::maint::take_out(&p, &Options::default(), &mut false, &mut keys, &|_| ())
+                .unwrap();
+        });
+        crate::write::another_program(|_| ());
+        let theirs = |one: &Made| matches!(one, Made::Wrote(_, w) if w.len() == both.len());
+        let from = made.iter().position(theirs).unwrap() + 1;
+        let state = begun + &both;
+        let (r, mut n) = (dir.path().join("r.tsv"), 0);
+        kills(state.as_bytes(), &made[from..], &mut |state| {
+            assert!(read(&r, &r, &state).contains_key(&a), "kill {n}");
             n += 1;
         });
     }

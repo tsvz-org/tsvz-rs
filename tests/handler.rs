@@ -1724,7 +1724,7 @@ fn a_rewrite_whose_write_fails_leaves_the_file_as_it_was() {
     for (begun, bad, errno, damaged) in [
         (&twice[..], 1, libc::ENOSPC, true),
         (&twice, 1, libc::EIO, false),
-        (&twice, 9, libc::EIO, true),
+        (&twice, 8, libc::EIO, true),
         (small, 1, libc::EIO, true),
     ] {
         let vars = [("SHIM_BAD", bad), ("SHIM_ERRNO", errno), ("SHIM_MORE", 1)];
