@@ -411,7 +411,7 @@ impl Engine {
         let runner = batcher.clone();
         // (It takes no signal: `serve` blocks them only once the store is read, for the threads it starts then.)
         let writer = std::thread::Builder::new().name("tsvz-writer".into());
-        let thread = maint::uninterrupted(|| writer.spawn(move || runner.run()))
+        let thread = maint::uninterrupted(|_| writer.spawn(move || runner.run()))
             .map_err(|e| Error::io(path, e))?;
         Ok(Engine {
             path: path.to_path_buf(),

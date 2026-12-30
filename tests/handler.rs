@@ -3163,14 +3163,14 @@ fn signals_stop_the_handler_cleanly() {
 }
 
 /// Ctrl-C while a `popitem` takes its job out of a list, at one of its syncs: that job is out of the list, and only the message says which it was. Not where it is
-/// put back, nor where the program does not end by it.
+/// put back, nor where the program does not end by it: one that ignores the signal, or was begun with it held back.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn a_pop_that_is_interrupted_names_its_job_where_that_is_out_of_the_list() {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     let tools = tempfile::tempdir().unwrap();
     let jobs: String = (0..1500).map(|i| format!("job{i}\n")).collect();
-    let run = |args: &[&str], at: usize, fails: bool, ignored: bool| {
+    let run = |args: &[&str], at: usize, fails: bool, ignored: bool, held: bool| {
         let source = format!(
             "#include <errno.h>\n#include <signal.h>\n#include <unistd.h>\nint fsync(int fd) {{ static int n; if (++n != {at}) return 0; kill(getpid(), SIGINT); errno = EIO; return {}; }}\n",
             -i32::from(fails)
@@ -3192,6 +3192,18 @@ fn a_pop_that_is_interrupted_names_its_job_where_that_is_out_of_the_list() {
                 })
             };
         }
+        if held {
+            // SAFETY: these calls may be made between fork and exec.
+            unsafe {
+                pop.pre_exec(|| {
+                    let mut set: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut set);
+                    libc::sigaddset(&mut set, libc::SIGINT);
+                    libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                    Ok(())
+                })
+            };
+        }
         let out = pop.output().unwrap();
         let there = fs::read_to_string(&list).unwrap().contains("job0\n");
         (out.status, text(&out.stdout), text(&out.stderr), there)
@@ -3199,17 +3211,20 @@ fn a_pop_that_is_interrupted_names_its_job_where_that_is_out_of_the_list() {
     let first = &["popitem", "jobs.tsv", "first"][..];
     let said = "tsvz: jobs.tsv: interrupted (job0 was not given, but can be out of the file)\n";
     for at in 1..4 {
-        let (status, out, err, there) = run(first, at, false, false);
+        let (status, out, err, there) = run(first, at, false, false, false);
         assert_eq!(status.signal(), Some(libc::SIGINT), "{at}: {err}");
         assert_eq!((&*out, &*err, there), ("", said, false), "{at}");
-        let (status, out, err, there) = run(first, at, false, true);
+        let (status, out, err, there) = run(first, at, false, true, false);
+        assert_eq!((status.code(), &*out), (Some(0), "job0\n"), "{at}: {err}");
+        assert_eq!((&*err, there), ("", false), "{at}");
+        let (status, out, err, there) = run(first, at, false, false, true);
         assert_eq!((status.code(), &*out), (Some(0), "job0\n"), "{at}: {err}");
         assert_eq!((&*err, there), ("", false), "{at}");
     }
-    let (status, out, err, there) = run(first, 1, true, false);
+    let (status, out, err, there) = run(first, 1, true, false, false);
     assert_eq!(status.signal(), Some(libc::SIGINT), "{err}");
     assert_eq!((&*out, &*err, there), ("", "", true));
-    let (_, out, err, there) = run(&["delete", "jobs.tsv", "job0"], 1, false, false);
+    let (_, out, err, there) = run(&["delete", "jobs.tsv", "job0"], 1, false, false, false);
     assert_eq!((&*out, &*err, there), ("", "", false));
 }
 

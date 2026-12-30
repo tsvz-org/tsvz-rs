@@ -1524,7 +1524,11 @@ fn a_compressed_job_list_keeps_the_block_that_a_program_is_just_writing() {
             // (by `cp`: a child that another test starts just then holds what this process has open)
             let put = |begun: &[u8]| {
                 fs::write(dir.join("half"), begun).unwrap();
-                let cp = Command::new("cp").current_dir(dir).args(["half", &name]).status().unwrap();
+                let cp = Command::new("cp")
+                    .current_dir(dir)
+                    .args(["half", &name])
+                    .status()
+                    .unwrap();
                 assert!(cp.success());
                 fs::remove_file(dir.join("half")).unwrap();
             };

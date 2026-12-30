@@ -373,7 +373,7 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
         return Ok(None);
     }
     // From here on a Ctrl-C waits until the part is whole again, no longer than its content, with the mode of the rows in it.
-    uninterrupted(|| {
+    uninterrupted(|before| {
         let narrowed = narrow(file, path, how.rows_of)?;
         if old == new.bytes {
             return Ok(Some(false));
@@ -391,7 +391,7 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
         if let (Some(mode), false, Err(_)) = (narrowed, *touched, &written) {
             let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
         }
-        if let (Some(say), true) = (how.ends, (*touched || written.is_ok()) && ending()) {
+        if let (Some(say), true) = (how.ends, (*touched || written.is_ok()) && ending(before)) {
             say();
         }
         written.map(|()| Some(true))
@@ -401,22 +401,25 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
 /// The signals that wait for a rewrite ([`uninterrupted`]).
 const ENDS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
 
-/// Whether one of them waits just now that this program does not ignore (one that it does waits too, while it is held back).
-fn ending() -> bool {
-    // SAFETY: an all-zero set is valid, and both calls only read and write it.
+/// Whether one of them waits just now that ends this program once it is no longer held back: not one that it ignores (that waits too, while it is held back),
+/// nor one that was held back `before`, as by the program that began this one.
+fn ending(before: &libc::sigset_t) -> bool {
+    // SAFETY: an all-zero set is valid, and the calls only read and write it.
     let waits = unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigpending(&mut set);
-        ENDS.map(|signal| libc::sigismember(&set, signal) == 1)
+        ENDS.map(|signal| {
+            libc::sigismember(&set, signal) == 1 && libc::sigismember(before, signal) != 1
+        })
     };
     let heard = |(signal, waits)| waits && lock::on_signal(signal) != libc::SIG_IGN;
     ENDS.into_iter().zip(waits).any(heard)
 }
 
-/// `act`, for whose length Ctrl-C, SIGTERM and SIGHUP wait: one that came ends the program after it. A part that
+/// `act`, for whose length Ctrl-C, SIGTERM and SIGHUP wait: one that came ends the program after it. (`act` is told what was held back before.) A part that
 /// is rewritten is as long as its content by then, its rows in their order. (A handler has them blocked all the time.) A
 /// thread that is started in it never takes one.
-pub(crate) fn uninterrupted<T>(act: impl FnOnce() -> T) -> T {
+pub(crate) fn uninterrupted<T>(act: impl FnOnce(&libc::sigset_t) -> T) -> T {
     // SAFETY: the sets are initialized by sigemptyset and pthread_sigmask before use, and the mask is this
     // thread's own.
     let before = unsafe {
@@ -429,7 +432,7 @@ pub(crate) fn uninterrupted<T>(act: impl FnOnce() -> T) -> T {
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut before);
         before
     };
-    let done = act();
+    let done = act(&before);
     // SAFETY: `before` is the mask that this thread had.
     unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut()) };
     done
