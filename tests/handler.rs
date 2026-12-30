@@ -3171,8 +3171,9 @@ fn a_pop_that_is_interrupted_names_its_job_where_that_is_out_of_the_list() {
     let tools = tempfile::tempdir().unwrap();
     let jobs: String = (0..1500).map(|i| format!("job{i}\n")).collect();
     let run = |args: &[&str], at: usize, fails: bool, ignored: bool, held: bool| {
+        // (the list's own syncs: on btrfs, ZFS and a share a trial for room, in a file beside it, is synced first, and a failure of that is passed over)
         let source = format!(
-            "#include <errno.h>\n#include <signal.h>\n#include <unistd.h>\nint fsync(int fd) {{ static int n; if (++n != {at}) return 0; kill(getpid(), SIGINT); errno = EIO; return {}; }}\n",
+            "#include <errno.h>\n#include <signal.h>\n#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\nint fsync(int fd) {{ static int n; char of[32], name[4096]; snprintf(of, sizeof of, \"/proc/self/fd/%d\", fd); ssize_t len = readlink(of, name, sizeof name - 1); name[len < 0 ? 0 : len] = 0; if (strstr(name, \".tsvz-room-\") || ++n != {at}) return 0; kill(getpid(), SIGINT); errno = EIO; return {}; }}\n",
             -i32::from(fails)
         );
         let so = shim(tools.path(), &source);

@@ -958,7 +958,7 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-30 Who opens a file waits until it is cut
 - Changed: on Linux, on a disk of the host's own, a rewrite cuts the file under a lease (fcntl(2), F_SETLEASE), as TSVZ.py 5.36 does: it is given only while nothing else has the file open, and who opens it waits until it is given
-  back. Where it is refused, the cut waits as beside a program of which no pause is known (2 to 4 ms), and asks again at each look; not for another user's file, of which no lease is had at all. Beside a program that keeps the file open it goes by the shorter of the last two pauses where rows come singly.
+  back. Where it is refused, the cut waits as beside a program of which no pause is known (2 to 4 ms), and asks again at each look; not for another user's file (but by root), of which no lease is had. Beside a program that keeps the file open it goes by the shorter of the last two pauses where rows come singly.
 - Why we had to change: the cut looked for a moment in which the program happened not to write. Beside `gzip -c >>` for each row 7 of 1,200 scrubs lost one on CentOS 7.
 - Original design was wrong because: it never asked whether the program can be kept from writing. And as first built here, a refusal was passed over and the file cut at once, just as the shell that had it open was
   about to write: beside a shell that appends with `>>` one worker with `popitem` lost 70 jobs of 62,400 (0.2.15: 60), beside `gzip -c >>` 10 of 38,400 (29); with 2 to 4 ms none. A wait of 0.1 ms was enough beside `>>`, but
