@@ -329,12 +329,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   that nobody queued. Every other row is in it. On NFS with the server on btrfs, room 1.3, 1.8 and 2.5 times, of 120 `scrub`s 16 left such a line, and
   none lost a row (0.2.14: rows lost or changed by 69 of 120).
   A `delete` or a `pop` in a file of one column, a job list, asks there for room for the content twice, as on btrfs and ZFS: without it the command
-  exits 1 (`No space left on device` or `Disk quota exceeded`) and changes nothing, unless all that changes lies in the file's last 4 KiB, which goes over
+  exits 1 (`No space left on device` or `Disk quota exceeded`) and changes nothing, unless all that changes lies in the file's last block of 4 KiB (its last 1 to 4,096 bytes), which goes over
   the old content without asking. With that room it can still fail half way on a mount with `sync`: the job can be out of the file (the message names
-  it), and a line that nobody wrote can stand in it, with a long run of `#`. On NFS with the server on btrfs, a list of 1 MB, `pop`s that failed so: 25 of
-  60 with room for 2.5 times the list, 13 of 40 with 3 times, 4 of 40 with 4 times. On other mounts none did, at 1.3 to 4 times.
-  bcachefs and a Mac are asked for the room once: bcachefs was not run; on APFS with room for 1.2 to 3 times the store nothing was damaged.
-- The way out: make room (on a mount with `sync` 4 times the list was not always enough), or run `tsvz` on the server itself, where btrfs is asked for
+  it), and a line that nobody wrote can stand in it, with a long run of `#`. On NFS with the server on btrfs, a list of 1 MB, `pop`s that went through,
+  were refused and failed so: none, 35 and 25 of 60 with room for 2.5 times the list; 7, 20 and 13 of 40 with 3 times; 34, 2 and 4 of 40 with 4 times
+  (0.2.14 with 2.5 times: 20 of 20 through). On other mounts none failed so, at 1.3 to 4 times.
+  bcachefs and a Mac, its network mounts too, are asked for the room once: bcachefs and those mounts were not run; on APFS with room for 1.2 to 3 times the
+  store nothing was damaged.
+- The way out: make room (on a mount with `sync` 4 times the list was not always enough), take the last job (`tsvz popitem`, which needs none), or run `tsvz` on the server itself, where btrfs is asked for
   the room twice and no `pop` failed half way (1.3 to 2.5 times). After a failure put back the job that the message names (`tsvz append`), delete a line
   that nobody wrote by hand before the next `pop`, then `scrub`: a `scrub` keeps the line.
 - Why: a client cannot tell which servers write so, and to ask for room twice would refuse what goes through on the others. A made-up line in a job list
@@ -373,7 +375,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: on btrfs, ZFS and bcachefs, on a network mount (NFS, SMB, Lustre, GPFS, BeeGFS, Ceph, AFS, OrangeFS, WekaFS, PanFS, 9p, virtiofs, sshfs,
   GlusterFS) and on a Mac, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column exits 1 on a full disk or over a quota (`No space left on device` or
-  `Disk quota exceeded`) and changes nothing, unless all that changes lies in the file's last 4 KiB (0.2.14 refused a `scrub` there, not the others); on btrfs
+  `Disk quota exceeded`) and changes nothing, unless all that changes lies in the file's last block of 4 KiB (0.2.14 refused a `scrub` there, not the others); on btrfs
   and ZFS also with room for one copy of the new content and not for two, and on a network mount so a `delete` or `pop` in a file of one column
   (the user, 2026-12-29: "Job lists ask twice (Recommended)"). Two copies' room on btrfs and ZFS is not part of the pick: the main session's call
   of 2026-12-28, not the user's words; to undo: "once on btrfs and ZFS too". On NFS the last block, of the mount's write size (often 1 MiB), does not count: a small store is refused
