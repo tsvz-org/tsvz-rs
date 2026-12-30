@@ -3295,7 +3295,10 @@ fn a_write_that_waits_long_for_a_lock_says_so_once_and_goes_on() {
     let done = waits.wait().unwrap();
     let err = heard();
     assert!(done.success(), "{err}");
-    let said = format!("tsvz: {}: waiting for its lock for 5 s now", s.display());
+    let said = format!(
+        "tsvz: {}: waiting for its lock for 5 s now, and still waiting: ",
+        s.display()
+    );
     assert!(err.starts_with(&said) && err.lines().count() == 1, "{err}");
     assert_eq!(fs::read_to_string(&s).unwrap(), "a\t1\nb\t2\n");
 }

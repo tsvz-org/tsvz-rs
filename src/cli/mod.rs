@@ -194,7 +194,7 @@ impl Ctx {
                 part: part.clone(),
                 offset: None,
                 message: format!(
-                    "waiting for its lock for {seconds} s now, and going on: another program holds it, or on NFS the server's lock service does not answer"
+                    "waiting for its lock for {seconds} s now, and still waiting: another program holds it, or on NFS the server's lock service does not answer"
                 ),
             });
         };
