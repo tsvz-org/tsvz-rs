@@ -767,7 +767,7 @@ const LONG: (Duration, u32) = (Duration::from_millis(1), 500);
 
 /// How long the cut looks for one of these: others wait for it. (Beside five rows a second on an NFS mount it took 0.5 s at the most; a program that never
 /// pauses can take all of it.)
-const LONGEST: Duration = Duration::from_secs(1);
+pub(crate) const LONGEST: Duration = Duration::from_secs(1);
 
 /// How long a program that appends to a file on a network mount has to be still once for a rewrite to begin. What is moved up is
 /// synced by the server before the last look, 5 to 10 ms on the disk of a virtual machine, and up to half of the pause has gone by then ([`cut`]).

@@ -7,6 +7,7 @@ use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::escape;
 use crate::inplace::{self, Beside, Form, New};
@@ -2013,21 +2014,46 @@ fn kept_changing(store: &Path) -> Error {
 
 /// How far the loose file `file`, a job list, goes for a `pop` or a `delete`, which holds it locked: what a program that takes no lock is writing at its
 /// end just now is no part of it yet. In a compressed one that is the member that is not all there, which goes on where it is, behind what the rewrite
-/// leaves (one that a killed program left looks the same: it stays until another stands behind it); in any other the last line where that
-/// changes within [`HOLD_STILL`]. (One that is still is a line that nobody ended.) So a `pop` ends beside a program that goes on appending, whatever it writes.
+/// leaves, and a text that ends within a line is waited for, as the rest of that line can come in the next member (bgzip, pbzip2 and pzstd end one
+/// anywhere): until it stands still for [`HOLD_STILL`], [`LONGEST`](inplace::LONGEST) at most, then None. Where nobody else has the file open the program
+/// is gone, and all that is there counts, a block that is not all there as damage. (One that a killed program left looks the same where that cannot be
+/// told: it stays until another stands behind it.) In a plain one it is the last line where that changes within [`HOLD_STILL`]. (One that is still is a line
+/// that nobody ended.) So a `pop` ends beside a program that goes on appending, whatever it writes.
 #[cfg(feature = "cli")]
-fn list_end(file: &File, codec: Option<Codec>) -> io::Result<u64> {
+fn list_end(file: &File, codec: Option<Codec>) -> io::Result<Option<u64>> {
     if let Some(codec) = codec {
-        return codec::whole_members(codec, file);
+        let size = || file.metadata().map(|now| now.len());
+        let start = Instant::now();
+        loop {
+            let was = size()?; // (before the read: nothing has come since where it is the same after the wait)
+            let (end, within) = codec::whole_members(codec, file)?;
+            if (end < was || within) && parts::local(file) {
+                // (the lease holds who opens the file while its end is asked for)
+                if let Some(_alone) = lock::alone(file) {
+                    return size().map(Some);
+                }
+            }
+            if !within {
+                return Ok(Some(end));
+            }
+            std::thread::sleep(HOLD_STILL);
+            crate::write::meanwhile("held");
+            if size()? == was {
+                return Ok(Some(end));
+            }
+            if start.elapsed() > inplace::LONGEST {
+                return Ok(None);
+            }
+        }
     }
     let first = last_line(file)?;
     if first.1 == Some(first.0) {
-        return Ok(first.0);
+        return Ok(Some(first.0));
     }
     std::thread::sleep(HOLD_STILL);
     let (now, line) = last_line(file)?;
     // (None: another program cuts it, which the rewrite finds)
-    Ok(line.filter(|_| now != first.0).unwrap_or(now))
+    Ok(Some(line.filter(|_| now != first.0).unwrap_or(now)))
 }
 
 /// Rewrite a loose file of one column without the lines of some keys (its `delete`, `pop` and
@@ -2053,7 +2079,9 @@ pub(crate) fn take_out(
             file => file?,
         };
         let held = lock_to_read(&file, store)?;
-        let end = list_end(&file, codec).map_err(|e| Error::io(store, e))?;
+        let Some(end) = list_end(&file, codec).map_err(|e| Error::io(store, e))? else {
+            return Err(kept_changing(store));
+        };
         let names = keys(end)?;
         let first = names.first().cloned().unwrap_or_default();
         let names = names.into_iter().collect();
@@ -3580,6 +3608,53 @@ mod tests {
             run("job1\njo", &[], "b2\n", "job1"),
             (vec![7, 10], "job2\n".into())
         );
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn a_compressed_job_list_goes_no_further_than_a_lines_end_while_more_comes() {
+        // bgzip, pbzip2 and pzstd end a member anywhere, within a line too: a `popitem` that came between two of them gave the front of a job for a job.
+        let member = |text: &str| codec::encode_member(Codec::Gzip, text.as_bytes()).unwrap();
+        let comes = |p: &Path, bytes: &[u8]| {
+            use std::io::Write;
+            let mut file = OpenOptions::new().append(true).open(p).unwrap();
+            file.write_all(bytes).unwrap();
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("jobs.tsv.gz");
+        let end = || list_end(&File::open(&p).unwrap(), Some(Codec::Gzip)).unwrap();
+        let len = || fs::metadata(&p).unwrap().len();
+        // (in a unit test no lease is asked for, as on a share: a line that nobody ends counts as it is, as of `printf 'a\nb' | gzip > list.gz`)
+        let begun = member("job0\njob");
+        fs::write(&p, &begun).unwrap();
+        assert_eq!(end(), Some(len()));
+        // The rest of the line comes while it is waited for.
+        let (file, mut rest) = (p.clone(), Some(member("2\n")));
+        crate::write::another_program(move |at| {
+            if at == "held" {
+                rest.take().into_iter().for_each(|rest| comes(&file, &rest));
+            }
+        });
+        let got = end();
+        crate::write::another_program(|_| ());
+        assert!(len() > begun.len() as u64);
+        assert_eq!(got, Some(len()));
+        // A program that goes on within the line is waited for 1 s, and then nothing is taken.
+        fs::write(&p, &begun).unwrap();
+        let (file, more) = (p.clone(), member("x"));
+        crate::write::another_program(move |at| {
+            if at == "held" {
+                comes(&file, &more);
+            }
+        });
+        let start = Instant::now();
+        let mut keys = |_| Ok(vec!["job0".to_string()]);
+        let done = take_out(&p, &opts(), &mut false, &mut keys, &|_| ());
+        crate::write::another_program(|_| ());
+        let err = done.unwrap_err().to_string();
+        assert!(err.contains("kept changing"), "{err}");
+        assert!(start.elapsed() >= inplace::LONGEST);
+        assert!(fs::read(&p).unwrap().starts_with(&begun));
     }
 
     #[test]

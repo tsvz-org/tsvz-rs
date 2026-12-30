@@ -1477,13 +1477,14 @@ fn a_compressed_job_list_keeps_the_block_that_a_program_is_just_writing() {
             let (dir, p) = (d.path(), d.path().join(&name));
             let command = [&args[..1], &[&name], &args[1..]].concat();
             fs::write(&p, [&first, half].concat()).unwrap();
+            // (a `gzip -c >>` has the list open as long as it writes)
+            let mut file = appends(&p);
             let (code, out, err) = records(dir, &command);
             assert_eq!((code, out.as_str()), (0, given), "{what}: {err}");
             assert!(fs::read(&p).unwrap().ends_with(half), "{what}");
-            // (one that a killed program left looks the same)
             assert_eq!(records(dir, &["verify", &name]).0, 1, "{what}");
-            let mut file = fs::OpenOptions::new().append(true).open(&p).unwrap();
             file.write_all(rest).unwrap();
+            drop(file);
             let (code, keys, err) = records(dir, &["keys", &name]);
             assert!(keys == left.to_string() + &late, "{what}: {keys}");
             assert_eq!((code, err.as_str()), (0, ""), "{what}");
@@ -1491,6 +1492,7 @@ fn a_compressed_job_list_keeps_the_block_that_a_program_is_just_writing() {
             // Nothing else in the list yet: no job is there.
             for begun in [half.to_vec(), [&member("#h\n"), half].concat()] {
                 fs::write(&p, &begun).unwrap();
+                let _writes = appends(&p);
                 let (code, out, err) = records(dir, &command);
                 let none = if args[0] == "delete" { 0 } else { 3 };
                 assert_eq!((code, out.as_str()), (none, ""), "{what}: {err}");
@@ -1501,6 +1503,34 @@ fn a_compressed_job_list_keeps_the_block_that_a_program_is_just_writing() {
             assert_eq!(records(dir, &["popitem", &name]).1, "job9\n", "{what}");
             assert_eq!(records(dir, &["verify", &name]).0, 0, "{what}");
             assert_eq!(fs::read_dir(dir).unwrap().count(), 2, "{what}");
+            // So it is at the end, where nobody has the file open: a list of that block alone answered 3 for ever, though `keys` said its jobs.
+            // (by `cp`: a child that another test starts just then holds what this process has open)
+            let put = |begun: &[u8]| {
+                fs::write(dir.join("half"), begun).unwrap();
+                let cp = Command::new("cp").current_dir(dir).args(["half", &name]).status().unwrap();
+                assert!(cp.success());
+                fs::remove_file(dir.join("half")).unwrap();
+            };
+            for begun in [half.to_vec(), [&first, half].concat()] {
+                put(&begun);
+                soon(leases(&p), &what, || {
+                    put(&begun);
+                    let jobs = records(dir, &["keys", &name]).1;
+                    let (code, out, _) = records(dir, &["popitem", &name]);
+                    let left = records(dir, &["keys", &name]).1;
+                    let none = jobs.is_empty(); // (no line of it can be read: nothing is written)
+                    let verified = records(dir, &["verify", &name]).0 == i32::from(none);
+                    verified && code == if none { 3 } else { 0 } && left + &out == jobs
+                });
+            }
+            // As `keys` does, `delete` sees the jobs of such a block: it answered 0 and left them.
+            if codec == Codec::Gzip {
+                soon(leases(&p), &what, || {
+                    put(&[&first, half].concat());
+                    records(dir, &["delete", &name, "late0"]).0 == 0
+                        && records(dir, &["has", &name, "late0"]).0 == 3
+                });
+            }
         }
     }
 }

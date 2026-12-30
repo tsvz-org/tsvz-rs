@@ -481,19 +481,22 @@ pub(crate) fn read_items<S: Source + ?Sized>(
 }
 
 /// Where the last whole member of the compressed file `src` ends, but for damage in front of it: where the member begins that a program is writing just now
-/// (one that a killed one left looks the same), or where `src` ends.
+/// (one that a killed one left looks the same), or where `src` ends. And whether the text of the whole members ends within a line.
 #[cfg(feature = "cli")]
-pub(crate) fn whole_members<S: Source + ?Sized>(codec: Codec, src: &S) -> io::Result<u64> {
-    let mut begun = None;
+pub(crate) fn whole_members<S: Source + ?Sized>(codec: Codec, src: &S) -> io::Result<(u64, bool)> {
+    let (mut begun, mut within) = (None, false);
     let end = read_items(codec, src, &mut |item| {
         match item {
-            Item::Data(_) => begun = None,
+            Item::Data(text) => {
+                begun = None;
+                within = text.last().map_or(within, |&b| b != b'\n');
+            }
             Item::CutShort { offset, .. } => _ = begun.get_or_insert(offset as u64),
             Item::Corrupt { .. } | Item::Break => {}
         }
         true
     })?;
-    Ok(begun.unwrap_or(end))
+    Ok((begun.unwrap_or(end), within))
 }
 
 /// The first position from `pos` that holds no zero byte.
