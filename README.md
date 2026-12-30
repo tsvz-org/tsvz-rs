@@ -157,7 +157,8 @@ after upgrading. Install with `cargo install --locked tsvz`: on Rust 1.85 to 1.8
   may be one that has no number there (`ls -n` shows 65534), and the group may do something else with the part than all others (0640, 0660). Scrub outside it.
 - In the instant of a cut a program that opens the store without waiting (`tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run
   it again.
-- Several workers beside bash's `printf "\nJOB" >>`, which writes the line end and the job apart, can join two jobs on one line, a job that nobody queued.
+- Beside bash's `printf "\nJOB" >>`, which writes the line end and the job apart and so leaves the last line open, each `pop`, `popitem` or `delete` waits
+  10 ms (one worker takes about 80 jobs a second), and several workers can join two jobs on one line, a job that nobody queued.
 - Half a line that a killed program left in a store stays through a `scrub` or `clear` where something else has the store open, or where that cannot be told (a
   share, a Mac, another user's file): reads warn of it, and the row that the next `>>` appends is joined to it and lost. A `tsvz set` or `append` cuts it off
   first, as before.
