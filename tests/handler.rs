@@ -1828,11 +1828,18 @@ fn room_for_the_content_is_asked_a_second_time_on_btrfs_and_zfs_and_for_a_job_li
             "{args:?} {kind} {under} {var:?} {limit}: {}",
             text(&out.stderr)
         );
-        assert!(!what.contains("was not given"), "{what}");
+        assert!(!what.contains("can be out of"), "{what}");
         let left = fs::read_to_string(&file).unwrap();
         assert!(out.status.success() || left == files[0].1, "{what}");
-        // (a job that was not taken out is not handed out, and the message says why)
+        // (a job that was not taken out is not handed out, and the message says why, how much room it takes, and where the job is)
         let why = ["No space left on device", "Disk quota exceeded"];
+        let refused = why.iter().any(|why| what.contains(why));
+        assert_eq!(refused, what.contains(" kB of free room"), "{what}");
+        let kept = " was not given, and is in the file)";
+        assert!(
+            !refused || !args[0].starts_with("pop") || what.contains(kept),
+            "{what}"
+        );
         assert!(
             out.status.success()
                 || limit < libc::RLIM_INFINITY
@@ -2023,7 +2030,7 @@ fn without_room_nothing_is_written_over_where_the_old_bytes_may_not_go_back() {
         }
         let out = run.output().unwrap();
         let what = format!("{args:?} {kind} {under} {full} {sh}: {}", text(&out.stderr));
-        assert!(!what.contains("was not given"), "{what}");
+        assert!(!what.contains("can be out of"), "{what}");
         let same = fs::read_to_string(&file).unwrap() == *begun;
         assert_eq!(out.status.code(), Some(i32::from(same)), "{what}");
         !same

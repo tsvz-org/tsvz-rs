@@ -463,10 +463,10 @@ pub(crate) fn over(
         if let Err(e) = &cuts {
             *touched = !now.back(file, form);
             // (past a limit on the file's size the disk can have room)
-            let limited = e.raw_os_error() == Some(libc::EFBIG);
+            let limited = e.kind() == io::ErrorKind::FileTooLarge;
             let fits = || {
                 parts::overwrites(file)
-                    || limited && room(file, path, 0, &[&new.bytes], &[], false).is_ok()
+                    || limited && room(file, path, 0, &[&new.bytes], &[]).is_ok()
             };
             // (what stands there has the rows that came since the read, as the new content has)
             if !whole && alone && !*touched && no_room(e) && fits() {
@@ -552,14 +552,10 @@ fn twice(
     let longer = new.bytes.get(now.end as usize..).unwrap_or_default();
     let longer = &longer[..longer.len().min(before)];
     let blank = vec![form.blank(); before - longer.len() + SLACK];
-    room(
-        file,
-        path,
-        now.end,
-        &[&first.bytes, longer, &blank],
-        &new.bytes[now.at as usize..],
-        new.list,
-    )?;
+    // What goes over the old content can take new room too: a job list on a share asks for that as well.
+    let twice = parts::asks_twice(file) || new.list && parts::served(file);
+    let again = if twice { &new.bytes[at..] } else { &[] };
+    room(file, path, now.end, &[&first.bytes, longer, &blank], again)?;
     meanwhile("tried");
     if open && form.codec.is_none() {
         // The last line has no end. It gets one, and that is synced, before the copy is there: where a power cut takes this page
@@ -1090,24 +1086,22 @@ fn synced(file: &File) -> io::Result<()> {
 /// An error where there is no room for `data` behind `end` in `file`, which is at `path`: a write finds that out only once it has taken all
 /// there is. What other programs write there just then fails, and one past a limit on the file's size can end this one. The file system's own
 /// figure says it; where that has room and a write that fails may not be undone (not [`parts::overwrites`]), a [`trial`] too, for what no figure
-/// shows. (The figure first: a trial that has to fail takes the last room there is from the others.) A write over what the file holds can
-/// take new room too: where [`parts::asks_twice`], and for a `list` where a server keeps the file ([`parts::served`]), `again`, what goes over it,
-/// is asked for as well.
-fn room(
-    file: &File,
-    path: &Path,
-    end: u64,
-    data: &[&[u8]],
-    again: &[u8],
-    list: bool,
-) -> io::Result<()> {
+/// shows. (The figure first: a trial that has to fail takes the last room there is from the others.) `again`: what goes over the old content, where
+/// that takes new room too. The error says how much is asked for, as `df` can show enough for the content once.
+fn room(file: &File, path: &Path, end: u64, data: &[&[u8]], again: &[u8]) -> io::Result<()> {
     let len: u64 = data.iter().map(|d| d.len() as u64).sum();
     if end + len > limit() {
         return Err(io::Error::from_raw_os_error(libc::EFBIG));
     }
-    let twice = parts::asks_twice(file) || list && parts::served(file);
-    let again = if twice { again } else { &[] };
-    figure(file, len + again.len() as u64)?;
+    let full = |e: io::Error| {
+        // (a block more than that has to be free: [`surely_free`])
+        #[allow(clippy::unnecessary_cast)] // (narrower on some systems)
+        let block = statvfs(file).map_or(0, |fs| fs.f_frsize as u64);
+        let most = (len + again.len() as u64 + block).div_ceil(1000);
+        let why = format!("{e}: nothing was changed; it takes {most} kB of free room");
+        io::Error::new(e.kind(), why)
+    };
+    figure(file, len + again.len() as u64).map_err(full)?;
     if parts::overwrites(file) {
         return Ok(());
     }
@@ -1115,7 +1109,9 @@ fn room(
     let most = usize::try_from(limit() - len).unwrap_or(usize::MAX);
     let again = &again[..again.len().min(most)];
     // (None: no more is known than the figure says)
-    trial(file, path, &[data, &[again]].concat()).unwrap_or(Ok(()))
+    trial(file, path, &[data, &[again]].concat())
+        .unwrap_or(Ok(()))
+        .map_err(full)
 }
 
 /// What the file system of `file` says of itself (`fstatvfs`), where it answers.
@@ -1201,10 +1197,8 @@ fn limit() -> u64 {
 
 /// Whether `e` says that there is no room for a second copy.
 fn no_room(e: &io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        Some(libc::EFBIG | libc::ENOSPC | libc::EDQUOT)
-    )
+    use io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull};
+    matches!(e.kind(), FileTooLarge | StorageFull | QuotaExceeded)
 }
 
 #[cfg(test)]

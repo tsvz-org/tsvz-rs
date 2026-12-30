@@ -202,8 +202,13 @@ fn settle(
         };
         let taken = maint::take_out(&ctx.store, &options, &mut touched, &mut keys, &ends);
         let taken = taken.map_err(|e| match (e, to_take_out(&done).first()) {
-            (Error::Io { path, source }, Some(key)) if touched => {
-                let why = format!("{source} ({})", not_given(key, "but can be out of"));
+            (Error::Io { path, source }, Some(key)) => {
+                let now = if touched {
+                    "but can be out of"
+                } else {
+                    "and is in"
+                };
+                let why = format!("{source} ({})", not_given(key, now));
                 Error::io(&path, std::io::Error::new(source.kind(), why))
             }
             (e, _) => e,

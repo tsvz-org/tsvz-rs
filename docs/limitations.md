@@ -365,7 +365,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A `pop` from a file of one column whose rewrite fails can have taken its row
 - Kind: known limitation
 - What the operator sees: exit 1, and the error names the row (`job1 was not given, but can be out of the file`), where the old content could not be put
-  back, or the last step (the cut, its sync) failed. Any other error leaves the row in the file. TSVZ.py since 5.33 names it too.
+  back, or the last step (the cut, its sync) failed. Any other error leaves the row in the file, and says so (0.2.16). TSVZ.py since 5.33 names it too.
 - The way out: look for the row; put it back by hand. Keep a queue in two columns: there a `pop` appends one line.
 - Why: the row is out of the file before the disk has said that it is.
 - Revisit when: somebody loses a job so.

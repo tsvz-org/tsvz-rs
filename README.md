@@ -159,6 +159,7 @@ The store format, the handler protocol and the library's documented API are as b
   (beside a loop without a pause 94 of 95 `popitem`s). A last line without its end is waited for, 10 ms, and is a job where nothing comes meanwhile.
 - **A Ctrl-C (or SIGTERM, SIGHUP) while a `pop` or `popitem` takes its job out of a list of one column names the job:** `interrupted (job7 was not given, but can be out of the file)`. Put it back with `tsvz append` where the list no longer has it. It was gone
   without a word. Where the program is ended before that the job is in the list, and nothing is said.
+- **A `scrub`, `pop` or `delete` that is refused for want of room says how much it takes,** and that nothing was changed (`df` can show enough for the content once); a `pop` or `popitem` that fails says also where it left its job: `job1 was not given, and is in the file`.
 
 ## Upgrading to 0.2.15 from 0.2.14
 
