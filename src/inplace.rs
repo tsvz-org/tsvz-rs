@@ -607,15 +607,17 @@ fn twice(
         }
         synced(file)?;
     }
-    // Rows that have come by now are in the copy too. (Of a line whose end is still to come no piece goes into it: that could be a key that is there.)
+    // Rows that have come by now are in the copy too. (Of a line whose end is still to come no piece goes into it: that could be a key that is there. But in a job
+    // list it does, and gets an end: there it is most often a whole job, of a program that writes the line end in front, and a kill would lose it.)
     let mut came = behind(file, now.end)?;
     now.end += came.len() as u64;
     now.stays = now.end;
     new.bytes.extend_from_slice(&came);
     came.splice(..0, half);
+    let list = new.list;
     let whole = |came: &[u8]| match form.codec {
-        Some(_) => came.len(),
-        None => memchr::memrchr(b'\n', came).map_or(0, |i| i + 1),
+        None if !list => memchr::memrchr(b'\n', came).map_or(0, |i| i + 1),
+        _ => came.len(),
     };
     let mut late = came.split_off(whole(&came));
     first.add(&came);
@@ -1590,6 +1592,54 @@ pub(crate) mod tests {
                 let text = std::fs::read_to_string(&p).unwrap();
                 assert!(text.ends_with("\nk77\tnew value\n"), "{begun:?} {step}");
             }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn a_killed_pop_keeps_the_job_whose_line_end_is_still_to_come() {
+        // A program that writes the line end first (`printf '\njob' >> list`) leaves its newest job without one. That job was not in the first copy, and a kill
+        // while the new content went over the old one lost it.
+        let jobs: Vec<String> = (0..2000).map(|i| format!("j{i}")).collect();
+        for (step, comes) in [("sized", 2), ("looked", 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("jobs.tsv");
+            std::fs::write(&p, jobs.join("\n")).unwrap();
+            let (file, mut came) = (p.clone(), 0);
+            crate::write::another_program(move |at| {
+                if at == step && came < comes {
+                    came += 1;
+                    appends(&file, format!("\nlate{came}").as_bytes());
+                }
+            });
+            let made = recorded(|| {
+                let mut keys = |_| Ok(vec!["j0".to_string()]);
+                let none = &mut false;
+                let done =
+                    crate::maint::take_out(&p, &Options::default(), none, &mut keys, &|_| ());
+                done.unwrap();
+            });
+            crate::write::another_program(|_| ());
+            // (they are in the file before the `pop` writes anything of its own there)
+            let theirs = |one: &Made| matches!(one, Made::Wrote(_, b) if b.len() == 6 && b.starts_with(b"\nlate"));
+            let from = made.iter().rposition(theirs).unwrap() + 1;
+            let mut state = jobs.join("\n").into_bytes();
+            for one in &made[..from] {
+                if let Made::Wrote(_, bytes) = one {
+                    state = after(&state, one, bytes.len());
+                }
+            }
+            let late = (1..=comes).map(|i| format!("late{i}"));
+            let all: Vec<String> = jobs[1..].iter().cloned().chain(late).collect();
+            let all: std::collections::BTreeSet<String> = all.into_iter().collect();
+            let (r, mut n) = (dir.path().join("r.tsv"), 0);
+            kills(&state, &made[from..], &mut |state| {
+                let mut got: std::collections::BTreeSet<String> =
+                    read(&r, &r, &state).into_keys().collect();
+                got.remove("j0");
+                assert!(got == all, "{step}: kill {n}");
+                n += 1;
+            });
         }
     }
 
