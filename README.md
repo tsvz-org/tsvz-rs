@@ -150,9 +150,9 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 - **Install with `cargo install --locked tsvz`.** On Rust 1.85 to 1.87 it fails without `--locked`: the newest `sha2` needs 1.88.
 - **A `scrub` or `clear` beside a program that appends in blocks no longer breaks the line that the program is within.** Most programs write so where their
   output is no terminal (`prog >> s.tsvz &`). The half line at the end was dropped, and its other half became a line that nobody wrote. It stays now, behind the new
-  content; a loose file is so scrubbed too. (A kill in the middle of the `scrub` can still cost that line.) Worse than before in one case: half a line that a
-  **killed** program left stays through a `scrub` too, so reads go on warning of it, and what the next `>>` appends goes on that line. The next `tsvz set` or
-  `append` cuts it off, as before.
+  content; in a loose file, where it stayed at a `scrub` already, it no longer has other lines removed (`k1`, the beginning of `k12`, deleted `k1`). A kill in the
+  middle of the `scrub` can still cost that line. **Worse than before in one case:** half a line that a killed program left in a store stays too, so reads go on warning
+  of it, and the row that the next `>>` appends is joined to it and lost. A `tsvz set` or `append` cuts it off first, as before.
 - **In a user namespace (a rootless container, say) a `scrub` of a store of several parts can exit 1** and write nothing: where the owner or the group of a part
   may be one that has no number there (`ls -n` shows 65534), and the group may do something else with the part than all others (0640, 0660). Scrub outside it.
 
