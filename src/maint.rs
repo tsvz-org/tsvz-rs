@@ -306,7 +306,7 @@ struct How<'a> {
     held: Option<lock::Guard<'a>>,
     /// What other programs have appended since the read stays, behind the new content: this one leaves a reader in the
     /// state that the old one left it in, as for any row that is appended after a scrub. Else the part is read again. So does a store's last line
-    /// whose end is still to come ([`Form::whole`]).
+    /// whose end is still to come ([`Form::whole`]), unless nobody else has the file open: a program that is gone left it.
     keep: bool,
     /// Nothing is written beside a program on another host that appends to the part and is never still ([`inplace::who_appends`]).
     yields: bool,
@@ -349,10 +349,13 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
     }
     let old = match held_now(path, file, took, new.list)? {
         Some(now) if now.appended.is_empty() || how.keep => {
-            // (and the line that the read ended within, whose end is still to come: it is no row yet)
+            // (and the line that the read ended within, whose end is still to come: it is no row yet. Where nobody else has the file open a program that is
+            // gone left it: it goes)
             let read = &now.bytes[..took.stamp.size as usize];
-            let from = if how.keep {
-                new.form.whole(read)
+            let whole = new.form.whole(read);
+            let left = || parts::local(file) && lock::alone(file).is_some();
+            let from = if how.keep && whole < read.len() && !left() {
+                whole
             } else {
                 read.len()
             };

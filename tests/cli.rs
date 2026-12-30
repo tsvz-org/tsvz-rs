@@ -470,6 +470,32 @@ fn clear_and_scrub_from_the_command_line() {
     assert!(code == 1 && err.contains("damaged-"), "{err}");
 }
 
+/// Half a line at the end of a store is dropped by a `scrub` or `clear` where nobody else has the file open: the program that wrote it is gone, and the
+/// next `>>` would be joined to it. A program that has the file open can be within that line: it stays, and is whole once that program ends it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_half_line_stays_only_while_a_program_has_the_file_open() {
+    use std::io::Write;
+    let appends = |p: &Path| fs::OpenOptions::new().append(true).open(p).unwrap();
+    for op in ["scrub", "clear"] {
+        let d = store("#_version_#\t1\na\t1\nk9\tx");
+        assert_eq!(records(d.path(), &[op, "s.tsvz"]).0, 0);
+        let p = d.path().join("s.tsvz");
+        appends(&p).write_all(b"k1\tva\n").unwrap(); // (as `>>`)
+        let got = records(d.path(), &["get", "s.tsvz", "k1"]);
+        assert_eq!(got, (0, "k1\tva\n".into(), String::new()), "{op}");
+        assert!(!file(d.path(), "s.tsvz").contains("k9"), "{op}");
+
+        let d = store("#_version_#\t1\na\t1\n");
+        let mut writes = appends(&d.path().join("s.tsvz"));
+        writes.write_all(b"k9\tx").unwrap();
+        assert_eq!(records(d.path(), &[op, "s.tsvz"]).0, 0);
+        writes.write_all(b"y\n").unwrap();
+        let got = records(d.path(), &["get", "s.tsvz", "k9"]);
+        assert_eq!(got, (0, "k9\txy\n".into(), String::new()), "{op}");
+    }
+}
+
 #[test]
 fn table_format_on_request() {
     let d = store("alpha\tA\t1\nbeta\tB<sep>x\t2\n");
