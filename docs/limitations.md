@@ -307,8 +307,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   as damaged after a killed `scrub`. A `set` exits 0 then, but no read shows its row, and the next `scrub` drops it; the `.damaged-` copy that this one leaves keeps its bytes,
   but a read of it stops at the same place. 0.2.14 does the same.
 - The way out: `scrub` before anything writes to the store again.
-- Why: under `stop` a read ends at the damage, and what is appended comes behind that.
-- Revisit when: the next version.
+- Why: under `stop` a read ends at the damage, and what is appended comes behind that. A `set` looks at the end of the store alone, which is whole: the damage and the
+  `#_on_corruption_#` line stand before it, and to find them it would have to read the whole store, each time. TSVZ.py does the same.
+- Revisit when: it is decided whether this stays (looked at for 0.2.16).
 - Noted: 2026-12-28.
 
 ### A rewrite on a share whose server writes each block anew can fail after its copy is there
