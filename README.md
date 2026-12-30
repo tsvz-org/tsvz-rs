@@ -8,10 +8,10 @@ implementation, [TSVZ](https://github.com/tsvz-org/TSVZ).
 ## Install
 
 ```bash
-cargo install tsvz
+cargo install --locked tsvz
 ```
 
-or download a binary for Linux (x86_64, aarch64; static) or macOS (arm64, x86_64) from the
+(Rust 1.85 or newer; without `--locked` it can need a newer one), or download a binary for Linux (x86_64, aarch64; static) or macOS (arm64, x86_64) from the
 GitHub releases. TSVZ.py also installs a `tsvz` command; both speak the same specification, so
 whichever comes first on your `PATH` works the same on spec stores.
 
@@ -144,6 +144,10 @@ against TSVZ.py on random stores, with and without its handler. Rust and Python 
 share a store: their file locks exclude each other. Where the specification leaves a choice open,
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
+
+## Upgrading to 0.2.16 from 0.2.15
+
+- **Install with `cargo install --locked tsvz`.** On Rust 1.85 to 1.87 it fails without `--locked`: the newest `sha2` needs 1.88.
 
 ## Upgrading to 0.2.15 from 0.2.14
 
