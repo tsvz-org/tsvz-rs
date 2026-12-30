@@ -866,8 +866,9 @@ fn drawn() -> f64 {
 /// Cut `file` to its first `stop` bytes, and behind them what programs that take no lock have appended behind `from`. What comes between the last look
 /// at the end and the cut is lost. Where a program opens the file for each row, as a shell does for each `>>`, nothing does: the file is cut while nobody
 /// else has it open, and who opens it then waits ([`lock::alone`], asked for at each look; not on a share). To be refused that is news of a program that is about to
-/// write: to cut at once then lost as many rows as without it. Beside one that keeps it open (a logger, `done >> f`; or a shell held up right then) the cut comes in a
-/// pause of that program: once it has been still for a quarter to a half ([`drawn`]) of the shorter of its last two pauses where that is a [`SHORT`] one or
+/// write: to cut at once then lost as many rows as without it. So the cut looks on for a [`SHORT`] while, and not for long: beside several `tsvz` that wait for
+/// the lock, which append nothing, a long wait lost more. Beside a program that keeps the file open (a logger, `done >> f`; or a shell held up right then) the cut
+/// comes in a pause of that program: once it has been still for a quarter to a half ([`drawn`]) of the shorter of its last two pauses where that is a [`SHORT`] one or
 /// more, else of the longest seen, or for long where none is known ([`LONG`]). (The shorter of two: of any two pauses in a row one is between the rows of a
 /// burst, where rows come in bursts. Where they come singly a part of the longest was over just as each next row was due once one pause had been twice as
 /// long as the others. Not the last pause alone: `echo a >> f; echo b >> f` are some 40 µs apart, and right behind the first of them was the worst moment:
@@ -901,8 +902,10 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         }
         let (still, least) = match pause.div_f64(part) {
             _ if alone.is_some() => (Duration::ZERO, 0),
-            // (else something has it open: a shell, most often, that is about to write its row, or a `gzip` that begins)
-            _ if beside == Beside::Nobody && came == 0 && !local => (Duration::ZERO, 0),
+            // (else something has it open: a shell, most often, that is about to write its row and has closed it some 50 µs later, and the lease is had then; or another
+            // `tsvz` that waits for the lock, which appends nothing: longer beside those lost more rows, 25 of 30,460 beside a shell and four workers, where 0.2.15 lost none)
+            _ if beside == Beside::Nobody && came == 0 && local => SHORT,
+            _ if beside == Beside::Nobody && came == 0 => (Duration::ZERO, 0),
             _ if near >= SHORT.0 && !there => (near.div_f64(part).min(long), SHORT.1),
             // (and never longer than where none is known: others wait for the lock)
             some if some >= SHORT.0 => (some.min(long), SHORT.1),
@@ -2066,6 +2069,36 @@ pub(crate) mod tests {
             }));
         }
         DRAWN.with(|d| d.set(None));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_refused_lease_is_asked_for_again_after_a_short_wait() {
+        // Something has the file open, and appends nothing: another `tsvz` that waits for the lock. Waiting as long as where no pause is known lost more rows
+        // beside those, and cost every `pop` beside a `tail -f` 3 ms.
+        parts::LEASES.with(|leases| leases.set(true));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        std::fs::write(&p, "a\t1\n".to_string() + &"\n".repeat(96)).unwrap();
+        if !parts::local(&opened(&p)) {
+            return; // (no lease is asked for)
+        }
+        let _open = File::open(&p).unwrap();
+        let looks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = looks.clone();
+        crate::write::another_program(move |at| count.set(count.get() + usize::from(at == "cuts")));
+        cut(
+            &opened(&p),
+            strict("s.tsvz", "").form,
+            4,
+            100,
+            Beside::Nobody,
+        )
+        .unwrap();
+        crate::write::another_program(|_| ());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\t1\n");
+        // (where no pause is known there are `LONG.1` looks at the least)
+        assert!(looks.get() < LONG.1 as usize, "{}", looks.get());
     }
 
     #[test]
