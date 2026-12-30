@@ -482,9 +482,13 @@ fn leases(p: &Path) -> bool {
         use std::os::fd::AsRawFd;
         let file = fs::OpenOptions::new().read(true).write(true).open(p);
         let fd = file.as_ref().unwrap().as_raw_fd();
-        // SAFETY: this only uses the descriptor, which goes right after it, and the lease with it.
+        // SAFETY: these calls only use the descriptor.
         let given = unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK) } == 0;
-        given || std::io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN)
+        let why = std::io::Error::last_os_error().raw_os_error();
+        // (given back at once: a child that another test starts has this descriptor too until it runs, the lease would stay, and the next open would end all the
+        // tests of this file with SIGIO)
+        unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK) };
+        given || why == Some(libc::EAGAIN)
     }
     #[cfg(not(target_os = "linux"))]
     {

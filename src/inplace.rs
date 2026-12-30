@@ -2264,9 +2264,12 @@ pub(crate) mod tests {
                 _ => "a\t1\n".to_string() + &"\n".repeat(96),
             };
             std::fs::write(&p, &begun).unwrap();
-            // SAFETY: this only uses the descriptor, which goes right after it, and the lease with it.
+            // SAFETY: these calls only use the descriptor. (The lease is given back at once: a child that another test starts holds the descriptor too for a moment,
+            // and the next open would end the tests with SIGIO.)
             let asked = |file: File| unsafe {
-                libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK)
+                let given = libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK);
+                libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK);
+                given
             };
             if !parts::local(&opened(&p)) || asked(opened(&p)) != 0 {
                 return; // (a file system without leases)
