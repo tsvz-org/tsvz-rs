@@ -499,6 +499,32 @@ pub(crate) fn whole_members<S: Source + ?Sized>(codec: Codec, src: &S) -> io::Re
     Ok((begun.unwrap_or(end), within))
 }
 
+/// Whether what stands behind the first `end` bytes of the compressed file `src` begins with a line end, so that the text up to there ends a line: a member of a
+/// program that writes the line end first (`printf "\njob" | gzip -c >>`) does.
+#[cfg(feature = "cli")]
+pub(crate) fn begins_a_line<S: Source + ?Sized>(
+    codec: Codec,
+    src: &S,
+    end: u64,
+) -> io::Result<bool> {
+    struct Behind<'s, S: ?Sized>(&'s S, u64);
+    impl<S: Source + ?Sized> Source for Behind<'_, S> {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+            self.0.read_at(buf, self.1 + offset)
+        }
+    }
+    let mut first = None;
+    read_items(codec, &Behind(src, end), &mut |item| {
+        first = match &item {
+            Item::Data(text) => text.first().copied(),
+            Item::CutShort { out, .. } => out.first().copied(),
+            Item::Corrupt { .. } | Item::Break => return false,
+        };
+        first.is_none() // (an empty member says nothing)
+    })?;
+    Ok(first == Some(b'\n'))
+}
+
 /// The first position from `pos` that holds no zero byte.
 fn past_zeros<S: Source + ?Sized>(src: &S, mut pos: u64, page: &mut [u8]) -> io::Result<u64> {
     loop {

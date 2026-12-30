@@ -2022,10 +2022,10 @@ fn kept_changing(store: &Path) -> Error {
 /// How far the loose file `file`, a job list, goes for a `pop` or a `delete`, which holds it locked: what a program that takes no lock is writing at its
 /// end just now is no part of it yet. In a compressed one that is the member that is not all there, which goes on where it is, behind what the rewrite
 /// leaves, and a text that ends within a line is waited for, as the rest of that line can come in the next member (bgzip, pbzip2 and pzstd end one
-/// anywhere): until it stands still for [`HOLD_STILL`], [`LONGEST`](inplace::LONGEST) at most, then None. Where nobody else has the file open the program
-/// is gone, and all that is there counts, a block that is not all there as damage. (One that a killed program left looks the same where that cannot be
-/// told: it stays until another stands behind it.) In a plain one it is the last line where that changes within [`HOLD_STILL`]. (One that is still is a line
-/// that nobody ended.) So a `pop` ends beside a program that goes on appending, whatever it writes.
+/// anywhere): until it stands still for [`HOLD_STILL`] or what comes begins with a line end, [`LONGEST`](inplace::LONGEST) at most, then None. Where
+/// nobody else has the file open the program is gone, and all that is there counts, a block that is not all there as damage. (One that a killed program
+/// left looks the same where that cannot be told: it stays until another stands behind it.) In a plain one it is the last line where that changes within
+/// [`HOLD_STILL`]. (One that is still is a line that nobody ended.) So a `pop` ends beside a program that goes on appending, whatever it writes.
 #[cfg(feature = "cli")]
 fn list_end(file: &File, codec: Option<Codec>) -> io::Result<Option<u64>> {
     if let Some(codec) = codec {
@@ -2045,7 +2045,8 @@ fn list_end(file: &File, codec: Option<Codec>) -> io::Result<Option<u64>> {
             }
             std::thread::sleep(HOLD_STILL);
             crate::write::meanwhile("held");
-            if size()? == was {
+            // (and where what has come begins with a line end, a line ends at `end`: a program that writes the line end first leaves every text so)
+            if size()? == was || codec::begins_a_line(codec, file, end)? {
                 return Ok(Some(end));
             }
             if start.elapsed() > inplace::LONGEST {
@@ -3646,6 +3647,17 @@ mod tests {
         crate::write::another_program(|_| ());
         assert!(len() > begun.len() as u64);
         assert_eq!(got, Some(len()));
+        // What comes begins with a line end, as of `printf "\njob3" | gzip -c >>`: a line ends where the file was read to.
+        fs::write(&p, &begun).unwrap();
+        let (file, next) = (p.clone(), member("\njob3"));
+        crate::write::another_program(move |at| {
+            if at == "held" {
+                comes(&file, &next);
+            }
+        });
+        let got = end();
+        crate::write::another_program(|_| ());
+        assert_eq!(got, Some(begun.len() as u64));
         // A program that goes on within the line is waited for 1 s, and then nothing is taken.
         fs::write(&p, &begun).unwrap();
         let (file, more) = (p.clone(), member("x"));
