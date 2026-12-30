@@ -504,6 +504,7 @@ pub(crate) fn over(
                 hidden.extend_from_slice(form.tail(&half));
             }
             write_at(file, &hidden, whole as u64)?;
+            synced(file)?; // (else a power cut can leave the cut without it, and old rows in its place)
         }
         cut(file, form, stop as u64, now.end, beside)?;
         // (behind what is left where nothing was cut)
@@ -658,6 +659,11 @@ fn twice(
         .collect();
     drop(copy);
     now.keep(file)?;
+    // (the beginning of a line that came by now has an end since the place stands behind it: a comment stands there until the file is cut)
+    let half = new.bytes.len() - form.whole(&new.bytes);
+    if half > 0 {
+        write_at(file, &vec![b'#'; half], now.stays - half as u64)?;
+    }
     let text = &new.bytes[..form.whole(&new.bytes)];
     if new.head > 0 && stop > PAGE as u64 {
         if same < new.head {
@@ -1531,6 +1537,59 @@ pub(crate) mod tests {
         match crate::name::split_codec(name).1 {
             None => "key5\tnew",
             Some(_) => "key5\tnew\nkey5\tnew",
+        }
+    }
+
+    #[test]
+    fn a_power_cut_at_the_cut_in_front_of_a_long_open_line_brings_back_no_old_row() {
+        // What stands in the place of that line has to be on the disk before the file is cut behind it: else rows of the old content end the file.
+        let text = set_again(60, 350, "", "") + "key5\t" + &"new,".repeat(500);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        let act = || drop(scrub(&p, &Options::default()).unwrap());
+        cut_everywhere(&p, &p, text.as_bytes(), act, "s.tsvz: a long open line");
+    }
+
+    #[test]
+    fn the_beginning_of_a_line_is_no_row_while_the_file_is_cut_and_goes_first() {
+        // The place of the first copy, which comes right behind it, gives it an end: `k77` cut short was a row until the cut, and for good after a kill.
+        let old = set_again(60, 350, "", "");
+        for (begun, came) in [
+            ("", "k77\tnew val"),
+            ("k", "77\tnew val"),
+            ("k77\tn", "ew val"),
+        ] {
+            for step in ["tried", "looked", "places"] {
+                let dir = tempfile::tempdir().unwrap();
+                let p = dir.path().join("s.tsvz");
+                std::fs::write(&p, old.clone() + begun).unwrap();
+                let (file, mut comes) = (p.clone(), true);
+                crate::write::another_program(move |at| {
+                    if at == step && std::mem::take(&mut comes) {
+                        appends(&file, came.as_bytes());
+                    }
+                    if ["written", "cuts", "sure"].contains(&at) {
+                        let store = Store::open(&file, Options::default()).unwrap();
+                        assert!(store.iter().all(|(key, _)| key.starts_with("key")), "{at}");
+                    }
+                });
+                let made = recorded(|| drop(scrub(&p, &Options::default()).unwrap()));
+                crate::write::another_program(|_| ());
+                // (a power cut that takes the comment in its place, and not the cut, leaves old rows there)
+                let cut = made
+                    .iter()
+                    .position(|one| matches!(one, Made::Cut(_)))
+                    .unwrap();
+                let synced = made[..cut]
+                    .iter()
+                    .rposition(|one| *one == Made::Synced)
+                    .unwrap();
+                let since = |one: &Made| matches!(one, Made::Wrote(at, _) if *at > 0);
+                assert!(!made[synced..cut].iter().any(since), "{begun:?} {step}");
+                appends(&p, b"ue\n");
+                let text = std::fs::read_to_string(&p).unwrap();
+                assert!(text.ends_with("\nk77\tnew value\n"), "{begun:?} {step}");
+            }
         }
     }
 

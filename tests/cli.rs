@@ -533,6 +533,23 @@ fn a_half_line_stays_only_while_a_program_has_the_file_open() {
     }
 }
 
+/// Zero bytes at the end of a store, as a crash leaves them, go at a `scrub` or `clear` also where something has the file open: they are no line that
+/// a program is within, and with a row behind them they are damage, at which a store under `stop` ends for every reader.
+#[test]
+fn zero_bytes_at_the_end_go_at_a_scrub_though_the_file_is_open_elsewhere() {
+    for (op, left) in [("scrub", "a\t1\nn\t7\n"), ("clear", "n\t7\n")] {
+        let d = store("#_version_#\t1\n#_on_corruption_#\tstop\na\t0\na\t1\n\0\0\0\0");
+        let p = d.path().join("s.tsvz");
+        let _reads = fs::File::open(&p).unwrap();
+        assert_eq!(records(d.path(), &[op, "s.tsvz"]).0, 0);
+        let mut text = fs::read(&p).unwrap();
+        text.extend(b"n\t7\n"); // (as `>>`)
+        fs::write(&p, text).unwrap();
+        let got = records(d.path(), &["read", "s.tsvz"]);
+        assert_eq!(got, (0, left.into(), String::new()), "{op}");
+    }
+}
+
 #[test]
 fn table_format_on_request() {
     let d = store("alpha\tA\t1\nbeta\tB<sep>x\t2\n");
