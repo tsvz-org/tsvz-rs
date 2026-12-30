@@ -177,16 +177,30 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A `scrub` or `clear` beside a program whose writes no lock holds back can give up, or lose a row
 - Kind: known limitation
-- What the operator sees: nothing holds back a program that takes no lock (`>>`). What it appends while a `scrub` or `clear` reads
-  a store of one part, or while a file is rewritten, stays (not what comes while a `clear` of a loose file reads, below).
-  **What is lost:** a row that comes between the last look at the end of the file and the cut, some 1 to 3 µs on a local disk
+- What the operator sees: what a program that takes no lock (`>>`) appends while a `scrub` or `clear` reads
+  a store of one part, or while a file is rewritten, stays (not what comes while a `clear` of a loose file reads, below). **On Linux, on a disk of the
+  machine's own, one that opens the file for each row, as a shell does for each `>>`, loses next to nothing to the cut either (0.2.16):** the file is cut while
+  nothing else has it open, and who opens it waits until it is. (A shell that a busy machine holds up with the file open can still meet the cut in a pause.)
+  **What is lost,** of a program that keeps the file open (a logger, `done >> store`), or of any where something else has it open (a reader such as `tail -f`, a running `tsvz serve`,
+  a `tsvz` that waits for the lock, as where several workers take jobs from one list), where it is another user's or on a network mount, where a program that embeds the
+  library handles SIGURG itself, and on a Mac: a row that comes between the last look at the end of the file and the cut, some 1 to 3 µs on a local disk
   (without room for a copy: between that look and the write of a longer content), or, where a busy machine stops the
   `scrub` just there for some milliseconds, all that came then. The cut waits for a pause: until no row has come for a quarter to a
-  half of the longest pause seen so far (4 ms at most), or for 2 to 4 ms where no such pause is known. **Where none comes within
-  1 s** (a program without a pause, and also even rows from some 1,000 a second on) a plain store is not cut and no row is lost: the
+  half of the longest pause seen so far, or of the shorter of the last two where rows come singly (0.2.16; 4 ms at most), or for 2 to 4 ms where no such pause is known. **Where none comes within
+  1 s** (a program without a pause, and even rows from some 10,000 a second on) a plain store is not cut and no row is lost: the
   `scrub` exits 0, and the file stays longer, by about its own length, and once more with each `scrub` that is not cut either. What
   is left are lines that begin with `#_rewriting_#`, which every reader passes over. A compressed store has nothing that every reader
   passes over: it is cut all the same, and a row can be lost. Beside such a program others can wait up to 1 s longer for the lock.
+
+  A `pop`, `popitem` or `delete` in a list of one column is cut so too, and leaves what comes meanwhile, whole or not, behind what it writes (0.2.16): a block of `gzip -c >>` that comes
+  in several pieces loses its jobs only where one of them comes in the instant of the cut. Four workers that took jobs from one
+  list beside some 130 `>>` or `gzip -c >>` a second lost 14 of 5,241 jobs (0.2.15: 28 of 4,655), one worker none of 5,018 (25 of 5,233). Of a line that a shell writes in two pieces (bash's `printf "\nJOB"`: the line
+  end first) the first can go alone, and two jobs then stand on one line (proposed, not approved yet). In that instant (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
+  a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. (This sentence too is
+  proposed, not approved yet.)
+
+  0.2.16, on CentOS 7 beside a shell loop that appends without a pause: none of 1,000 `scrub`s lost a row and none left the file longer (0.2.15: 1 of 200, and on a quiet machine others waited 1 s), and beside
+  `gzip -c >>` for each row, some 1,400 a second, none of 1,200 (0.2.15: 7 of 1,200).
 
   Measured on Linux, `scrub`s of a store of 8 KB or 1 MB beside `>>`, on a disk of the machine's own unless said
   (0.2.14 beside as many `scrub`s unless said; "longer": the file was not cut):
@@ -215,7 +229,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   whole. After three tries they exit 1 (`the store kept changing`) and rewrite nothing. A deletion (a key alone)
   that comes while a `clear` of a loose file writes is kept, and reads as a row there.
 - The way out: write with `tsvz set` or `append`, from any host; on such a mount, or with `>>`, stop the writers for the scrub.
-- Why: a rewrite in place cannot hold back an append that takes no lock, and NFS has none that the server puts at the end.
+- Why: a rewrite in place can hold back only who opens the file (by a lease, which Linux gives while nobody else has it open), and NFS has no append that the server puts at the end.
 - Revisit when: somebody's nightly `scrub` fails this way, or loses a row.
 - Approved: chief's decision C1252, 2026-12-24, not the user's words. To undo, the user says: "no entry for it".
   Narrowed in what is lost, widened in what counts as a try: chief's decision C1427, 2026-12-25; to undo: "tsvz-rs Q18 again".
@@ -230,10 +244,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### One long pause can make a `scrub` wait 1 s and leave the file longer
 - Kind: deferred
-- What the operator sees: beside a program that pauses once and then appends without a break, or an even stream on a busy machine, a `scrub` can hold the lock for up to 1 s and leave the file longer; no row of a plain store is lost by it.
+- What the operator sees: beside a program that keeps the file open, pauses once and then appends without a break, a `scrub` can hold the lock for up to 1 s and leave the file longer (4 of 40); no row of a plain store is lost by it.
 - The way out: `tsvz append`, or `scrub` while that program is still.
 - Why: the longest pause seen sets how long the cut waits, and what comes after it may never pause that long again.
-- Revisit when: 0.2.16 looks at the cut from the top.
+- Revisit when: the next version.
 - Noted: 2026-12-29.
 
 ### A `scrub` beside a program that appends in blocks can drop half a line

@@ -953,3 +953,11 @@ entries go last, in the same commit as the change:
   writer is there.
 - What it costs: what a killed writer left at the end of a compressed list stays until a member stands behind it, or a `scrub`. TSVZ.py 5.36 does the same.
 - Lesson: a file that others go on adding to has no end of its own: set one at the first look, before what is still being written, and let every later step go by it.
+
+## 2026-12-30 Who opens a file waits until it is cut
+- Changed: on Linux, on a disk of the host's own, a rewrite cuts the file under a lease (fcntl(2), F_SETLEASE), as TSVZ.py 5.36 does: it is given only while nothing else has the file open, and who opens it waits until it is given
+  back. Where it is refused, the cut waits as beside a program of which no pause is known (2 to 4 ms), and asks again at each look. Beside a program that keeps the file open it goes by the shorter of the last two pauses where rows come singly.
+- Why we had to change: the cut looked for a moment in which the program happened not to write. Beside `gzip -c >>` for each row 7 of 1,200 scrubs lost one on CentOS 7.
+- Original design was wrong because: it never asked whether the program can be kept from writing. And as first built here, a refusal was passed over and the file cut after 0.1 ms, just as the shell that had it open was
+  about to write: beside `gzip -c >>` for each of some 100 jobs a second one worker with `popitem` lost 11 jobs of 4,400 (0.2.15: 19 of 4,700); with the wait 1 of 4,600.
+- Lesson: before a moment is hidden from programs that you cannot ask, see whether the system can close it to them; and where it answers that somebody is in there just now, that is the worst moment of all: wait a little, and ask again.

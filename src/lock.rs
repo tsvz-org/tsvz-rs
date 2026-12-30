@@ -91,6 +91,16 @@ pub(crate) fn end(mut file: &File, _nfs: bool) -> io::Result<u64> {
     file.seek(SeekFrom::End(0))
 }
 
+/// No other program has this file open, and who opens it, as a shell does for each `>>`, waits until this is dropped ([`alone`]).
+pub(crate) struct Alone<'f>(&'f File);
+
+/// Have `file`, on a disk of this host's own ([`crate::parts::local`]), for this process alone; None where anything else has it open, another descriptor of
+/// this process too, or it is another user's, or this program handles the signal of [`lease`] itself: its handler would be called each time somebody waits.
+pub(crate) fn alone(file: &File) -> Option<Alone<'_>> {
+    let free = [libc::SIG_DFL, libc::SIG_IGN].contains(&on_signal(libc::SIGURG));
+    (free && lease(file, true)).then(|| Alone(file))
+}
+
 /// What this program does on `signal`: SIG_DFL, SIG_IGN, or a handler of its own.
 pub(crate) fn on_signal(signal: libc::c_int) -> libc::sighandler_t {
     // SAFETY: an all-zero sigaction is valid, and this call only reads the one in force.
@@ -98,6 +108,31 @@ pub(crate) fn on_signal(signal: libc::c_int) -> libc::sighandler_t {
         let mut now: libc::sigaction = std::mem::zeroed();
         libc::sigaction(signal, std::ptr::null(), &mut now);
         now.sa_sigaction
+    }
+}
+
+/// Take a lease of `file`, or give it back. (Whoever waits for one has the kernel send this process a signal: SIGIO, which ends it, unless another is named.
+/// This one, SIGURG, is passed over. Named each time: a lease that is given back sets it back.)
+#[cfg(target_os = "linux")]
+fn lease(file: &File, takes: bool) -> bool {
+    const F_SETSIG: libc::c_int = 10; // (the libc crate does not name it)
+    let fd = file.as_raw_fd();
+    let kind = if takes { libc::F_WRLCK } else { libc::F_UNLCK };
+    // SAFETY: both only use the descriptor.
+    unsafe {
+        libc::fcntl(fd, F_SETSIG, libc::SIGURG) == 0 && libc::fcntl(fd, libc::F_SETLEASE, kind) == 0
+    }
+}
+
+/// Not looked for elsewhere.
+#[cfg(not(target_os = "linux"))]
+fn lease(_file: &File, _takes: bool) -> bool {
+    false
+}
+
+impl Drop for Alone<'_> {
+    fn drop(&mut self) {
+        lease(self.0, false);
     }
 }
 

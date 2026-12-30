@@ -589,6 +589,36 @@ pub(crate) fn asks_twice(file: &std::fs::File) -> bool {
     }
 }
 
+/// The file systems of a host's own, to which nobody writes but by way of it. TSVZ.py has the same list (`_LOCAL`): change both.
+#[cfg(target_os = "linux")]
+const LOCAL: &[&str] = &[
+    "xfs",
+    "ext4",
+    "ext3",
+    "ext2",
+    "btrfs",
+    "zfs",
+    "bcachefs",
+    "f2fs",
+    "tmpfs",
+    "overlay",
+    "fuse.fuse-overlayfs",
+];
+
+/// Whether nobody writes to `file` but by way of this host ([`LOCAL`]), so that [`crate::lock::alone`] holds back whoever opens it. (In a unit test the other
+/// program is this thread mostly, which would wait for itself: only where [`LEASES`] says so.)
+#[cfg(target_os = "linux")]
+pub(crate) fn local(file: &std::fs::File) -> bool {
+    #[cfg(test)]
+    if !LEASES.with(|leases| leases.get()) {
+        return false;
+    }
+    match type_of(file).as_deref() {
+        Some("fuse.mergerfs") => branch(file).is_some_and(|kept| local(&kept)),
+        kind => kind.is_some_and(|kind| LOCAL.contains(&kind)),
+    }
+}
+
 /// Whether `file` is on an NFS mount, whose client asks the server for the file's end as a lock is taken ([`crate::lock::end`]).
 #[cfg(target_os = "linux")]
 pub(crate) fn on_nfs(file: &std::fs::File) -> bool {
@@ -660,6 +690,12 @@ pub(crate) fn asks_twice(_file: &std::fs::File) -> bool {
     false
 }
 
+/// Linux alone has what holds them back.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn local(_file: &std::fs::File) -> bool {
+    false
+}
+
 /// Not asked for elsewhere: how a client there sees what another host appends is not known.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn served(_file: &std::fs::File) -> bool {
@@ -707,6 +743,8 @@ thread_local! {
     static STOPPED: std::cell::Cell<Option<i128>> = const { std::cell::Cell::new(None) };
     /// This thread finds every file on an NFS mount: for tests.
     pub(crate) static ON_NFS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This thread takes a file for itself as it cuts it ([`local`]): for tests.
+    pub(crate) static LEASES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The unnumbered part 0 of `store`, the store's own path (§17.1).

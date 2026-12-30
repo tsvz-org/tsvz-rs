@@ -830,9 +830,14 @@ fn drawn() -> f64 {
 }
 
 /// Cut `file` to its first `stop` bytes, and behind them what programs that take no lock have appended behind `from`. What comes between the last look
-/// at the end and the cut is lost: so beside such a program the cut comes once it has been still for a part of the longest pause seen of it, a quarter to a
-/// half ([`drawn`]), or for long where none is known ([`LONG`]). (Not by the last pause alone, as rows come in twos: `echo a >> f; echo b >> f` are some
-/// 40 µs apart, and right behind the first of them was the worst moment: 41 of 300 scrubs lost a row.) Where there is none of that within [`LONGEST`] a
+/// at the end and the cut is lost. Where a program opens the file for each row, as a shell does for each `>>`, nothing does: the file is cut while nobody
+/// else has it open, and who opens it then waits ([`lock::alone`], asked for at each look; not on a share). To be refused that is news of a program that is about to
+/// write: to cut at once then lost as many rows as without it. Beside one that keeps it open (a logger, `done >> f`; or a shell held up right then) the cut comes in a
+/// pause of that program: once it has been still for a quarter to a half ([`drawn`]) of the shorter of its last two pauses where that is a [`SHORT`] one or
+/// more, else of the longest seen, or for long where none is known ([`LONG`]). (The shorter of two: of any two pauses in a row one is between the rows of a
+/// burst, where rows come in bursts. Where they come singly a part of the longest was over just as each next row was due once one pause had been twice as
+/// long as the others. Not the last pause alone: `echo a >> f; echo b >> f` are some 40 µs apart, and right behind the first of them was the worst moment:
+/// 41 of 300 scrubs lost a row.) Where there is none of that within [`LONGEST`] a
 /// plain file is not cut and no row is lost: what is left goes under what every reader passes over, until the next rewrite. A compressed one has nothing
 /// that all readers pass over, so it is cut right behind what comes, and a row can be lost.
 fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io::Result<()> {
@@ -847,6 +852,9 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
     // time between those two; how many looks have found none since that row; how many bytes came in all.
     let (mut last, mut quiet, mut pause) = (start, start, Duration::ZERO);
     let (mut looks, mut came) = (0, 0);
+    // The last pause, and the shorter of the last two. (On a share it was not measured.)
+    let (mut gap, mut near) = (Duration::ZERO, Duration::ZERO);
+    let (local, mut alone) = (parts::local(file), None);
     loop {
         // (before the look: a stall of this process is no pause)
         let now = Instant::now();
@@ -854,8 +862,14 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         // that is at work in two. One that begins between that wait and the look can be cut in two all the same: a read says that it is cut short, and its
         // row is lost)
         let late = form.codec.is_some() && start.elapsed() > LONGEST;
+        if local && alone.is_none() {
+            alone = lock::alone(file);
+        }
         let (still, least) = match pause.div_f64(part) {
-            _ if beside == Beside::Nobody && came == 0 => (Duration::ZERO, 0),
+            _ if alone.is_some() => (Duration::ZERO, 0),
+            // (else something has it open: a shell, most often, that is about to write its row, or a `gzip` that begins)
+            _ if beside == Beside::Nobody && came == 0 && !local => (Duration::ZERO, 0),
+            _ if near >= SHORT.0 && !there => (near.div_f64(part).min(long), SHORT.1),
             // (and never longer than where none is known: others wait for the lock)
             some if some >= SHORT.0 => (some.min(long), SHORT.1),
             _ => (long, LONG.1),
@@ -904,7 +918,8 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         if form.codec.is_none() && start.elapsed() > LONGEST {
             return pass_over(file, form, stop, left, came);
         }
-        pause = pause.max(quiet.saturating_duration_since(last));
+        let this = quiet.saturating_duration_since(last);
+        (near, gap, pause) = (gap.min(this), this, pause.max(this));
         (last, looks) = (Instant::now(), 0);
     }
 }
@@ -1994,6 +2009,128 @@ pub(crate) mod tests {
             }));
         }
         DRAWN.with(|d| d.set(None));
+    }
+
+    #[test]
+    fn beside_single_rows_the_cut_goes_by_their_usual_pause_and_not_by_the_longest() {
+        // One pause of 1.6 ms before many of 0.4 ms: a quarter to a half of it was over just as each next row was due. (On a busy machine few tries are fast enough.)
+        for drawn in [2.0, 3.0, 4.0] {
+            DRAWN.with(|d| d.set(Some(drawn)));
+            assert!((0..100).any(|_| {
+                let (mut last, mut rows) = (None::<Instant>, 0);
+                let comes = move |_| {
+                    let last = last.get_or_insert_with(Instant::now);
+                    let gap = Duration::from_micros(if rows == 0 { 1600 } else { 400 });
+                    let due = rows < 50 && last.elapsed() >= gap;
+                    if due {
+                        (*last, rows) = (Instant::now(), rows + 1);
+                    }
+                    due
+                };
+                cut_beside("cuts", "w\t1\n", Beside::Some, comes) == (2, true)
+            }));
+        }
+        DRAWN.with(|d| d.set(None));
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "cli"))]
+    fn a_shell_that_appends_as_the_file_is_cut_waits_until_it_is() {
+        // (Its row came between the last look and the cut, and was gone. Nothing of this process has the file open but the rewrite: a store that was read for
+        // it would keep the lease away.)
+        let dir = tempfile::tempdir().unwrap();
+        parts::LEASES.with(|leases| leases.set(true));
+        let free = |p: &Path| parts::local(&opened(p)) && lock::alone(&opened(p)).is_some();
+        type Act = fn(&Path);
+        let acts: [(&str, &str, Act); 4] = [
+            ("s.tsvz", "a\t1\nw\n", |p| {
+                cut(
+                    &opened(p),
+                    strict("s.tsvz", "").form,
+                    4,
+                    100,
+                    Beside::Nobody,
+                )
+                .unwrap()
+            }),
+            ("t.tsvz", "#_version_#\t1\na\t1\nw\n", |p| {
+                scrub(p, &Options::default()).map(drop).unwrap()
+            }),
+            ("c.tsvz", "w\n", |p| {
+                clear(p, &Options::default()).map(drop).unwrap()
+            }),
+            ("jobs.tsv", "a\nw\n", |p| {
+                let mut keys = |_| Ok(vec!["b".to_string()]);
+                let none = &mut false;
+                let done = crate::maint::take_out(p, &Options::default(), none, &mut keys, &|_| ());
+                assert!(done.is_ok_and(|done| done.is_some()));
+            }),
+        ];
+        for (name, left, act) in acts {
+            let p = dir.path().join(name);
+            let begun = match name {
+                "jobs.tsv" => "a\nb\n".to_string() + &"\n".repeat(96),
+                _ => "a\t1\n".to_string() + &"\n".repeat(96),
+            };
+            std::fs::write(&p, &begun).unwrap();
+            // SAFETY: this only uses the descriptor, which goes right after it, and the lease with it.
+            let asked = |file: File| unsafe {
+                libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK)
+            };
+            if !parts::local(&opened(&p)) || asked(opened(&p)) != 0 {
+                return; // (a file system without leases)
+            }
+            assert!(free(&p));
+            let shell = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let (file, begun) = (p.clone(), shell.clone());
+            crate::write::another_program(move |at| {
+                if at == "sure" && begun.borrow().is_none() {
+                    let size = || std::fs::metadata(&file).unwrap().len();
+                    let was = size();
+                    let mut sh = std::process::Command::new("sh");
+                    sh.args(["-c", "echo w >> \"$0\""]).arg(&file);
+                    *begun.borrow_mut() = Some(sh.spawn().unwrap());
+                    std::thread::sleep(Duration::from_millis(200));
+                    assert_eq!(size(), was);
+                }
+            });
+            act(&p);
+            crate::write::another_program(|_| ());
+            assert!(shell.take().unwrap().wait().unwrap().success(), "{name}");
+            let now = std::fs::read_to_string(&p).unwrap();
+            let lines = now.lines().filter(|line| !line.is_empty());
+            assert!(lines.eq(left.lines()), "{name}: {now}");
+        }
+        // A shell that has the file open as it is to be cut is about to write its row: it is waited for, and not cut right then.
+        let p = dir.path().join("s.tsvz");
+        std::fs::write(&p, "a\t1\n".to_string() + &"\n".repeat(96)).unwrap();
+        let shell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        *shell.borrow_mut() = Some(File::options().append(true).open(&p).unwrap());
+        let (open, mut looks) = (shell.clone(), 0);
+        crate::write::another_program(move |at| {
+            looks += usize::from(at == "cuts");
+            if looks == 3 {
+                open.take()
+                    .into_iter()
+                    .for_each(|mut file| file.write_all(b"w\n").unwrap());
+            }
+        });
+        let form = strict("s.tsvz", "").form;
+        cut(&opened(&p), form, 4, 100, Beside::Nobody).unwrap();
+        crate::write::another_program(|_| ());
+        assert!(shell.borrow().is_none(), "cut while it was open");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\t1\nw\n");
+        // Not where the program that embeds this crate handles the signal that tells of somebody who waits: that would be called.
+        extern "C" fn handler(_: libc::c_int) {}
+        let p = dir.path().join("s.tsvz");
+        assert!(free(&p));
+        let handler = handler as *const () as libc::sighandler_t;
+        // SAFETY: the handler does nothing; what was there is put back.
+        let was = unsafe { libc::signal(libc::SIGURG, handler) };
+        assert!(!free(&p));
+        unsafe { libc::signal(libc::SIGURG, was) };
+        assert!(free(&p));
+        parts::LEASES.with(|leases| leases.set(false));
     }
 
     #[test]

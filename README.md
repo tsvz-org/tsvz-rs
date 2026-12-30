@@ -150,13 +150,18 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 Upgrade if scripts take jobs from a list of one column (`tsvz popitem`, `pop`, `delete`) while others append to it with `>>` or `gzip -c >>`, or `scrub` stores that a shell appends to.
 The store format, the handler protocol and the library's documented API are as before. Restart a running `tsvz serve` after upgrading.
 
-**Worse than in 0.2.15:** what a killed writer left at the end of a compressed list of one column stays there.
+**Worse than in 0.2.15:** `tar`, `gzip -c` and `xz -c` of a store can fail just as it is cut (run them again); several workers that take jobs from one list without a pause between take fewer a second (four beside a shell that adds 100 a second some 100, where they took 200 and more), as the cut waits 2 to 4 ms while something else has the list open; and what a killed writer left at the end of a compressed list of one column stays there.
 
 - **A `popitem`, `pop` or `delete` in a compressed list of one column keeps a block that another program is just writing** (`gzip -c >>` of many jobs): it takes its job from what stands in front of that block. 0.2.15 took the piece that
   was there for damage: the block's jobs were gone, exit status 0, with a `.damaged-` copy (beside blocks of 400 jobs in three pieces one worker lost 2,089 of 153,600 jobs in 20 s, now none). What a killed writer left there looks the same: it stays, and `tsvz verify` reports it (exit status 1), until the first `pop` after another
   program has appended, or a `scrub`.
 - **A `popitem`, `pop` or `delete` in a list of one column ends beside a program that goes on appending,** and gives each job once: it goes as far as the list did when it was looked at. 0.2.15 gave up after three tries, exit status 1
   (beside a loop without a pause 94 of 95 `popitem`s). A last line without its end is waited for, 10 ms, and is a job where nothing comes meanwhile.
+- **A row that a shell's `>>` appends just as a `scrub`, `clear`, `pop` or `delete` cuts the file is all but never lost now,** on Linux, on a disk of the machine's own, where the file is yours: the shell waits until it is cut.
+  One worker with `popitem` beside some 130 jobs a second (`>>`, `gzip -c >>`) lost none of 5,018, with 0.2.15 25 of 5,233; four workers
+  lost 14 of 5,241, with 0.2.15 28 of 4,655. Of 1,000 `scrub`s beside a shell that appends 200 rows a second none lost one, with 0.2.15 7. Where something else has the store open just then (a logger, `done >> store`; a reader such as `tail -f`; a running `tsvz serve`; a second `tsvz` that waits for the lock, as where several workers take jobs from one list), or a
+  program that embeds the library handles SIGURG itself, a row [can still be lost](docs/limitations.md), as on a share and on a Mac. **Where several workers share a list, let all scripts add jobs with `tsvz append`** (many at once: `... | tsvz append jobs.tsv -`):
+  it takes the lock. In the moment of the cut a program that opens the store without waiting (`tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again.
 - **A Ctrl-C (or SIGTERM, SIGHUP) while a `pop` or `popitem` takes its job out of a list of one column names the job:** `interrupted (job7 was not given, but can be out of the file)`. Put it back with `tsvz append` where the list no longer has it. It was gone
   without a word. Where the program is ended before that the job is in the list, and nothing is said.
 - **A `scrub`, `pop` or `delete` that is refused for want of room says how much it takes,** and that nothing was changed (`df` can show enough for the content once); a `pop` or `popitem` that fails says also where it left its job: `job1 was not given, and is in the file`.
