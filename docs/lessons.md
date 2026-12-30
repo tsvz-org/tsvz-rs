@@ -76,3 +76,4 @@ Claude Code read returns, measured 2026-11-15), ask the user.
 - **2026-12-27 `verify` looks twice, and no more**: compare two looks at what cannot have moved, and the second one settles it.
 - **2026-12-30 A `pop` from a job list reads as far as the list was whole as it looked**: a file that others go on adding to has no end of its own: set one at the first look, before what is still being written, and let every later step go by it.
 - **2026-12-30 Who opens a file waits until it is cut**: before a moment is hidden from programs that you cannot ask, see whether the system can close it to them; and where it answers that somebody is in there just now, that is the worst moment of all: wait a little, and ask again.
+- **2026-12-30 A wait for a lock says that it waits**: an error names what ends it, and a wait that can have no end says so while it lasts.

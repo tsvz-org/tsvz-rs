@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::name::{self, Format};
-use crate::{Error, Options, Record, Scope, Store, WarnFn, Warning, ops};
+use crate::{Error, Options, Record, Scope, Store, WarnFn, Warning, lock, ops};
 use args::{Args, OutputFormat, Parsed};
 
 pub const USAGE: &str = "\
@@ -187,6 +187,18 @@ impl Ctx {
                 });
             }
         }
+        let (told, part) = (warn.clone(), store.clone());
+        let waits = move || {
+            let seconds = lock::LONG_WAIT.as_secs();
+            told(&Warning {
+                part: part.clone(),
+                offset: None,
+                message: format!(
+                    "waiting for its lock for {seconds} s now, and going on: another program holds it, or on NFS the server's lock service does not answer"
+                ),
+            });
+        };
+        let _ = lock::WAITS.set(Box::new(waits));
         // SAFETY: isatty only inspects file descriptor 1.
         let terminal = unsafe { libc::isatty(1) } == 1;
         let table = match args.format {

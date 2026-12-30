@@ -3213,6 +3213,78 @@ fn a_pop_that_is_interrupted_names_its_job_where_that_is_out_of_the_list() {
     assert_eq!((&*out, &*err, there), ("", "", false));
 }
 
+/// An NFSv3 mount whose lock service does not run refuses each lock: the write fails, and says what ends that.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_write_whose_lock_is_refused_says_what_ends_that() {
+    let tools = tempfile::tempdir().unwrap();
+    let refuses = |name: &str| {
+        format!(
+            "int {name}(int fd, int cmd, ...) {{ va_list more; va_start(more, cmd); void *arg = va_arg(more, void *); va_end(more);\n\tif (cmd == 37 || cmd == 38 || cmd == F_SETLK || cmd == F_SETLKW) {{ errno = ENOLCK; return -1; }}\n\tint (*real)(int, int, ...) = dlsym(RTLD_NEXT, \"{name}\"); return real(fd, cmd, arg); }}\n"
+        )
+    };
+    let head = "#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <stdarg.h>\n";
+    let so = shim(
+        tools.path(),
+        &(head.to_string() + &refuses("fcntl") + &refuses("fcntl64")),
+    );
+    for (name, begun, args) in [
+        ("s.tsvz", "a\t1\na\t2\n", &["set", "s.tsvz", "b", "1"][..]),
+        ("s.tsvz", "a\t1\na\t2\n", &["scrub", "s.tsvz"]),
+        ("s.tsvz", "a\t1\na\t2\n", &["pop", "s.tsvz", "a"]),
+        ("jobs.tsv", "job1\njob2\n", &["popitem", "jobs.tsv"]),
+        ("jobs.tsv", "job1\njob2\n", &["delete", "jobs.tsv", "job1"]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(name), begun).unwrap();
+        let mut run = tsvz();
+        run.current_dir(dir.path()).args(args);
+        let out = run.env("LD_PRELOAD", &so).output().unwrap();
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        for part in [
+            "No locks available",
+            "`systemctl start rpc-statd`",
+            "`nolock`",
+        ] {
+            assert!(err.contains(part), "{args:?}: {err}");
+        }
+        let kept = err.contains("(job2 was not given, and is in the file)");
+        assert_eq!(kept, args[0] == "popitem", "{args:?}: {err}");
+        assert_eq!(err.lines().count(), 1, "{args:?}: {err}");
+        let left = fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(left, begun, "{args:?}");
+    }
+}
+
+#[test]
+fn a_write_that_waits_long_for_a_lock_says_so_once_and_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "a\t1\n");
+    let file = fs::File::options().read(true).write(true).open(&s).unwrap();
+    let held = tsvz::lock::lock(&file).unwrap();
+    let mut set = tsvz();
+    set.arg("set").arg(&s).args(["b", "2"]);
+    let (told, begun) = (dir.path().join("told"), Instant::now());
+    let heard = || fs::read_to_string(&told).unwrap();
+    let to = fs::File::create(&told).unwrap();
+    let mut waits = set.stderr(to).spawn().unwrap();
+    while !heard().ends_with('\n') && begun.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(begun.elapsed() >= Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(500)); // (it says so once)
+    assert_eq!(fs::read_to_string(&s).unwrap(), "a\t1\n");
+    drop(held);
+    let done = waits.wait().unwrap();
+    let err = heard();
+    assert!(done.success(), "{err}");
+    let said = format!("tsvz: {}: waiting for its lock for 5 s now", s.display());
+    assert!(err.starts_with(&said) && err.lines().count() == 1, "{err}");
+    assert_eq!(fs::read_to_string(&s).unwrap(), "a\t1\nb\t2\n");
+}
+
 #[test]
 fn an_idle_handler_stops_after_its_timeout() {
     let dir = tempfile::tempdir().unwrap();

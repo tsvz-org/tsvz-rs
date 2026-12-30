@@ -961,3 +961,11 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: it never asked whether the program can be kept from writing. And as first built here, a refusal was passed over and the file cut after 0.1 ms, just as the shell that had it open was
   about to write: beside `gzip -c >>` for each of some 100 jobs a second one worker with `popitem` lost 11 jobs of 4,400 (0.2.15: 19 of 4,700); with the wait 1 of 4,600.
 - Lesson: before a moment is hidden from programs that you cannot ask, see whether the system can close it to them; and where it answers that somebody is in there just now, that is the worst moment of all: wait a little, and ask again.
+
+## 2026-12-30 A wait for a lock says that it waits
+- Changed: `tsvz` says once on standard error that it has waited 5 s for a lock, and goes on waiting. A lock that is refused with ENOLCK (an NFSv3 mount without its lock service) fails the write as before, and the message says what ends that:
+  start the service, or mount with `nolock` where one host alone writes.
+- Why we had to change: where a server's lock service cannot be reached a write hung without a word and without an end; where the service was down the message was `No locks available`, which says neither what nor where.
+- Original design was wrong because: a wait was taken for one behind another writer, which ends.
+- What it costs: a thread beside each lock that is not had at once (on a share beside each), as a kernel that waits for a server runs no signal's handler. None where the address space is limited (`ulimit -v`): there nothing is said.
+- Lesson: an error names what ends it, and a wait that can have no end says so while it lasts.

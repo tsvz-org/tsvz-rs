@@ -513,6 +513,17 @@ fn kept(fs: &libc::statfs) -> bool {
     )
 }
 
+/// Whether `file` is on a local kernel file system ([`kept`]).
+#[cfg(target_os = "linux")]
+pub(crate) fn on_own_disk(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: an all-zero statfs is valid, and fstatfs only writes to it.
+    unsafe {
+        let mut fs: libc::statfs = std::mem::zeroed();
+        libc::fstatfs(file.as_raw_fd(), &mut fs) == 0 && kept(&fs)
+    }
+}
+
 #[cfg(target_vendor = "apple")]
 fn kept(fs: &libc::statfs) -> bool {
     // SAFETY: f_fstypename is a NUL-terminated name within its array.

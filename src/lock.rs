@@ -12,7 +12,8 @@ use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, mpsc};
+use std::time::Duration;
 
 /// The write lock on one file, held until dropped.
 pub struct Guard<'f> {
@@ -55,16 +56,66 @@ fn gate() -> (MutexGuard<'static, Held>, &'static Condvar) {
 pub fn lock(file: &File) -> io::Result<Guard<'_>> {
     #[cfg(test)]
     let _waiting = Waiting::on(file)?;
-    let guard = if own(file, true)? {
-        Guard {
+    let taken = match at_once(file) {
+        true => Ok(true),
+        false => told_of_a_wait(|| own(file, true)),
+    };
+    let guard = match taken {
+        Ok(true) => Ok(Guard {
             file,
             classic: None,
-        }
-    } else {
-        lock_classic(file)?
+        }),
+        Ok(false) => told_of_a_wait(|| lock_classic(file)),
+        Err(e) => Err(e),
     };
+    let guard = guard.map_err(|e| match e.raw_os_error() {
+        Some(libc::ENOLCK) => io::Error::new(e.kind(), format!("{e}: {NO_SERVICE}")),
+        _ => e,
+    })?;
     ask_for_its_end(file);
     Ok(guard)
+}
+
+/// What a lock that is refused with ENOLCK comes from, and what ends it (run on NFSv3 mounts of CentOS 7 and Rocky 8). On a disk of the host's own no lock is.
+const NO_SERVICE: &str = "on NFS the lock service of this host or of the server is not running: start it (`systemctl start rpc-statd`), or mount with `nolock` where one host alone writes";
+
+/// Called once by each thread that has waited [`LONG_WAIT`] for a lock, and goes on waiting. Set by the command, which says so: where an NFS server's lock service
+/// cannot be reached such a wait has no end. The library itself says nothing.
+pub(crate) static WAITS: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// How long a lock is waited for before that is said: up to 1 to 3 s were measured for one beside busy writers.
+pub(crate) const LONG_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether the lock on `file` was free, and is taken. Asked where [`WAITS`] is to be told, as the thread for that takes a quarter as long as a whole `set`; and on a disk
+/// of the host's own alone, where this cannot hang.
+fn at_once(file: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    if WAITS.get().is_some() && crate::parts::on_own_disk(file) {
+        let kind = libc::F_WRLCK as libc::c_int;
+        return fcntl(file.as_raw_fd(), F_OFD_SETLK, kind).is_ok();
+    }
+    let _ = file;
+    false
+}
+
+/// `wait`, of which [`WAITS`] is told where it takes long. (By a thread of its own, which has ended when this returns: a kernel that waits for a server runs no
+/// signal's handler, and hangs in a lock that is not to be waited for, too. Where no thread can be had, or there is no room for one ([`crate::codec::limited`]), nothing is told.)
+fn told_of_a_wait<T>(wait: impl FnOnce() -> T) -> T {
+    let Some(tell) = WAITS.get().filter(|_| !crate::codec::limited()) else {
+        return wait();
+    };
+    std::thread::scope(|scope| {
+        let (done, waits) = mpsc::channel::<()>();
+        let tells = move || {
+            if waits.recv_timeout(LONG_WAIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+                tell();
+            }
+        };
+        let _ = std::thread::Builder::new().spawn_scoped(scope, tells);
+        let got = wait();
+        drop(done);
+        got
+    })
 }
 
 /// Linux's SMB client goes on for a second with the size and times it has of a file, under the lock

@@ -859,15 +859,19 @@ fn workers(members: &[&[u8]]) -> usize {
     if most < 2 {
         return 1; // a `set`, most often
     }
-    // SAFETY: an all-zero rlimit is valid, and getrlimit only writes to it.
-    let limited = unsafe {
-        let mut limit: libc::rlimit = std::mem::zeroed();
-        libc::getrlimit(libc::RLIMIT_AS, &mut limit) == 0 && limit.rlim_cur != libc::RLIM_INFINITY
-    };
-    if limited {
+    if limited() {
         return 1;
     }
     std::thread::available_parallelism().map_or(1, |cores| most.min(cores.get()))
+}
+
+/// Whether the address space of this process is limited, so that it has no room for another thread ([`workers`]).
+pub(crate) fn limited() -> bool {
+    // SAFETY: an all-zero rlimit is valid, and getrlimit only writes to it.
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        libc::getrlimit(libc::RLIMIT_AS, &mut limit) == 0 && limit.rlim_cur != libc::RLIM_INFINITY
+    }
 }
 
 #[cfg(test)]
