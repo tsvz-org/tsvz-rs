@@ -879,6 +879,14 @@ fn drawn() -> f64 {
     2.0 + f64::from(now.unwrap_or_default().subsec_micros() % 1000) / 500.0
 }
 
+/// Whether a lease of `file` says whether anything else has it open: on a disk of this host's own ([`parts::local`]), and of this user's own file, but to
+/// root. (Of another user's file none is ever had, so that a refusal says nothing there.)
+pub(crate) fn leasable(file: &File) -> io::Result<bool> {
+    // SAFETY: the call only reads.
+    let user = unsafe { libc::geteuid() };
+    Ok(parts::local(file) && (user == 0 || file.metadata()?.uid() == user))
+}
+
 /// Cut `file` to its first `stop` bytes, and behind them what programs that take no lock have appended behind `from`. What comes between the last look
 /// at the end and the cut is lost. Where a program opens the file for each row, as a shell does for each `>>`, nothing does: the file is cut while nobody
 /// else has it open, and who opens it then waits ([`lock::alone`], asked for at each look; not on a share). To be refused that is news of a program that is about to
@@ -905,10 +913,7 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
     let (mut looks, mut came) = (0, 0);
     // The last pause, and the shorter of the last two. (On a share it was not measured.)
     let (mut gap, mut near) = (Duration::ZERO, Duration::ZERO);
-    // (a lease is given of this user's own file alone, but to root)
-    // SAFETY: the call only reads.
-    let user = unsafe { libc::geteuid() };
-    let local = parts::local(file) && (user == 0 || file.metadata()?.uid() == user);
+    let local = leasable(file)?;
     let mut alone = None;
     loop {
         // (before the look: a stall of this process is no pause)
@@ -929,6 +934,8 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
             _ if near >= SHORT.0 && !there => (near.div_f64(part).min(long), SHORT.1),
             // (and never longer than where none is known: others wait for the lock)
             some if some >= SHORT.0 => (some.min(long), SHORT.1),
+            // (of a loose file that the lease was refused of: a shell that has it open writes within that; a `gzip` that begins needs longer)
+            _ if local && form.codec.is_none() && !form.strict => (SHORT.0.mul_f64(part), SHORT.1),
             _ => (long, LONG.1),
         };
         // (and no longer than others may wait, where a look asks a slow server)
@@ -2259,6 +2266,35 @@ pub(crate) mod tests {
                 cut_beside("cuts", "w\t1\n", Beside::Nobody, stalls) == (11, true)
             }));
         }
+        DRAWN.with(|d| d.set(None));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_loose_files_cut_waits_a_tenth_as_long_where_the_lease_is_refused() {
+        // (A shell that appends to a plain list has it open for microseconds. Where no lease is asked for, as on a share, the long wait stays.)
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsv");
+        let took = |leases: bool| {
+            std::fs::write(&p, "a\n".to_string() + &"\n".repeat(96)).unwrap();
+            let (_open, file) = (File::open(&p).unwrap(), opened(&p));
+            parts::LEASES.with(|l| l.set(leases));
+            let form = Form {
+                codec: None,
+                strict: false,
+                delimiter: b'\t',
+            };
+            let start = Instant::now();
+            cut(&file, form, 2, 98, Beside::Some).unwrap();
+            start.elapsed()
+        };
+        DRAWN.with(|d| d.set(Some(4.0)));
+        parts::LEASES.with(|leases| leases.set(true));
+        if parts::local(&tempfile::tempfile().unwrap()) {
+            assert!(once_in_ten(|| took(true) < LONG.0 * 2));
+            assert!(took(false) >= LONG.0 * 2);
+        }
+        parts::LEASES.with(|leases| leases.set(false));
         DRAWN.with(|d| d.set(None));
     }
 

@@ -1568,6 +1568,13 @@ impl Store {
         Ok(Some(Refreshed::Unchanged))
     }
 
+    /// Close the last part where it is kept open to follow it. (A lease of a file is had only while nobody has it open, this process too:
+    /// [`crate::lock::alone`].)
+    #[cfg(feature = "cli")]
+    pub(crate) fn let_go(&mut self) {
+        self.last = None;
+    }
+
     /// [`Store::refresh`], but the store then holds what the last part's first `end` bytes say, no more. It keeps no file open: the next look reads all
     /// again.
     #[cfg(feature = "cli")]

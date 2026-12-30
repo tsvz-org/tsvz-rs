@@ -2025,10 +2025,11 @@ fn kept_changing(store: &Path) -> Error {
 /// leaves, and a text that ends within a line is waited for, as the rest of that line can come in the next member (bgzip, pbzip2 and pzstd end one
 /// anywhere): until it stands still for [`HOLD_STILL`] or what comes begins with a line end, [`LONGEST`](inplace::LONGEST) at most, then None. Where
 /// nobody else has the file open the program is gone, and all that is there counts, a block that is not all there as damage. (One that a killed program
-/// left looks the same where that cannot be told: it stays until another stands behind it.) In a plain one it is the last line where that changes within
-/// [`HOLD_STILL`]. (One that is still is a line that nobody ended.) So a `pop` ends beside a program that goes on appending, whatever it writes.
+/// left looks the same where that cannot be told: it stays until another stands behind it.) In a plain one, a last line without its end is one of the list
+/// where nobody else has the file open ([`inplace::leasable`]) or `last`, else it is left to its program; where no lease can tell, it is left where it
+/// changes within [`HOLD_STILL`]. (One that is still is a line that nobody ended.) So a `pop` ends beside a program that goes on appending, whatever it writes.
 #[cfg(feature = "cli")]
-fn list_end(file: &File, codec: Option<Codec>) -> io::Result<Option<u64>> {
+fn list_end(file: &File, codec: Option<Codec>, last: bool) -> io::Result<Option<u64>> {
     if let Some(codec) = codec {
         let size = || file.metadata().map(|now| now.len());
         let start = Instant::now();
@@ -2059,6 +2060,12 @@ fn list_end(file: &File, codec: Option<Codec>) -> io::Result<Option<u64>> {
     if first.1 == Some(first.0) {
         return Ok(Some(first.0));
     }
+    // Nobody is within that line where nobody else has the file open. Where somebody has, the lines in front of it are the list, and that one is left to its program;
+    // and only where there is nothing to take in those it is a job as it stands (what comes next shows whether it goes on: inplace::goes_on).
+    if inplace::leasable(file)? {
+        let all = last || lock::alone(file).is_some();
+        return Ok(first.1.filter(|_| !all).or(Some(first.0)));
+    }
     std::thread::sleep(HOLD_STILL);
     let (now, line) = last_line(file)?;
     // (None: another program cuts it, which the rewrite finds)
@@ -2082,13 +2089,14 @@ pub(crate) fn take_out(
     let d = loose_delimiter(store, options)?.expect("a loose file");
     let codec = parts::unnumbered(store)?.codec;
     let options = &once(options);
+    let mut last = false;
     for _ in 0..ATTEMPTS {
         let file = match open_to_rewrite(store) {
             Err(e) if gone(&e) => return Ok(None),
             file => file?,
         };
         let held = lock_to_read(&file, store)?;
-        let Some(end) = list_end(&file, codec).map_err(|e| Error::io(store, e))? else {
+        let Some(end) = list_end(&file, codec, last).map_err(|e| Error::io(store, e))? else {
             return Err(kept_changing(store));
         };
         let names = keys(end)?;
@@ -2112,6 +2120,11 @@ pub(crate) fn take_out(
         let decided = plan.lock().expect("a planner never panics").finish();
         let kept = match decided {
             None => return Ok(None),
+            // (it can be the last line, whose end is still to come: once more, with that)
+            Some(None) if !last && file.metadata().is_ok_and(|now| now.len() > end) => {
+                last = true;
+                continue;
+            }
             Some(None) => return Ok(Some(LooseDelete::Nothing)), // no line is one of the keys
             Some(Some(kept)) => kept,
         };
@@ -3620,6 +3633,57 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(feature = "cli", target_os = "linux"))]
+    fn a_pop_leaves_a_last_line_without_its_end_to_a_program_that_has_the_list_open() {
+        // Each `popitem` waited 10 ms for it, and four workers took a third of the jobs that a shell added with `printf '\njob'`; a program that paused longer had the front of a job
+        // given. It is a job where nobody else has the list open, or where no line in front of it is one to take.
+        crate::parts::LEASES.with(|leases| leases.set(true));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsv");
+        for (open, key, ends, left) in [
+            (true, "job1", &[5][..], "jo"),
+            (true, "jo", &[5, 7], "job1\n"),
+            (false, "job1", &[7], "jo"),
+            (false, "jo", &[7], "job1\n"),
+        ] {
+            fs::write(&p, "job1\njo").unwrap();
+            let _open = open.then(|| File::open(&p).unwrap());
+            let mut seen = Vec::new();
+            let mut keys = |end| {
+                seen.push(end);
+                Ok(vec![key.to_string()])
+            };
+            take_out(&p, &opts(), &mut false, &mut keys, &|_| ()).unwrap();
+            assert_eq!(seen, ends, "{open} {key}");
+            assert_eq!(fs::read_to_string(&p).unwrap(), left, "{open} {key}");
+        }
+        crate::parts::LEASES.with(|leases| leases.set(false));
+    }
+
+    #[test]
+    #[cfg(all(feature = "cli", target_os = "linux"))]
+    fn a_last_line_of_another_users_list_is_waited_for() {
+        // No lease of it is ever had, so that a refusal says nothing: a line that nobody goes on with is a job, as on a share. (It takes root, which alone can be
+        // another user for a while.)
+        // SAFETY: the call only reads.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsv");
+        fs::write(&p, "job1\njo").unwrap();
+        let file = File::open(&p).unwrap();
+        let end = std::thread::spawn(move || {
+            crate::parts::LEASES.with(|leases| leases.set(true));
+            // SAFETY: the system call changes the user of this thread alone, which ends here (the C library's `seteuid` changes that of every thread).
+            let done = unsafe { libc::syscall(libc::SYS_setresuid, -1i64, 65534i64, -1i64) };
+            assert_eq!(done, 0);
+            list_end(&file, None, false).unwrap()
+        });
+        assert_eq!(end.join().unwrap(), Some(7));
+    }
+
+    #[test]
     #[cfg(feature = "cli")]
     fn a_compressed_job_list_goes_no_further_than_a_lines_end_while_more_comes() {
         // bgzip, pbzip2 and pzstd end a member anywhere, within a line too: a `popitem` that came between two of them gave the front of a job for a job.
@@ -3631,7 +3695,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("jobs.tsv.gz");
-        let end = || list_end(&File::open(&p).unwrap(), Some(Codec::Gzip)).unwrap();
+        let end = || list_end(&File::open(&p).unwrap(), Some(Codec::Gzip), false).unwrap();
         let len = || fs::metadata(&p).unwrap().len();
         // (in a unit test no lease is asked for, as on a share: a line that nobody ends counts as it is, as of `printf 'a\nb' | gzip > list.gz`)
         let begun = member("job0\njob");

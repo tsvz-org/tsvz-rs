@@ -185,6 +185,7 @@ fn settle(
         }
         let options = ctx.options(Scope::All);
         let mut touched = false;
+        store.let_go(); // (the list's last line is asked for by whether anything has the file open, which this store would)
         // Asked again as far as the rewrite goes, which takes the row out: a later one stays, and is not to be given.
         let mut keys = |end| {
             store.refresh_upto(end)?;

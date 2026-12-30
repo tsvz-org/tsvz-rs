@@ -554,6 +554,21 @@ fn zero_bytes_at_the_end_go_at_a_scrub_though_the_file_is_open_elsewhere() {
     }
 }
 
+/// A list whose last line has no end (`printf 'a\nb' > list`), which nobody else has open: `popitem` gives that line, its last job. (The store that it read
+/// first had the list open itself.)
+#[cfg(target_os = "linux")]
+#[test]
+fn popitem_takes_a_last_line_without_its_end_from_a_list_that_nobody_else_has_open() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("jobs.tsv");
+    fs::write(&p, "job1\n").unwrap();
+    // (a child that another test starts has the file open until it runs: that is waited for)
+    soon(leases(&p), "job3", || {
+        fs::write(&p, "job1\njob2\njob3").unwrap();
+        records(d.path(), &["popitem", "jobs.tsv"]).1 == "job3\n"
+    });
+}
+
 #[test]
 fn table_format_on_request() {
     let d = store("alpha\tA\t1\nbeta\tB<sep>x\t2\n");
