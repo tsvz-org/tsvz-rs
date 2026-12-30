@@ -154,7 +154,8 @@ that programs append to with `>>`. The store format, handler protocol and docume
 **Worse than in 0.2.15:**
 
 - Several workers on one list lose more of the jobs that a shell's `>>` adds where one comes every 6 ms or so (29 of 55,022, with 0.2.15 1 of 55,969), not where
-  they come at random, and take fewer a second (down to half on a busy host). `tsvz append` loses none (`... | tsvz append jobs.tsv -` for many).
+  they come at random; on a `.gz` list that `printf "\nJOB" | gzip -c >>` fills with some 200 a second 9 of 11,264 (0.2.15: 1 of 14,009, as it refused most
+  `popitem`s there). And they take fewer a second (down to half on a busy host). `tsvz append` loses none (`... | tsvz append jobs.tsv -` for many).
 - Half a line that a killed program left stays through a `scrub` or `clear` where something else has the store open, or that cannot be told (a share, a Mac,
   another user's file). Reads warn of it. The next `>>` row joins it: that row is lost and the half line's key gets a wrong value. `tsvz set` or `append` still
   cuts it off.
