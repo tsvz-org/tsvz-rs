@@ -874,9 +874,9 @@ fn drawn() -> f64 {
 /// Cut `file` to its first `stop` bytes, and behind them what programs that take no lock have appended behind `from`. What comes between the last look
 /// at the end and the cut is lost. Where a program opens the file for each row, as a shell does for each `>>`, nothing does: the file is cut while nobody
 /// else has it open, and who opens it then waits ([`lock::alone`], asked for at each look; not on a share). To be refused that is news of a program that is about to
-/// write: to cut at once then lost as many rows as without it. So the cut looks on for a [`SHORT`] while, and not for long: the one that has the file open can be
-/// another `tsvz` that waits for the lock, or a reader, which appends nothing. Beside a program that keeps the file open (a logger, `done >> f`; or a shell held up right then) the cut
-/// comes in a pause of that program: once it has been still for a quarter to a half ([`drawn`]) of the shorter of its last two pauses where that is a [`SHORT`] one or
+/// write: to cut at once then lost as many rows as without it, and so did a wait of 0.1 ms beside `gzip -c >>`, which has the file open as it starts. (Of another user's
+/// file no lease is ever had, and the refusal says nothing: it is cut at once.) Beside one that keeps it open (a logger, `done >> f`; or a shell held up right then) the cut comes in a
+/// pause of that program: once it has been still for a quarter to a half ([`drawn`]) of the shorter of its last two pauses where that is a [`SHORT`] one or
 /// more, else of the longest seen, or for long where none is known ([`LONG`]). (The shorter of two: of any two pauses in a row one is between the rows of a
 /// burst, where rows come in bursts. Where they come singly a part of the longest was over just as each next row was due once one pause had been twice as
 /// long as the others. Not the last pause alone: `echo a >> f; echo b >> f` are some 40 µs apart, and right behind the first of them was the worst moment:
@@ -897,7 +897,11 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
     let (mut looks, mut came) = (0, 0);
     // The last pause, and the shorter of the last two. (On a share it was not measured.)
     let (mut gap, mut near) = (Duration::ZERO, Duration::ZERO);
-    let (local, mut alone) = (parts::local(file), None);
+    // (a lease is given of this user's own file alone, but to root)
+    // SAFETY: the call only reads.
+    let user = unsafe { libc::geteuid() };
+    let local = parts::local(file) && (user == 0 || file.metadata()?.uid() == user);
+    let mut alone = None;
     loop {
         // (before the look: a stall of this process is no pause)
         let now = Instant::now();
@@ -910,11 +914,10 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         }
         let (still, least) = match pause.div_f64(part) {
             _ if alone.is_some() => (Duration::ZERO, 0),
-            // (else something has it open: a shell, most often, that is about to write its row and has closed it some 50 µs later, and the lease is had then; or another
-            // `tsvz` that waits for the lock, which appends nothing. Beside a shell one worker lost no job of 62,400 with this wait or a long one, and 70 with none; with
-            // several workers the three were not told apart; a long one cost every `pop` beside a reader 3 ms)
-            _ if beside == Beside::Nobody && came == 0 && local => SHORT,
-            _ if beside == Beside::Nobody && came == 0 => (Duration::ZERO, 0),
+            // (else something has it open: a shell, most often, that is about to write its row, or a `gzip` that begins. It can be another `tsvz` that waits for the
+            // lock, or a reader, which appends nothing: the long wait is lost on those. A wait of 0.1 ms lost as many jobs beside `gzip -c >>` as none, 13 and 10 of
+            // 38,400, where this one lost none)
+            _ if beside == Beside::Nobody && came == 0 && !local => (Duration::ZERO, 0),
             _ if near >= SHORT.0 && !there => (near.div_f64(part).min(long), SHORT.1),
             // (and never longer than where none is known: others wait for the lock)
             some if some >= SHORT.0 => (some.min(long), SHORT.1),
@@ -2183,31 +2186,42 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn a_refused_lease_is_asked_for_again_after_a_short_wait() {
-        // Something has the file open, and appends nothing: another `tsvz` that waits for the lock, or a `tail -f`, beside which a long wait cost every `pop` 3 ms.
+    fn a_refused_lease_is_waited_out_but_for_another_users_file() {
+        // Something has the file open: a `gzip` that begins, say, which takes longer than 0.1 ms to write. Of another user's file no lease is ever had, and the
+        // refusal says nothing: it is cut at once. (That part takes root, which alone can be another user for a while.)
+        let looks = |other: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz");
+            std::fs::write(&p, "a\t1\n".to_string() + &"\n".repeat(96)).unwrap();
+            let (_open, file) = (File::open(&p).unwrap(), opened(&p));
+            let cuts = move || {
+                parts::LEASES.with(|leases| leases.set(true));
+                if other {
+                    // SAFETY: the system call changes the user of this thread alone, which ends here (the C library's `seteuid` changes that of every thread).
+                    let done =
+                        unsafe { libc::syscall(libc::SYS_setresuid, -1i64, 65534i64, -1i64) };
+                    assert_eq!(done, 0);
+                }
+                let looks = std::rc::Rc::new(std::cell::Cell::new(0));
+                let count = looks.clone();
+                crate::write::another_program(move |at| {
+                    count.set(count.get() + usize::from(at == "cuts"))
+                });
+                cut(&file, strict("s.tsvz", "").form, 4, 100, Beside::Nobody).unwrap();
+                looks.get()
+            };
+            std::thread::spawn(cuts).join().unwrap()
+        };
         parts::LEASES.with(|leases| leases.set(true));
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("s.tsvz");
-        std::fs::write(&p, "a\t1\n".to_string() + &"\n".repeat(96)).unwrap();
-        if !parts::local(&opened(&p)) {
+        if !parts::local(&tempfile::tempfile().unwrap()) {
             return; // (no lease is asked for)
         }
-        let _open = File::open(&p).unwrap();
-        let looks = std::rc::Rc::new(std::cell::Cell::new(0));
-        let count = looks.clone();
-        crate::write::another_program(move |at| count.set(count.get() + usize::from(at == "cuts")));
-        cut(
-            &opened(&p),
-            strict("s.tsvz", "").form,
-            4,
-            100,
-            Beside::Nobody,
-        )
-        .unwrap();
-        crate::write::another_program(|_| ());
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\t1\n");
         // (where no pause is known there are `LONG.1` looks at the least)
-        assert!(looks.get() < LONG.1 as usize, "{}", looks.get());
+        assert!(looks(false) >= LONG.1 as usize);
+        // SAFETY: the call only reads.
+        if unsafe { libc::geteuid() } == 0 {
+            assert!(looks(true) < LONG.1 as usize);
+        }
     }
 
     #[test]
