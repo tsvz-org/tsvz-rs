@@ -349,15 +349,27 @@ pub(crate) fn sync(file: &File, how: fn(&File) -> io::Result<()>) -> io::Result<
 /// nothing. A file system that knows no such question says so with the errors of [`CANNOT_SYNC`]. An error is told once:
 /// NFS goes on answering every close with it until a sync has taken it, that of an old write (a server that was away for a
 /// moment) too, and each later one would be refused for it (read from the kernel's source, not run on a share). So
-/// [`Writer::write_batch`] writes what is refused once more. (macOS asks a file system only as the last descriptor goes:
-/// nothing is learnt there.)
+/// [`Writer::write_batch`] writes what is refused once more.
+///
+/// macOS asks a file system for it only as the last descriptor of the open file goes, and the lock with it: a file on NFS is
+/// synced there instead, which costs each write one more trip to the server and its disk.
 pub(crate) fn taken(file: &impl std::os::fd::AsRawFd) -> io::Result<()> {
     // SAFETY: fcntl makes a new descriptor of the one that `file` keeps open, and close closes that one alone.
-    unsafe {
+    #[cfg(not(target_vendor = "apple"))]
+    let taken = unsafe {
         let copy = libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0);
-        if copy < 0 || libc::close(copy) == 0 {
-            return Ok(()); // (no descriptor to spare says nothing of the file)
-        }
+        copy < 0 || libc::close(copy) == 0 // (no descriptor to spare says nothing of the file)
+    };
+    // SAFETY: an all-zero statfs is valid, fstatfs only writes to it, and fsync only uses the descriptor.
+    #[cfg(target_vendor = "apple")]
+    let taken = unsafe {
+        let mut fs: libc::statfs = std::mem::zeroed();
+        let nfs = b"nfs\0".map(|b| b as libc::c_char);
+        let asked = libc::fstatfs(file.as_raw_fd(), &mut fs) == 0;
+        !(asked && fs.f_fstypename.starts_with(&nfs)) || libc::fsync(file.as_raw_fd()) == 0
+    };
+    if taken {
+        return Ok(());
     }
     let e = io::Error::last_os_error();
     // SAFETY: fsync only uses the descriptor.
@@ -866,8 +878,11 @@ pub(crate) fn another_program(act: impl FnMut(&str) + 'static) {
 
 /// Where another program can come between two steps of an append, for a test ([`MEANWHILE`]): once the
 /// parts are `listed`, the part `opened`, or found `gone`, its size `sized`, and while a file that did not
-/// hold still is `waited` for.
-fn meanwhile(_at: &str) {
+/// hold still is `waited` for. And of a rewrite ([`crate::inplace`]): as it looks whether another program appends (`waits`) and has the
+/// server asked (`asks`), once its room is `tried` and its end `looked` at, as it `places` the first copy, that `copied` and the content `written`,
+/// without room the old content `kept` before it is written over, and, before each look for what came, as it `cuts` the file, as it waits for
+/// one that is at work (`settles`), and before it makes `sure` of the end that it is to cut at.
+pub(crate) fn meanwhile(_at: &str) {
     #[cfg(test)]
     MEANWHILE.with(|m| {
         if let Some(act) = m.borrow_mut().as_mut() {

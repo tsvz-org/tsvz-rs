@@ -10,7 +10,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   in-place rewrite part way, and a delete made in that moment can be lost. (Since 0.2.13 a read that a rewrite overtook
   is made again, ten reads in all. What is left is a read that begins once a rewrite has begun to write and ends before it cuts
   the file, or before it is done where the new content is no shorter: nothing that the read looks at changes meanwhile. That is
-  microseconds on a local disk, and longer where the write is held up.) Compatibility needs nothing on Linux:
+  microseconds on a local disk, and longer where the write is held up. Since TSVZ.py 5.31 and tsvz-rs 0.2.15 the file says every row at
+  each step of a rewrite, so this is left beside older ones, and where a disk has no room for a second copy.) Compatibility needs nothing on Linux:
   tsvz-rs's whole-file write lock conflicts with every 5.3 lock (its appends now also wait for Python readers,
   since byte 0 is inside its whole-file lock: slower, not wrong). On macOS tsvz-rs takes `flock` as 5.3 does (since
   0.2.0), which also excludes 5.2's `lockf` (TSVZ's macOS CI job checked it, 2026-11-04), so it holds there too.
@@ -60,13 +61,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: tsvz-rs checks the four kinds that the specification names. The others are TSVZ.py's own, and neither tool writes such lines.
 - Revisit when: somebody uses such lines with tsvz-rs.
 - Approved: chief's decision C1601, 2026-12-27, not the user's words. To undo, the user says: "tsvz-rs Q19 again".
-
-### `verify -q` says nothing of checksum lines that it did not check
-- Kind: deferred
-- What the operator sees: `tsvz verify -q` exits 0 without a word on a store whose `md5`, `sha1` or `sha512` lines it did not check.
-- Why: `-q` drops warnings.
-- Revisit when: 0.2.15: say it under `-q` too.
-- Noted: 2026-12-27, found by the review of 0.2.14; a deferral, not asked.
 
 ### Where neither file lock exists, a multi-threaded process can lose its write lock for a moment
 - Kind: known limitation
@@ -170,92 +164,231 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   says: "a pop through tsvz serve must never lose its row to a kill", or "a delete must hold while a popped row is put
   back".
 
-### A `scrub` killed while it rewrites a part in place can leave a store whose reads miss rows
-- Kind: deferred
-- What the operator sees: after a SIGKILL, an out-of-memory kill or a power cut in the middle of a `scrub`, a part can be
-  half rewritten: the new bytes, then the rest of the old ones. In a store of several parts that is compacted in place a
-  read can then miss rows, says only `ignored N uncommitted bytes`, and exits 0 (5 of 6 kills of a store of 250,001 rows:
-  about a tenth of them missing). Such a store is compacted in place where no number is free between its parts (1, 2, 3),
-  and, with free numbers (10, 20, 30), where no new part can be had: on a file system without hard links, and in a `scrub`
-  by a user outside the group of the parts before the newest, where those have an access control list. A store of one part
-  kept every value in 30 kills, though 6 were half rewritten; another shape could lose rows. A `clear` cut before it was
-  done leaves the rows there. The same whether a handler or the command scrubs.
-- The way out: the scrub's whole new content lies beside the part, in `PART.scrub-<time>-<pid>-<n>.<ext>`, a store of its
-  own that `tsvz read` shows. Take it only where rows are missing: a `scrub` that was cut before it came to the part, by a
-  Ctrl-C too, leaves the part whole and that copy beside it, and rows written since the scrub began to read are not in it.
-  Stop the programs that write to the store and put that content in the part's place, with
-  the part's owner and mode. The copy is never compressed: for a compressed part compress it first (`zstd < COPY > PART`),
-  or the store reads as empty there. A `scrub` of a store of one part on a full disk, or in a directory that takes no file from
-  its user, warns that it writes no such copy (one that has to keep a `.damaged-` copy fails there instead).
-  And give `tsvz serve` time before a SIGKILL (systemd's `TimeoutStopSec`).
-- Why: a rewrite in place is not crash-atomic (§19.8), and a file put in the part's place by a rename would lose what
-  other writers append to the old one. TSVZ.py had the same limit up to 5.30; since 5.31 it writes the new
-  content behind the old one first (§19.8), which tsvz-rs does not do yet.
-- Revisit when: 0.2.15: take that way of rewriting over from TSVZ.py.
-- Was a known limitation: chief's decision C1131, 2026-12-23, not the user's words (to undo it then: "a read must fail
-  when a scrub was cut"), widened by a directory that takes no file, and the way out with its warning, by chief's decision
-  C1427, 2026-12-25 (to undo then: "tsvz-rs Q18 again"), until C1603, 2026-12-27, chief's decision, not the user's words;
-  to undo: "tsvz-rs Q23 again".
-
-### A `clear` of a store of several parts deletes a new value of an old key that comes while it reads
-- Kind: deferred
-- What the operator sees: a store of several parts holds `k`; a `tsvz set STORE k new` answers 0 while a `clear` of the store reads it,
-  and after the `clear` `k` is gone. A row of a key that the store did not hold stays. 0.2.13 does the same. A `clear` of a store of
-  one part that is not a loose file keeps the new value (since 0.2.14).
-- The way out: set the value again after the `clear`, or let no program write while it runs.
-- Why: such a `clear` appends a deletion for each key that it read, behind whatever was appended meanwhile.
-- Revisit when: 0.2.15: delete no key that was written since the `clear` read the store.
-- Noted: 2026-12-27, found by the review of 0.2.14; a deferral, not asked.
-
-### A `scrub` beside a program that appends with `>>` without a pause gives up
-- Kind: deferred
-- What the operator sees: exit 1, `the store kept changing`, and nothing is rewritten, as long as a program appends to the store with
-  `>>` without a pause (0.2.14: 146 of 152 tries; TSVZ.py 5.32: none).
-- The way out: stop that program for the `scrub`, or have it write with `tsvz set` or `append`, which wait for the rewrite.
-- Why: a row that comes while the new content is written has the old content put back and the store read again. TSVZ.py moves such rows up
-  behind the new content and then cuts.
-- Revisit when: 0.2.15: move the late rows up and then cut, as TSVZ.py does, together with the crash-safe rewrite (the entry "A `scrub`
-  killed while it rewrites a part in place", C1131).
-- Noted: 2026-12-27, found by the review of 0.2.14; a deferral, not asked.
-
 ### From a Mac, a write to a full or over-quota NFS share can be answered and never stored
 - Kind: deferred
 - What the operator sees: `set`, `append` or `delete` exits 0 though the server refused the bytes as the file was closed; a `pop` prints a
-  row that stays in the store, or loses one whose output went to a file on such a share. (On Linux such a write fails since 0.2.14.)
+  row that stays in the store, or loses one whose output went to a file on such a share. Since 0.2.15 such a file is synced before
+  that, which should make the write fail, as on Linux: not run on a Mac.
 - The way out: keep the store, and what a `pop` prints, on a local disk, or on a share with room.
 - Why: macOS asks the file system for that answer only as the last descriptor of the open file goes. The lock is let go of by then, so
-  that the write could not be taken back. (Not run on a Mac.)
-- Revisit when: 0.2.15: try an fsync before the lock goes (not run).
+  that the write could not be taken back.
+- Revisit when: somebody can run it from a Mac on a full share; this entry ends where the write fails there.
 - Noted: 2026-12-25, found by a second reading of 0.2.12; a deferral, not asked.
-
-### In a user namespace, a `scrub` of several parts can fail with `Invalid argument`
-- Kind: deferred
-- What the operator sees: in a rootless container, say: the parts before the newest have one access control list that names a user or
-  group with no number in the namespace; a `scrub` that writes a new part exits 1, `Invalid argument (os error 22)`, and writes nothing. 0.2.13, which
-  did not look at lists, went through. (Run with `unshare -U -r` in a container, 2026-12-27.)
-- The way out: `scrub` outside the namespace, or take the lists away (`setfacl -b`).
-- Why: such an entry reads back without a number, and a list with it cannot be set on the part that is written.
-- Revisit when: 0.2.15: refuse such a `scrub` in words that say this, one that compacts in place too.
-- Noted: 2026-12-27, run for the review of 0.2.14; a deferral, not asked.
 
 ### A `scrub` or `clear` beside a program whose writes no lock holds back can give up, or lose a row
 - Kind: known limitation
 - What the operator sees: nothing holds back a program that takes no lock (`>>`). What it appends while a `scrub` or `clear` reads
-  a store of one part stays (since 0.2.14; not for a `clear` of a loose file, below). What it appends while the file is rewritten
-  stays, and counts as a try: where that happens three times, both exit 1 (`the store kept changing`) and rewrite nothing.
-  A row that comes in the instant between the last look at the file's size and the cut is lost. That is 2 µs, as before 0.2.14
-  (TSVZ.py 5.32: 3 µs): 29 rows in 14,357 scrubs beside 100 to 11,700 rows a second; beside 100 a second, reckoned from that
-  instant, one row in some 5,000 scrubs that have something to cut. A `scrub` now gets to that instant more often than
-  0.2.13's, which often gave up first. On macOS one that comes while a rewrite makes the file longer can be lost too. In a
-  loose file a `clear`, and a `delete` where it has one column, count every row that comes while they read as a try, on a
-  cifs (SMB) mount of a Linux client before 7.0 those of `tsvz set` too.
-- The way out: write with `tsvz set` or `append`; on such a mount, or with `>>`, stop the writers for the scrub.
-- Why: a rewrite in place cannot hold back an append that takes no lock.
+  a store of one part, or while a file is rewritten, stays (not what comes while a `clear` of a loose file reads, below).
+  **What is lost:** a row that comes between the last look at the end of the file and the cut, some 1 to 3 µs on a local disk
+  (without room for a copy: between that look and the write of a longer content), or, where a busy machine stops the
+  `scrub` just there for some milliseconds, all that came then. The cut waits for a pause: until no row has come for a quarter to a
+  half of the longest pause seen so far (4 ms at most), or for 2 to 4 ms where no such pause is known. **Where none comes within
+  1 s** (a program without a pause, and also even rows from some 1,000 a second on) a plain store is not cut and no row is lost: the
+  `scrub` exits 0, and the file stays longer, by about its own length, and once more with each `scrub` that is not cut either. What
+  is left are lines that begin with `#_rewriting_#`, which every reader passes over. A compressed store has nothing that every reader
+  passes over: it is cut all the same, and a row can be lost. Beside such a program others can wait up to 1 s longer for the lock.
+
+  Measured on Linux, `scrub`s of a store of 8 KB or 1 MB beside `>>`, on a disk of the machine's own unless said
+  (0.2.14 beside as many `scrub`s unless said; "longer": the file was not cut):
+
+  | beside | 0.2.15 lost a row | 0.2.14 lost a row |
+  |---|---|---|
+  | what scripts and loggers write (bash loops, Python's logging, a test program that writes as they do: 1 to 20 rows at a time, 2 to 100 ms between) | 5 of 7,500 | 23; gave up in 1,635 |
+  | single rows at an even pace, 1,000 a second, on one processor | 3 of 1,100 (10 longer) | none; gave up in 376 |
+  | the same, 3,333 a second (8 KB) | none of 300 (104 longer) | none; gave up in 110 |
+  | single rows at an even pace, 4,000 a second (1 MB), on 2 and 4 processors | 10 of 600 (2 longer) | none; gave up in all 600 |
+  | the same, 10,000 a second (8 KB) | 41 of 600 (33 longer) | none; gave up in 598 |
+  | a program without a pause, on 2 and 4 processors | 22 of 1,000 (72 longer; on 32 processors 22 of 30) | none; gave up in 999 |
+  | `.gz`: in twos, or even, 1,000 to 3,000 a second | none of 1,000 | 3; gave up in 142 |
+  | `.gz`: 10,000 a second; without a pause | 11 of 200; 4 of 40 | not measured |
+  | NFS, the program on this host, 60 to 1,000 a second, `sync` and `async` | 5 of 1,800 | 34 of 1,000; gave up in 425 |
+  | NFS, the program on another host (a second mount), 2 to 20 a second | 3 of 840 | 93; gave up in 40 |
+  | the same, 100 a second | gives up in 40 of 40: exit 1, nothing changed | 30 of 40; gave up in 37 |
+
+  **What another host appends to a store on NFS with `>>` can be lost at any time:** an NFS client writes an append where it last saw the end of
+  the file, so that two hosts write over each other, whatever runs, and one that has just looked as a `scrub` cuts the file goes on
+  behind zero bytes. A `scrub` asks the server where the file ends before it puts anything behind that, and before the cut. Beside a
+  program on another host that appends more than some 30 rows a second it gives up before it writes, exit 1.
+  A `clear` does not give up for such a program.
+  In a loose file a `clear`, and a `delete` where it has one column, are tried again for a row that comes while they read, on a
+  cifs (SMB) mount of a Linux client before 7.0 also for one of `tsvz set`. A `scrub` or `clear` is also tried again for a line that is not
+  whole. After three tries they exit 1 (`the store kept changing`; a `delete` says `the file`) and rewrite nothing. A deletion (a key alone)
+  that comes while a `clear` of a loose file writes is kept, and reads as a row there.
+- The way out: write with `tsvz set` or `append`, from any host; on such a mount, or with `>>`, stop the writers for the scrub.
+- Why: a rewrite in place cannot hold back an append that takes no lock, and NFS has none that the server puts at the end.
 - Revisit when: somebody's nightly `scrub` fails this way, or loses a row.
 - Approved: chief's decision C1252, 2026-12-24, not the user's words. To undo, the user says: "no entry for it".
   Narrowed in what is lost, widened in what counts as a try: chief's decision C1427, 2026-12-25; to undo: "tsvz-rs Q18 again".
   The figures since 0.2.14 and that a `scrub` meets the instant more often: chief's decision C1602, 2026-12-27, not the user's
-  words; to undo, the user says: "a scrub gives up as soon as it sees a writer without the lock".
+  words; to undo, the user says: "a scrub gives up as soon as it sees a writer without the lock". Narrowed in 0.2.15: a row that
+  comes while the file is rewritten no longer counts as a try, and none of those is lost on macOS either (read, not run). Widened in 0.2.15: beside a program that
+  never pauses a row can be lost where 0.2.14 gave up, and the deletion beside a `clear`: chief's decision C1640, 2026-12-27, not the
+  user's words; to undo: "a scrub gives up as soon as it sees a writer without the lock". Chief's C1730 (2026-12-28) decided the figures of the cut
+  as first built. Widened to even rows, 4,000 to 10,000 a second: chief's decision C1814, 2026-12-29, not the user's words; to undo: "both wait for a cut that
+  knows an even stream and cuts right behind a row there". The cut built anew, its other figures, the file left longer and what another host appends: the main
+  session's calls of 2026-12-28 and 2026-12-29, not the user's words.
+
+### One long pause can make a `scrub` wait 1 s and leave the file longer
+- Kind: deferred
+- What the operator sees: beside a program that pauses once and then appends without a break, or an even stream on a busy machine, a `scrub` can hold the lock for up to 1 s and leave the file longer; no row of a plain store is lost by it.
+- The way out: `tsvz append`, or `scrub` while that program is still.
+- Why: the longest pause seen sets how long the cut waits, and what comes after it may never pause that long again.
+- Revisit when: 0.2.16 looks at the cut from the top.
+- Noted: 2026-12-29.
+
+### A `scrub` beside a program that appends in blocks can drop half a line
+- Kind: deferred
+- What the operator sees: a program whose `>>` output is written in blocks (as most programs do where it is no terminal) ends a write within a line; the half
+  line that stands at the end as a `scrub` reads the file to rewrite it is dropped, and its other half becomes a line of its own: 189 rows in 701
+  scrubs beside 4 KiB every 2 ms. 0.2.14 and TSVZ.py do the same.
+- The way out: write whole lines (`stdbuf -oL`, `tsvz append -`), or stop the writer for the scrub.
+- Why: a line without its end is taken for one that a killed program left.
+- Revisit when: the next version, which is to keep the half line behind the new content.
+- Noted: 2026-12-27.
+
+### A rewrite that is killed, or cut by a power failure, can in rare shapes leave a row too many or an old one
+- Kind: known limitation
+- What the operator sees: with room for the new content twice, a kill in a `scrub`, or in a `delete` or `pop` in a file of one column, leaves no
+  other row missing. In rare shapes a kill or a power cut can leave a row too many (a `.tsv.gz` job list whose last line has no end: `job1job1`), a
+  deleted row again, an older value or a changed cell, and a power cut in a compressed part can lose a row. TSVZ.py since 5.31 does the same.
+  And where more than 4 KiB of rows come from a program that takes no lock (`>>`) in the moment before the new content is first written, some 0.1 ms, a key that they
+  set reads as before until the rewrite is done, and for good after a kill. A kill on a share can also leave zero bytes in a plain store (3 of 85 kills): reads
+  warn of them until the next `scrub`; under `#_on_corruption_# stop` they end there, and a row written then is not shown and that `scrub` drops it: `scrub`
+  before writing again. On a share that is mounted `sync` see the next entry too.
+- The way out: `scrub` again, and look at the rows that were written around that time.
+- Why: a kill ends a write between two pages, and a disk that loses its power may keep any of the pages that were not synced.
+- Revisit when: somebody meets it.
+- Approved: chief's decision C1640, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "look for a rewrite that leaves none of these".
+  The sentence on more than 4 KiB of rows: chief's decision C1730, 2026-12-28, not the user's words. The sentence on zero bytes on a share: the main session's
+  call of 2026-12-28, not the user's words.
+
+### On a share that is mounted `sync` a killed rewrite can leave a line that nobody wrote
+- Kind: known limitation
+- What the operator sees: a `scrub`, or a `delete` or `pop` in a file of one column, on a network mount with the option `sync` (on NFS `noac` too) is killed within a write.
+  A line made of the pieces of two, nearly always with a long run of `#` in it, can then stand in the file, or a long row can be cut short: in a job list a job that
+  nobody queued, which the next `pop` can give and a `scrub` keeps. No row is gone. (On a real share mounted `sync`: such a line after 0 of 97 kills within a
+  `delete` or `pop`; 0.2.14 4 of 99. On a stand-in share with 1 MiB writes 6 of 24 kills placed within a write left one.)
+- The way out: delete that line by hand, or set the row again.
+- Why: each write waits for the server there. Page by page, which leaves no such line, a rewrite of 1 MB held the lock 3.9 s; in pieces of what the mount writes
+  with one call 0.17 s.
+- Revisit when: somebody finds such a line.
+- Approved: 2026-12-29, chief's decision C1789 (not the user's words; the user is told). The user did not ask for it. Undo: "page by page on `sync` mounts too, with
+  those seconds under the lock".
+
+### After a killed `scrub` a large store can be slow to read for TSVZ.py until the next one
+- Kind: deferred
+- What the operator sees: a `scrub`, or a `delete` or `pop` in a file of one column, that is killed in the moment before its first copy is there (3 of 180 kills of a `scrub`
+  of 40 MB, drawn evenly over its time) leaves up to as many empty lines in the file as the new content has bytes. No row is wrong or missing, but TSVZ.py takes some
+  1.5 µs for each: a `get` took 26 s of processor time in place of some 3. A program that keeps the store open with TSVZ.py needs memory for them too, 0.9 GB for 8 MB. `tsvz` took 0.4 s
+  for 0.1, and 0.2.14 could leave such a store with rows missing.
+- The way out: `tsvz scrub` once.
+- Why: a kill can cut a line of any other kind in its middle, and it would then take the next row of a program that appends with `>>`.
+- Revisit when: TSVZ.py passes over a run of empty lines at once, planned for 5.35.
+- Noted: 2026-12-28, found by the last reading of 0.2.15.
+
+### A `scrub` that finds a full NFS share only as it writes can leave the file longer
+- Kind: deferred
+- What the operator sees: the room is tried before a `scrub` writes to the store. Where another program takes the last of it after that, where the quota is that of
+  the store's owner and somebody else runs the `scrub` (or one who may not give a file the store's group), or where the store's folder takes no file (some servers
+  make none once the quota is used up), a `scrub`, or a `delete` or `pop` in a file of one column, exits 1 and the file can keep up to twice its length and
+  some 20 KiB in empty lines and zero bytes. Every row in it is there; the store can read as damaged, as after a killed `scrub`. An `.xz` store reads slowly with
+  such zero bytes in it (18 s for 2 MB of them; 0.2.14 after a killed `scrub` too). The next `scrub` with room
+  mostly ends it; it can exit 1 once more and leave a `.damaged-` copy; where the folder takes no file it cannot make that copy and stops: somebody who
+  may write there runs it then.
+- The way out: make room, then `scrub`.
+- Why: NFS counts a refused write in the file's length, and the write does not say how far it got.
+- Revisit when: the next version.
+- Noted: 2026-12-28.
+
+### The next append makes a row of a compressed store's last line that has no end
+- Kind: known limitation
+- What the operator sees: a `.tsvz.gz`, `.bz2`, `.xz` or `.zst` whose last line has no end (a store that was half written when it was compressed, or `printf ... |
+  gzip`) reads without that line, and the next `tsvz set` or `append` completes it: it is a row from then on. In a plain `.tsvz` the append takes such a line away.
+  TSVZ.py does the same.
+- The way out: `scrub` such a file before anything writes to it: that drops the line.
+- Why: nobody can tell there whether the line was never finished or only never ended.
+- Revisit when: somebody meets it.
+- Approved: chief's decision C1754, 2026-12-28, not the user's words. The user did not ask for it. To undo, the user says: "the last piece of a compressed file is
+  written anew at an append". The other three (`.bz2`, `.xz`, `.zst`): chief's decision C1768, 2026-12-28, not the user's words; to undo: "the entry names .gz alone".
+
+### After a killed `scrub` a compressed store that stops at damage takes a row that no read shows
+- Kind: deferred
+- What the operator sees: a compressed store (`.tsvz.gz`, `.tsvz.zst`, `.tsvz.bz2`, `.tsvz.xz`, or one of the `.csvz`, `.nsvz` and `.psvz` kind) under `#_on_corruption_# stop` can read
+  as damaged after a killed `scrub`. A `set` exits 0 then, but no read shows its row, and the next `scrub` drops it; the `.damaged-` copy that this one leaves keeps its bytes,
+  but a read of it stops at the same place. 0.2.14 does the same.
+- The way out: `scrub` before anything writes to the store again.
+- Why: under `stop` a read ends at the damage, and what is appended comes behind that.
+- Revisit when: the next version.
+- Noted: 2026-12-28.
+
+### A rewrite on a share whose server writes each block anew can fail after its copy is there
+- Kind: known limitation
+- What the operator sees: on a network mount whose server writes each block anew (btrfs, ZFS), and nearly full, a `scrub` or a `clear` can exit 1 with
+  `the part can be damaged`: the file is longer by up to twice its length and some 20 KiB, and it can hold a line that nobody wrote: pieces of two lines,
+  on a share that is mounted `sync` with a long run of `#` between them; else it looks like any other line, so in a job list a later `pop` can give a job
+  that nobody queued. Every other row is in it. On NFS with the server on btrfs, room 1.3, 1.8 and 2.5 times, of 120 `scrub`s 16 left such a line, and
+  none lost a row (0.2.14: rows lost or changed by 69 of 120).
+  A `delete` or a `pop` in a file of one column, a job list, asks there for room for the content twice, as on btrfs and ZFS: without it the command
+  exits 1 (`No space left on device` or `Disk quota exceeded`) and changes nothing, unless all that changes lies in the file's last block of 4 KiB (its last 1 to 4,096 bytes), which goes over
+  the old content without asking. With that room it can still fail half way on a mount with `sync`: the job can be out of the file (the message names
+  it), and a line that nobody wrote can stand in it, with a long run of `#`. On NFS with the server on btrfs, a list of 1 MB, `pop`s that went through,
+  were refused and failed so: none, 35 and 25 of 60 with room for 2.5 times the list; 7, 20 and 13 of 40 with 3 times; 34, 2 and 4 of 40 with 4 times
+  (0.2.14 with 2.5 times: all through). On other mounts none failed so, at 1.3 to 4 times.
+  bcachefs and a Mac, its network mounts too, are asked for the room once: bcachefs and those mounts were not run; on APFS with room for 1.2 to 3 times the
+  store nothing was damaged.
+- The way out: make room (on a mount with `sync` 4 times the list was not always enough), take the last job (`tsvz popitem`, which in a plain list of different names needs none), or run `tsvz` on the server itself, where btrfs is asked for
+  the room twice and no `pop` failed half way (1.3 to 2.5 times). After a failure put back the job that the message names (`tsvz append`), delete a line
+  that nobody wrote by hand before the next `pop`, then `scrub`: a `scrub` keeps the line.
+- Why: a client cannot tell which servers write so, and to ask for room twice would refuse what goes through on the others. A made-up line in a job list
+  is worse than a refusal: it is a job that a later `pop` hands out and a program runs.
+- Revisit when: somebody loses a job so, or 0.2.16's synced filler ends the made-up lines.
+- Approved: the user, 2026-12-28: "Once on a share": "One text's room is enough on a share, as in 5.34; the damage on a btrfs or ZFS server (a job taken out
+  though the command failed, made-up lines) is written down as a known limitation." Not the option that was recommended. That a `delete` or a `pop` of a
+  job list asks for room twice: the user, 2026-12-29: "Job lists ask twice (Recommended)": "Only a file of one column (a job list) asks for the room twice: a `pop` or `delete` without that room
+  exits 1, says so and changes nothing, also on an ext4 or XFS server with room between once and about twice the list. Every store, `scrub` and `clear` stays as picked." What is said of bcachefs and a Mac: the main session's call, not the user's words.
+
+### Without room for the new content twice, a kill can leave a store of one part half written
+- Kind: known limitation
+- What the operator sees: on a full disk, over a quota or under `ulimit -f`, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column writes
+  over the old content at once, but for the file systems of the entry "On btrfs, ZFS, a Mac ..." below, and under `ulimit -f` on those too
+  (a longer content is refused, exit 1, where the disk has not the blocks that it adds and one more);
+  killed there, or cut by a power failure, it leaves the file half written: rows are missing or old, and a line can be pieced together from two (a key, a
+  value or a job that nobody wrote; 0.2.14 the same). A write that fails before the cut is undone;
+  TSVZ.py 5.31 to 5.33 do not undo it. Under `ulimit -f` 0.2.14 still kept a copy beside the store.
+- The way out: make room first; the disk needs the size of the store once more.
+- Why: a disk that cannot hold both has a moment with neither, and to refuse would take away the `scrub` that makes room.
+- Revisit when: somebody loses rows so.
+- Approved: chief's decision C1640, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "refuse a rewrite without room for both".
+  That a longer content is refused where the disk has not its added blocks: the main session's call of 2026-12-28, not the user's words. That a line can be
+  made of the pieces of two: chief's decision C1768, 2026-12-28, not the user's words; to undo: "the entry's old words".
+
+### A `pop` from a file of one column whose rewrite fails can have taken its row
+- Kind: known limitation
+- What the operator sees: exit 1, and the error names the row (`job1 was not given, but can be out of the file`), where the old content could not be put
+  back, or the last step (the cut, its sync) failed. Any other error leaves the row in the file. TSVZ.py since 5.33 names it too.
+- The way out: look for the row; put it back by hand. Keep a queue in two columns: there a `pop` appends one line.
+- Why: the row is out of the file before the disk has said that it is.
+- Revisit when: somebody loses a job so.
+- Approved: chief's decision C1640, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "a line that deletes in a file of one column".
+
+### On btrfs, ZFS, a Mac and network file systems nothing is rewritten without room for the new content twice
+- Kind: known limitation
+- What the operator sees: on btrfs, ZFS and bcachefs, on a network mount (NFS, SMB, Lustre, GPFS, BeeGFS, Ceph, AFS, OrangeFS, WekaFS, PanFS, 9p, virtiofs, sshfs,
+  GlusterFS) and on a Mac, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column exits 1 on a full disk or over a quota (`No space left on device` or
+  `Disk quota exceeded`) and changes nothing, unless all that changes lies in the file's last block of 4 KiB (0.2.14 refused a `scrub` there, not the others); on btrfs
+  and ZFS also with room for one copy of the new content and not for two, and on a network mount so a `delete` or `pop` in a file of one column
+  (the user, 2026-12-29: "Job lists ask twice (Recommended)"). Two copies' room on btrfs and ZFS is not part of the pick: the main session's call
+  of 2026-12-28, not the user's words; to undo: "once on btrfs and ZFS too". On NFS the last block, of the mount's write size (often 1 MiB), does not count: a small store is refused
+  with less than that free. That sentence is not part of the pick: chief's decision C1768, 2026-12-28, not the user's words; to undo: "the trial with a file decides
+  on NFS". The room is tried with a file beside the store, which goes again. On mergerfs the file system counts that it keeps the file on, and in
+  a container's own layer (overlay, or rootless podman's fuse-overlayfs) on btrfs it is refused as well. In one
+  that lies on ZFS or bcachefs it is written over, and rows can then be lost; 0.2.14 refused a `scrub` there.
+- The way out: make room first.
+- Why: such a file system writes each block anew, so that writing over the old content needs room too, and so does putting it back: on a nearly full
+  btrfs TSVZ.py 5.33 lost 3,493 to 10,000 of 20,000 rows. An overlay does not tell on which file system it lies; one on btrfs shows by its
+  count of inodes, which is 0.
+- Revisit when: somebody has to scrub such a store to get room.
+- Approved: the user, 2026-12-27: "Refuse only where unsafe (Recommended)".
 
 ### A `.zst` part whose damaged header asks for a large window ends a read where there is not that much memory
 - Kind: known limitation

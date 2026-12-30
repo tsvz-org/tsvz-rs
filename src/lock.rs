@@ -78,6 +78,19 @@ fn ask_for_its_end(mut file: &File) {
     }
 }
 
+/// Where `file`, which this process has locked, ends now, also where another host has appended to it. An NFS client (`_nfs`: [`crate::parts::on_nfs`])
+/// goes by the size and the pages that it keeps, for 3 s and more; it lets go of both, and asks the server, where a lock is taken: this one once more.
+/// Not elsewhere: an SMB client keeps each of them, and hands all to the server in one request once another host opens the file; the server refuses the
+/// second, and the first with it, and that host has the lock too (by the sources of both, not run). There the look at the end is what asks.
+pub(crate) fn end(mut file: &File, _nfs: bool) -> io::Result<u64> {
+    #[cfg(target_os = "linux")]
+    if _nfs {
+        let again = |cmd| fcntl(file.as_raw_fd(), cmd, libc::F_WRLCK as libc::c_int);
+        let _ = again(F_OFD_SETLK).or_else(|_| again(libc::F_SETLK));
+    }
+    file.seek(SeekFrom::End(0))
+}
+
 /// [`lock`] by a classic POSIX lock, behind the in-process gate.
 pub(crate) fn lock_classic(file: &File) -> io::Result<Guard<'_>> {
     let meta = file.metadata()?;

@@ -882,3 +882,64 @@ entries go last, in the same commit as the change:
 - Lesson: before you shut others out for a step, ask what their change takes back of the work done. What only adds is taken over in the short step
   that is locked anyway. (For a `scrub`, and a `clear` of a `.tsvz`, the lock of 2026-12-24 is held for the third and last read alone, no
   longer for the second.)
+
+## 2026-12-27 A rewrite says every row wherever a kill ends it
+- Changed: a rewrite in place (a `scrub`, a `clear`, a `delete` or `pop` in a file of one column) puts the new content behind the old one and
+  syncs it, then over the old one and syncs it, moves up what programs that take no lock (`>>`) have appended meanwhile, and cuts the file, as
+  TSVZ.py does since 5.31 (`src/inplace.rs`). Gone are the copy of the new content beside the part (`PART.scrub-<time>-...`), the space reserved
+  before the write, and the try that a row cost which came while the file was written. A write that fails still has the old bytes put back.
+- Why we had to change: a SIGKILL, a power cut or an out-of-memory kill in the middle of the write left the new bytes and then the rest of the
+  old ones: after 5 of 6 kills of a `scrub` of a store of several parts with 250,001 rows about a tenth of them were missing, at exit 0. And beside
+  `>>` without a pause a scrub gave up (146 of 152 tries): a row that came while the file was written had the old bytes put back.
+- Original design was wrong because: it looked at a reader beside the rewrite and at a write that fails, where the program is there to mend what
+  it did. After a kill nobody is: the copy beside the part held every row, and no reader looks there.
+- What was run: every write, cut and sync of a rewrite is recorded, and what the file holds between any two of them and at each end of a page in
+  one is read, by tsvz-rs, 0.2.14 and TSVZ.py 5.30 and 5.32; so is what a disk can hold that has all pages since the last sync but one, or one alone.
+- What is left, in both tools: a file that is longer until its next rewrite, with its keys perhaps in another order; and rare shapes in which a cut
+  rewrite shows a row too many or a cell of another row's rules (keys that end in blanks where the strip setting changed on the way, a compressed
+  part whose members split a line). Where there is no room for the content twice, the old way.
+- One more thing to know: the space that was reserved before stood for two failures that remain where the content goes over the old one at once. A
+  limit on the file's size (`ulimit -f`) can be below what other programs have made of the file, and a copy (`cp` on XFS) can share its blocks,
+  which then need room as they are written. As first built, a scrub stopped half way there, and rows were gone. So it asks for both before
+  the first byte. When a guard goes, list each failure that it stood for, and run the program against each.
+- Lesson: change a file so that it is right at every step, to readers that know nothing of the change. What needs a mend needs somebody who
+  comes to make it.
+
+## 2026-12-27 A clear of several parts deletes only what it read
+- Changed: a `clear` of a store of several parts writes its deletions once it holds the lock and has looked at what other programs have
+  appended since its read, and deletes no key that they have written since. Where a part was written anew meanwhile it reads the store again, three
+  times in all, then exits 1.
+- Why we had to change: `tsvz set STORE k new` answered 0 while the `clear` read the store, and `k` was gone after it, where a new key
+  stayed. In a store of one part the new value stays (0.2.14).
+- Original design was wrong because: a deletion names a key, not the row that was read: behind a newer row of the key it takes that one.
+- What it costs: the lock is held while the active part is read once more and compared, as a `scrub` of it does. TSVZ.py (5.32) deletes the new value.
+- Lesson: before you write what a read decided, look under the lock at what came since; a deletion by name takes whatever has that name by then.
+
+## 2026-12-27 A quiet check still says what it did not check
+- Changed: `tsvz verify -q` names the checksum lines whose algorithm it does not know (`md5`, `sha1`, `sha512`), in the words of the warning that
+  it gives without `-q`. The exit status stays 0.
+- Why we had to change: a script that ran `verify -q` got 0 and no word for a store of which nothing had been checked.
+- Original design was wrong because: `-q` drops warnings, and this was one. It is no detail of a check that was made, it says that none was.
+- Lesson: what a check left undone is part of its answer, however little the caller wants to hear.
+
+## 2026-12-27 Bulk input takes what a reader reads
+- Changed: `set -`, `append -` and `delete -` on a `.tsv`-family file take each line that a reader reads as something: `#_defaults_# ` (a blank at its
+  end) as the line of defaults and `#_defaults_#x` as a row, as TSVZ.py 5.32 does. Other lines that begin with `#` are comments, as before.
+- Why we had to change: `tsvz read f.tsv | tsvz set g.tsv -` left such a row out without a word.
+- Original design was wrong because: it copied what TSVZ.py 5.18 did with these lines, which was a slip there and is mended since. The rule beside it
+  (a line is what a reader makes of it) was right for them too.
+- Lesson: take over the reason of a behaviour, not one version's behaviour: ask what the other program meant, and write that rule once.
+
+## 2026-12-27 A failed pop names its row
+- Changed: where the rewrite that a `pop` or `popitem` makes of a file of one column fails, the error ends with `(job1 was not given, but can
+  be out of the file)`, in the words of TSVZ.py 5.33, once the new content has begun to go over the old one. The exit status stays 1.
+- Why we had to change: after an I/O error the row can be in neither place, and nothing said which one a `popitem` had taken.
+- Original design was wrong because: the error said what the disk did, not what it can have cost.
+- Lesson: an error names what is at stake, and only where it is: ask at which step a thing can be lost.
+
+## 2026-12-27 `verify` looks twice, and no more
+- Changed: damage counts where a second look finds the first of it at the same place, as in TSVZ.py 5.33. Up to 0.2.14 it looked until two
+  looks agreed on the last of it.
+- Why we had to change: beside a program that appends all the time an append is under way at every look, each at another place.
+- Original design was wrong because: it compared the end of the file, the one place that changes there. What is damaged stands before it.
+- Lesson: compare two looks at what cannot have moved, and the second one settles it.

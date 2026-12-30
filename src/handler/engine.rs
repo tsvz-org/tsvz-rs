@@ -787,7 +787,7 @@ impl Engine {
             self.batcher.barrier();
             let options = Engine::options(&st.said, &self.log);
             let mut out = Lines::default();
-            let (status, message) = ops::verify(&self.path, &options, &mut out)?;
+            let (status, message, _) = ops::verify(&self.path, &options, &mut out)?;
             Ok(Response {
                 status,
                 lines: out.0,

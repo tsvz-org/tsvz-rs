@@ -110,6 +110,19 @@ fn verify_and_parts() {
         err,
         "tsvz: s.tsvz: the store holds damaged data, which reads pass over\n"
     );
+    // So do checksum lines that it did not check, `-q` or not: the exit status says nothing of them.
+    fs::write(
+        d.path().join("s.tsvz"),
+        "#_checksum_md5_#\na\tx\n#_checksum_md5_#\tdead\n",
+    )
+    .unwrap();
+    for quiet in ["-q", "-v"] {
+        let (code, out, err) = records(d.path(), &[quiet, "verify", "s.tsvz"]);
+        assert_eq!((code, out.as_str()), (0, ""));
+        let said =
+            "tsvz: s.tsvz: #_checksum_md5_# not verified: this tsvz does not know that algorithm\n";
+        assert_eq!(err.matches(said).count(), 1, "{quiet}: {err}");
+    }
 }
 
 #[test]
@@ -1025,9 +1038,8 @@ fn a_loose_write_names_its_cells_as_a_reader_does() {
         2
     );
     assert_eq!(file(dir, "f.tsv"), "k\tv\na\t5\n");
-    // Bulk input: the `#_defaults_#` line is a record; any other line whose first field begins
-    // with `#` is skipped, though a reader reads `#_defaults_# ` as a defaults line and
-    // `#_defaults_#x` as a row (0.2.0 skipped the exact line too: docs/silent-choices.md).
+    // Bulk input: each line that a reader reads as something, `#_defaults_# ` as a line of defaults and
+    // `#_defaults_#x` as a row; the others that begin with `#` are comments.
     let all = ["--format", "records", "set", "f.tsv", "-"];
     assert_eq!(run_in(dir, &all, b"#_defaults_#\tD\n#c\tx\nb\t2\n").0, 0);
     assert_eq!(file(dir, "f.tsv"), "k\tv\na\t5\n#_defaults_#\tD\nb\t2\n");
@@ -1037,12 +1049,14 @@ fn a_loose_write_names_its_cells_as_a_reader_does() {
         run_in(dir, &del, b"#_defaults_# \tP\n#_defaults_#x\t1\n").0,
         0
     );
-    assert_eq!(file(dir, "f.tsv"), before);
+    let gone = before + "#_defaults_#\n#_defaults_#x\n";
+    assert_eq!(file(dir, "f.tsv"), gone);
     assert_eq!(
         run_in(dir, &all, b"#_defaults_#x\t1\n#_defaults_# \tP\n").0,
         0
     );
-    assert_eq!(file(dir, "f.tsv"), before);
+    let set = gone + "#_defaults_#x\t1\n#_defaults_#\tP\n";
+    assert_eq!(file(dir, "f.tsv"), set);
     // setdefault on a file that is not there names the key as a reader does, as every loose key
     // is (0.2.0 and the build before this named `a ` as given).
     assert_eq!(
@@ -2055,7 +2069,7 @@ fn a_multi_part_clear_is_synced_before_it_answers() {
         .args([
             "-f",
             "-e",
-            "trace=openat,fsync,fdatasync",
+            "trace=?open,openat,fsync,fdatasync", // (open: glibc 2.17's; not every machine has the call)
             "-o",
             "trace.txt",
         ])
@@ -2155,9 +2169,9 @@ fn a_write_fails_part_way(text: &str) {
 }
 
 #[test]
-fn a_scrub_on_a_disk_too_full_for_its_recovery_copy_still_compacts() {
-    // Scrubbing is how a full disk gets room back: with no room for the copy of the new
-    // content, a part that shrinks is rewritten in place without one, as TSVZ.py does.
+fn a_scrub_on_a_disk_too_full_for_a_second_copy_still_compacts() {
+    // Scrubbing is how a full disk gets room back: with no room for a second copy of the new
+    // content, a part that shrinks is rewritten without one, and nothing is said of it, as TSVZ.py does.
     struct Mounted(std::path::PathBuf);
     impl Drop for Mounted {
         fn drop(&mut self) {
@@ -2183,7 +2197,7 @@ fn a_scrub_on_a_disk_too_full_for_its_recovery_copy_still_compacts() {
     fs::write(dir.path().join("s.tsvz"), &content).unwrap();
     let (code, _, err) = run_in(dir.path(), &["scrub", "s.tsvz"], b"");
     assert_eq!(code, 0, "{err}");
-    assert!(err.contains("recovery copy"), "{err}");
+    assert_eq!(err, "");
     let (code, out, _) = run_in(dir.path(), &["len", "s.tsvz"], b"");
     assert_eq!((code, out.trim()), (0, "10000"));
     let (_, out, _) = records(dir.path(), &["get", "s.tsvz", "k00042"]);
@@ -2192,7 +2206,98 @@ fn a_scrub_on_a_disk_too_full_for_its_recovery_copy_still_compacts() {
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(left, ["s.tsvz"], "no recovery file left behind");
+    assert_eq!(left, ["s.tsvz"], "no other file is left");
+}
+
+/// `tsvz scrub s.tsvz` in `dir`, which may make no file longer than `limit`.
+fn scrub_within(dir: &std::path::Path, limit: usize) -> std::process::Output {
+    use std::os::unix::process::CommandExt;
+    let limit = libc::rlimit {
+        rlim_cur: limit as libc::rlim_t,
+        rlim_max: limit as libc::rlim_t,
+    };
+    let mut scrub = tsvz();
+    scrub.current_dir(dir).args(["scrub", "s.tsvz"]);
+    // SAFETY: between fork and exec only setrlimit, which is async-signal-safe.
+    unsafe {
+        scrub.pre_exec(move || match libc::setrlimit(libc::RLIMIT_FSIZE, &limit) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        });
+    }
+    scrub.output().unwrap()
+}
+
+#[test]
+fn a_scrub_without_room_for_a_second_copy_writes_over_no_part_of_several() {
+    // A kill in that write would leave the rows of that part nowhere, and hide those of the parts before it, as reads would begin there.
+    let rows = |v: &str| (0..900).map(|i| format!("k{i}\t{v}\n")).collect::<String>();
+    let parts = [
+        ("s.tsvz", "a\t1\nb\t2\n".to_string()),
+        ("s.tsvz.1", rows("old") + &rows("new")),
+        ("s.tsvz.2", "c\t3\n".into()),
+    ];
+    let long = parts[1].1.len();
+    for (limit, done) in [(long, false), (2 * long + 9999, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in &parts {
+            fs::write(dir.path().join(name), text).unwrap();
+        }
+        let out = scrub_within(dir.path(), limit);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(i32::from(!done)), "{err}");
+        assert_eq!(err.contains("File too large"), !done, "{err}");
+        for (name, text) in &parts {
+            let same = fs::read_to_string(dir.path().join(name)).unwrap() == *text;
+            assert_eq!(same, !done || *name != "s.tsvz.1", "{name} {limit}");
+        }
+        let (code, out, _) = run_in(dir.path(), &["len", "s.tsvz"], b"");
+        assert_eq!((code, out.trim()), (0, "903"));
+    }
+}
+
+#[test]
+fn a_scrub_past_a_limit_on_the_file_s_size_is_made_without_a_second_copy() {
+    // As on a full disk: `ulimit -f` leaves room for the new content, but not for it twice. The file can be longer than the limit, which
+    // other programs need not have. Where there is no room for the content either, the file stays as it was: 14 bytes are
+    // the line that a scrub begins a store with.
+    let rows = |n: usize, v: &str| (0..n).map(|i| format!("k{i}\t{v}\n")).collect::<String>();
+    let version = "#_version_#\t1\n".to_string();
+    let (old, once) = (rows(900, "old"), rows(900, "new"));
+    // (one value that has grown moves the rows behind it further back: half of the new content would go over all of the old one)
+    let long = |c: &str| format!("k0\t{}\n", c.repeat(8000));
+    let (first, others) = once.split_once('\n').unwrap();
+    let grown = format!("{first}\n{others}{}", ["a", "b", "c"].map(long).concat());
+    let grown_to = long("c") + others;
+    for (text, new, limit, done) in [
+        (old.clone() + &once, &once, old.len() + once.len(), true),
+        (old.clone() + &once, &once, once.len() + 14, true),
+        (old.clone() + &once, &once, once.len() + 13, false),
+        (once.clone(), &once, once.len() + 14, true),
+        (once.clone(), &once, once.len() + 13, false),
+        (grown.clone(), &grown_to, grown_to.len() + 14, true),
+        (grown.clone(), &grown_to, grown_to.len() + 13, false),
+        (grown.clone(), &grown_to, 10_000, false),
+    ] {
+        let what = format!(
+            "{} bytes, {} of them stay, limit {limit}",
+            text.len(),
+            new.len()
+        );
+        let dir = store(&text);
+        let out = scrub_within(dir.path(), limit);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            (out.status.success(), err.is_empty()),
+            (done, done),
+            "{what}: {err}"
+        );
+        let left = fs::read_to_string(dir.path().join("s.tsvz")).unwrap();
+        assert!(
+            left == if done { version.clone() + new } else { text },
+            "{what}"
+        );
+    }
 }
 
 #[test]
@@ -2370,6 +2475,13 @@ fn a_store_that_there_is_no_memory_to_decode_is_not_taken_for_damaged() {
 fn a_store_with_the_largest_window_is_not_taken_for_damaged() {
     // 2 GiB, as `zstd --long=31` makes it of a pipe, and 1.5, the most that `xz` takes (reserved, not used:
     // the rows are 8 bytes). The decoders refused both, and a scrub left the store without its rows.
+    // A machine where this process cannot reserve that much cannot run them (and 64 MiB over, for what the program takes beside its window).
+    let mut room = Vec::<u8>::new();
+    if room.try_reserve_exact((2 << 30) + (64 << 20)).is_err() {
+        eprintln!("skipped: not the memory for a window of 2 GiB");
+        return;
+    }
+    drop(std::hint::black_box(room));
     let rows = b"a\t1\nb\t2\n";
     // The frame's magic, no length and no checksum, the window (1 << (10 + 21)); the last block, 8 bytes as they are.
     let zst = [&b"\x28\xb5\x2f\xfd\x00\xa8\x41\0\0"[..], rows].concat();

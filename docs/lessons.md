@@ -68,3 +68,9 @@ Claude Code read returns, measured 2026-11-15), ask the user.
 - **2026-12-27 A start that can be stopped has nothing to clean up yet**: do the long part of a start before the first thing that a stop would have to undo.
 - **2026-12-27 A scrub of parts whose access lists differ changes nothing**: who may read a thing made of several is said by what they have in common; where that cannot be told, change nothing and say so: what stands serves those who read it, and a guess shuts somebody out or lets somebody in.
 - **2026-12-27 A scrub keeps what others append while it reads**: before you shut others out for a step, ask what their change takes back of the work done; what only adds is taken over in the short step that is locked anyway. (For a `scrub`, and a `clear` of a `.tsvz`, the lock of 2026-12-24 is held for the third and last read alone, no longer for the second.)
+- **2026-12-27 A rewrite says every row wherever a kill ends it**: change a file so that it is right at every step, to readers that know nothing of the change; what needs a mend (a copy kept beside it, an undo) needs somebody who comes to make it, and after a kill nobody does.
+- **2026-12-27 A clear of several parts deletes only what it read**: before you write what a read decided, look under the lock at what came since; a deletion by name takes whatever has that name by then.
+- **2026-12-27 A quiet check still says what it did not check**: what a check left undone is part of its answer, however little the caller wants to hear.
+- **2026-12-27 Bulk input takes what a reader reads**: take over the reason of a behaviour, not one version's behaviour: ask what the other program meant, and write that rule once.
+- **2026-12-27 A failed pop names its row**: an error names what is at stake, and only where it is: ask at which step a thing can be lost.
+- **2026-12-27 `verify` looks twice, and no more**: compare two looks at what cannot have moved, and the second one settles it.

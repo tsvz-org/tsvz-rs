@@ -49,128 +49,35 @@ impl Item<'_> {
     }
 }
 
-/// Where an RFC 1952 header parse is: the optional fields come in the order FEXTRA, FNAME,
-/// FCOMMENT, FHCRC.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Stage {
-    #[default]
-    Fixed,
-    XLen(Option<u8>),
-    Extra(usize),
-    Name,
-    Comment,
-    Crc(u8),
-    Done,
-}
-
-/// The optional header fields: (flag bit, the stage that reads the field).
-const FIELDS: [(u8, Stage); 4] = [
-    (4, Stage::XLen(None)),
-    (8, Stage::Name),
-    (16, Stage::Comment),
-    (2, Stage::Crc(2)),
-];
-
-/// An RFC 1952 header parsed a byte at a time, with constant work per byte, so a long or
-/// unterminated name or comment costs linear time however the bytes arrive. As zlib does, it
-/// rejects reserved flag bits and checks the header CRC when FHCRC is set.
-#[derive(Default)]
-struct GzipHeader {
-    seen: usize,
-    flags: u8,
-    stage: Stage,
-    /// CRC-32 of the header bytes before the FHCRC field.
-    crc: crc32fast::Hasher,
-    /// The FHCRC field's first byte.
-    crc_low: u8,
-}
-
-impl GzipHeader {
-    /// The stage that reads the first flagged field from `FIELDS[i]` on.
-    fn from(&self, i: usize) -> Stage {
-        FIELDS[i..]
-            .iter()
-            .find(|(bit, _)| self.flags & bit != 0)
-            .map_or(Stage::Done, |&(_, stage)| stage)
-    }
-
-    /// Take one byte: Ok(true) once the header is complete; Err(()) when the bytes are not a gzip
-    /// deflate member.
-    fn push(&mut self, b: u8) -> Result<bool, ()> {
-        self.seen += 1;
-        if !matches!(self.stage, Stage::Crc(_) | Stage::Done) {
-            self.crc.update(&[b]);
-        }
-        self.stage = match self.stage {
-            Stage::Fixed => {
-                let i = self.seen - 1;
-                if i < 3 && b != b"\x1f\x8b\x08"[i] {
-                    return Err(());
-                }
-                if i == 3 {
-                    if b & 0xe0 != 0 {
-                        return Err(()); // reserved flag bits: not a member a gzip writer made
-                    }
-                    self.flags = b;
-                }
-                if self.seen == 10 {
-                    self.from(0)
-                } else {
-                    Stage::Fixed
-                }
-            }
-            Stage::XLen(None) => Stage::XLen(Some(b)),
-            Stage::XLen(Some(low)) => match low as usize + 256 * b as usize {
-                0 => self.from(1),
-                n => Stage::Extra(n),
-            },
-            Stage::Extra(1) => self.from(1),
-            Stage::Extra(n) => Stage::Extra(n - 1),
-            Stage::Name if b == 0 => self.from(2),
-            Stage::Comment if b == 0 => self.from(3),
-            Stage::Crc(2) => {
-                self.crc_low = b;
-                Stage::Crc(1)
-            }
-            Stage::Crc(_) => {
-                if u16::from_le_bytes([self.crc_low, b])
-                    != (self.crc.clone().finalize() & 0xffff) as u16
-                {
-                    return Err(()); // the header CRC does not match
-                }
-                Stage::Done
-            }
-            stage => stage,
-        };
-        Ok(self.stage == Stage::Done)
-    }
-}
-
 /// The length of the RFC 1952 header at the start of `data`, or None when it is not all there or
-/// the bytes are not a gzip deflate member.
+/// the bytes are not a gzip deflate member. As zlib does, it rejects reserved flag bits and checks the header CRC.
 pub fn gzip_header_len(data: &[u8]) -> Option<usize> {
-    let mut header = GzipHeader::default();
-    for (i, &b) in data.iter().enumerate() {
-        if header.push(b).ok()? {
-            return Some(i + 1);
+    let flags = *data.get(3)?;
+    if !data.starts_with(b"\x1f\x8b\x08") || flags & 0xe0 != 0 {
+        return None;
+    }
+    let two = |at: usize| Some(u16::from_le_bytes([*data.get(at)?, *data.get(at + 1)?]));
+    let mut len = 10;
+    if flags & 4 != 0 {
+        len += 2 + two(len)? as usize; // (more fields)
+    }
+    for field in [8, 16] {
+        if flags & field != 0 {
+            len += memchr::memchr(0, data.get(len..)?)? + 1; // (a name, a comment)
         }
     }
-    None
-}
-
-pub(crate) struct GzipDecoder {
-    header: GzipHeader,
-    /// The raw inflater once the header is complete, and whether its deflate stream ended.
-    inflate: Option<(flate2::Decompress, bool)>,
-    trailer: Vec<u8>,
-    crc: crc32fast::Hasher,
-    size: u32,
-    done: bool,
+    if flags & 2 != 0 {
+        if two(len)? != crc32fast::hash(&data[..len]) as u16 {
+            return None;
+        }
+        len += 2;
+    }
+    (len <= data.len()).then_some(len)
 }
 
 /// An incremental decoder for one member.
 pub(crate) enum Decoder {
-    Gzip(Box<GzipDecoder>),
+    Gzip(flate2::Decompress),
     #[cfg(feature = "bzip2")]
     Bzip2(bzip2::Decompress),
     #[cfg(feature = "xz")]
@@ -185,14 +92,8 @@ pub(crate) enum Decoder {
 impl Decoder {
     pub(crate) fn new(codec: Codec) -> io::Result<Decoder> {
         Ok(match codec {
-            Codec::Gzip => Decoder::Gzip(Box::new(GzipDecoder {
-                header: GzipHeader::default(),
-                inflate: None,
-                trailer: Vec::new(),
-                crc: crc32fast::Hasher::new(),
-                size: 0,
-                done: false,
-            })),
+            // (it reads the header and checks the CRC and the length at the end)
+            Codec::Gzip => Decoder::Gzip(flate2::Decompress::new_gzip(15)),
             #[cfg(feature = "bzip2")]
             Codec::Bzip2 => Decoder::Bzip2(bzip2::Decompress::new(false)),
             #[cfg(feature = "xz")]
@@ -246,15 +147,34 @@ impl Decoder {
         out: &mut Vec<u8>,
         room: usize,
     ) -> io::Result<Option<(usize, bool)>> {
-        // Whether `out` has grown by `room` (gzip keeps its own count, the only codec of a build
-        // without features).
-        #[cfg(any(feature = "bzip2", feature = "xz", feature = "zstd"))]
+        // Whether `out` has grown by `room`.
         let full = {
             let start = out.len();
             move |out: &Vec<u8>| out.len() - start >= room
         };
         match self {
-            Decoder::Gzip(g) => g.feed(input, out, room),
+            Decoder::Gzip(d) => {
+                let before = d.total_in();
+                loop {
+                    // (64 KiB, not all that `out` has spare: this inflater zeroes the room that it is given, for each small
+                    // member as much as the largest one before it took)
+                    out.try_reserve(ROOM)?;
+                    let (at, made) = (out.len(), d.total_out());
+                    out.resize(at + ROOM, 0);
+                    let rest = &input[(d.total_in() - before) as usize..];
+                    let status = d.decompress(rest, &mut out[at..], flate2::FlushDecompress::None);
+                    out.truncate(at + (d.total_out() - made) as usize);
+                    let used = (d.total_in() - before) as usize;
+                    match status {
+                        Ok(flate2::Status::StreamEnd) => return Ok(Some((used, true))),
+                        Ok(_) => {}
+                        Err(_) => return Ok(None),
+                    }
+                    if (used >= input.len() && out.len() < at + ROOM) || full(out) {
+                        return Ok(Some((used, false)));
+                    }
+                }
+            }
             #[cfg(feature = "bzip2")]
             Decoder::Bzip2(d) => {
                 let before = d.total_in();
@@ -344,79 +264,6 @@ fn xz_error(e: liblzma::stream::Error) -> io::Error {
 
 /// The room a decoder is given at least for its output (it fills it in one step).
 const ROOM: usize = 64 * 1024;
-
-impl GzipDecoder {
-    fn feed(
-        &mut self,
-        input: &[u8],
-        out: &mut Vec<u8>,
-        room: usize,
-    ) -> io::Result<Option<(usize, bool)>> {
-        let start = out.len();
-        let mut used = 0;
-        if self.done {
-            return Ok(Some((0, true)));
-        }
-        if self.inflate.is_none() {
-            loop {
-                let Some(&b) = input.get(used) else {
-                    return Ok(Some((used, false)));
-                };
-                used += 1;
-                match self.header.push(b) {
-                    Ok(true) => break,
-                    Ok(false) => {}
-                    Err(()) => return Ok(None),
-                }
-            }
-            self.inflate = Some((flate2::Decompress::new(false), false));
-        }
-        let (z, ended) = self.inflate.as_mut().expect("set above");
-        // Fed until the input is taken and the inflater gives no more for it, or `room` is used.
-        let mut more = true;
-        while !*ended && more && out.len() - start < room {
-            let (before_in, before) = (z.total_in(), z.total_out());
-            let before_out = out.len();
-            // 64 KiB at a time, not all that `out` has spare: this inflater zeroes the room it is
-            // given each time, for each small member as much as the largest before it took.
-            out.try_reserve(ROOM)?;
-            out.resize(before_out + ROOM, 0);
-            let none = flate2::FlushDecompress::None;
-            let status = z.decompress(&input[used..], &mut out[before_out..], none);
-            out.truncate(before_out + (z.total_out() - before) as usize);
-            let Ok(status) = status else {
-                return Ok(None);
-            };
-            used += (z.total_in() - before_in) as usize;
-            self.crc.update(&out[before_out..]);
-            self.size = self.size.wrapping_add((out.len() - before_out) as u32);
-            if status == flate2::Status::StreamEnd {
-                *ended = true;
-            } else if z.total_in() == before_in && out.len() == before_out {
-                break;
-            }
-            // Input left, or the output filled its room (more may be pending).
-            more = used < input.len() || out.len() - before_out == ROOM;
-        }
-        if !*ended {
-            return Ok(Some((used, false)));
-        }
-        while self.trailer.len() < 8 && used < input.len() {
-            self.trailer.push(input[used]);
-            used += 1;
-        }
-        if self.trailer.len() < 8 {
-            return Ok(Some((used, false)));
-        }
-        let crc = u32::from_le_bytes(self.trailer[..4].try_into().expect("4 bytes"));
-        let size = u32::from_le_bytes(self.trailer[4..].try_into().expect("4 bytes"));
-        if crc != self.crc.clone().finalize() || size != self.size {
-            return Ok(None);
-        }
-        self.done = true;
-        Ok(Some((used, true)))
-    }
-}
 
 #[cfg(test)]
 enum Judged {
@@ -1733,5 +1580,7 @@ mod tests {
         ));
         let bad = [&header[..], &(crc16 ^ 1).to_le_bytes(), body].concat();
         assert_eq!(member(Codec::Gzip, &bad), Member::Bad);
+        let lengths = [&good, &bad].map(|data| gzip_header_len(data));
+        assert_eq!(lengths, [Some(12), None]);
     }
 }

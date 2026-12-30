@@ -490,70 +490,189 @@ pub(crate) fn fine_times(store: &Path) -> bool {
     fine
 }
 
-/// What tsvz relies on of the file system a statfs describes: whether it sets a directory's
-/// change time at every name made, renamed or removed in it ([`DirTrust`]), and whether it
-/// overwrites a file's blocks in place, so that the space a rewrite reserves first is really there
-/// (not a copy-on-write one, which needs new blocks to overwrite). One table, for both: a local
-/// kernel file system it knows; nothing of any other (FUSE, network, overlay, HFS+).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Fs {
-    pub(crate) dir_times: bool,
-    pub(crate) in_place: bool,
+/// Wait until a change of `dir` gets a later time than its last one, for tests that change it twice: a kernel before 6.13 takes file times from a
+/// clock that moves on once a tick, 1 to 10 ms, so two changes within one leave the same time. Where the clock is fine, there is no wait.
+#[cfg(test)]
+pub(crate) fn after_a_tick(dir: &Path) {
+    let ctime = |m: std::fs::Metadata| (m.ctime(), m.ctime_nsec());
+    let last = ctime(std::fs::metadata(dir).unwrap());
+    // (a new file has that clock's time)
+    while ctime(tempfile::tempfile().unwrap().metadata().unwrap()) <= last {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
+/// Whether a directory of the file system that `fs` describes gets a new change time at every name made, renamed or removed in it
+/// ([`DirTrust`]): a local kernel file system that is known to, and none else (FUSE, network, overlay, HFS+).
 #[cfg(target_os = "linux")]
-fn fs_of(fs: &libc::statfs) -> Fs {
-    const EXT: u32 = 0xEF53;
-    const XFS: u32 = 0x5846_5342;
-    const BTRFS: u32 = 0x9123_683E;
-    const ZFS: u32 = 0x2FC1_2FC1;
-    const F2FS: u32 = 0xF2F5_2010;
-    const TMPFS: u32 = 0x0102_1994;
-    // As 32 bits: the field is narrower, and signed, on some 32-bit systems.
-    match fs.f_type as u32 {
-        EXT | XFS | F2FS | TMPFS => Fs {
-            dir_times: true,
-            in_place: true,
-        },
-        BTRFS | ZFS => Fs {
-            dir_times: true,
-            in_place: false,
-        },
-        _ => Fs::default(),
-    }
+fn kept(fs: &libc::statfs) -> bool {
+    // ext2/3/4, XFS, F2FS, tmpfs, btrfs, ZFS. (As 32 bits: the field is narrower, and signed, on some 32-bit systems.)
+    matches!(
+        fs.f_type as u32,
+        0xEF53 | 0x5846_5342 | 0xF2F5_2010 | 0x0102_1994 | 0x9123_683E | 0x2FC1_2FC1
+    )
 }
 
 #[cfg(target_vendor = "apple")]
-fn fs_of(fs: &libc::statfs) -> Fs {
+fn kept(fs: &libc::statfs) -> bool {
     // SAFETY: f_fstypename is a NUL-terminated name within its array.
     let name = unsafe { std::ffi::CStr::from_ptr(fs.f_fstypename.as_ptr()) };
-    Fs {
-        dir_times: name.to_bytes() == b"apfs",
-        in_place: false, // APFS copies on write
-    }
+    name.to_bytes() == b"apfs"
 }
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-fn fs_of(_fs: &libc::statfs) -> Fs {
-    Fs::default()
+fn kept(_fs: &libc::statfs) -> bool {
+    false
 }
 
-fn kept(fs: &libc::statfs) -> bool {
-    fs_of(fs).dir_times
-}
+/// The file systems that write each block anew, by the type that Linux gives their mounts. A write over old content needs room there as well: on a full
+/// disk it stops half way, and the old content cannot be put back either. On every other one but those of [`SERVED`] it goes over the blocks that are
+/// there. TSVZ.py has both in one list (`_WRITES_ANEW`): change it too.
+#[cfg(target_os = "linux")]
+const WRITES_ANEW: &[&str] = &[
+    "btrfs", "zfs", "bcachefs", // (but where `nocow` is set)
+];
 
-/// The file system holding `path` ([`Fs`]); nothing known when it cannot be asked.
-pub(crate) fn fs_at(path: &Path) -> Fs {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return Fs::default();
-    };
-    // SAFETY: statfs reads the NUL-terminated path and writes the struct it is given.
-    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statfs(c.as_ptr(), &mut fs) } != 0 {
-        return Fs::default();
+/// Those that a server keeps: it may write each block anew out of sight, and other hosts can append to a file there.
+#[cfg(target_os = "linux")]
+const SERVED: &[&str] = &[
+    "nfs",
+    "nfs4",
+    "cifs",
+    "smb3",
+    "lustre",
+    "gpfs",
+    "beegfs",
+    "ceph",
+    "afs",
+    "9p",
+    "pvfs2", // (OrangeFS)
+    "wekafs",
+    "panfs",
+    "virtiofs",
+    "fuse.sshfs",
+    "fuse.glusterfs",
+    "fuse.ceph-fuse",
+];
+
+/// Whether `file` can be written over without room for more: not where [`WRITES_ANEW`] or [`SERVED`] names its file system. (One that
+/// cannot be found out is taken for one that can.)
+#[cfg(target_os = "linux")]
+pub(crate) fn overwrites(file: &std::fs::File) -> bool {
+    match type_of(file).as_deref() {
+        Some("fuse.mergerfs") => branch(file).is_none_or(|kept| overwrites(&kept)),
+        Some("overlay" | "fuse.fuse-overlayfs") => !counts_no_inodes(file),
+        kind => !kind.is_some_and(|kind| WRITES_ANEW.contains(&kind) || SERVED.contains(&kind)),
     }
-    fs_of(&fs)
+}
+
+/// Whether a server keeps `file` ([`SERVED`]).
+#[cfg(target_os = "linux")]
+pub(crate) fn served(file: &std::fs::File) -> bool {
+    match type_of(file).as_deref() {
+        Some("fuse.mergerfs") => branch(file).is_some_and(|kept| served(&kept)),
+        kind => kind.is_some_and(|kind| SERVED.contains(&kind)),
+    }
+}
+
+/// Whether a rewrite asks for room for what goes over the old content of `file` too, beside the copy's: on btrfs and ZFS, and in an overlay on
+/// btrfs, where one that asked for the copy's alone failed half way, could not put the old content back and could take a job out of its list. Not
+/// where a server keeps the file, though it may write so: a client cannot tell which does, and to ask for both would refuse what goes through on the
+/// others. A `delete` or a `pop` from a job list asks for both there all the same ([`crate::inplace`]): a line that it leaves made of two is a job.
+/// TSVZ.py has the same rule (`_ROOM_TWICE`): change both.
+#[cfg(target_os = "linux")]
+pub(crate) fn asks_twice(file: &std::fs::File) -> bool {
+    match type_of(file).as_deref() {
+        Some("fuse.mergerfs") => branch(file).is_some_and(|kept| asks_twice(&kept)),
+        Some("overlay" | "fuse.fuse-overlayfs") => counts_no_inodes(file),
+        kind => matches!(kind, Some("btrfs" | "zfs")),
+    }
+}
+
+/// Whether `file` is on an NFS mount, whose client asks the server for the file's end as a lock is taken ([`crate::lock::end`]).
+#[cfg(target_os = "linux")]
+pub(crate) fn on_nfs(file: &std::fs::File) -> bool {
+    matches!(type_of(file).as_deref(), Some("nfs" | "nfs4"))
+}
+
+/// The type of the mount that `file` is on.
+#[cfg(target_os = "linux")]
+fn type_of(file: &std::fs::File) -> Option<String> {
+    use std::os::fd::AsRawFd;
+    #[cfg(test)]
+    if ON_NFS.with(|on| on.get()) {
+        return Some("nfs4".into());
+    }
+    let read =
+        |path: &str| String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned();
+    let info = read(&format!("/proc/self/fdinfo/{}", file.as_raw_fd()));
+    mount_type(&info, &read("/proc/self/mountinfo")).map(String::from)
+}
+
+/// The type of the mount that an open file is on, of which `info` is /proc/self/fdinfo's text and `mounts` /proc/self/mountinfo's. (By the mount's
+/// number: a btrfs subvolume has a device number of its own.)
+#[cfg(target_os = "linux")]
+fn mount_type<'m>(info: &str, mounts: &'m str) -> Option<&'m str> {
+    let number = info.lines().find_map(|line| line.strip_prefix("mnt_id:"))?;
+    let of = |line: &&str| line.split(' ').next() == Some(number.trim());
+    mounts
+        .lines()
+        .find(of)?
+        .split_once(" - ")?
+        .1
+        .split(' ')
+        .next()
+}
+
+/// Whether the file system of `file` counts no inodes. An overlay (a container's own layer) gives the figures of the one that it lies on, not its
+/// type, and btrfs counts none. (So do UBIFS and JFFS2, which write anew too, and a tmpfs with `nr_inodes=0`.)
+#[cfg(target_os = "linux")]
+fn counts_no_inodes(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: an all-zero statfs is valid, and fstatfs only writes to it.
+    unsafe {
+        let mut fs: libc::statfs = std::mem::zeroed();
+        libc::fstatfs(file.as_raw_fd(), &mut fs) == 0 && fs.f_files == 0
+    }
+}
+
+/// The file that mergerfs, which joins several file systems, keeps `file` in on one of them, as it says itself.
+#[cfg(target_os = "linux")]
+fn branch(file: &std::fs::File) -> Option<std::fs::File> {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStringExt};
+    let (name, mut path) = (c"user.mergerfs.fullpath", vec![0; libc::PATH_MAX as usize]);
+    let (at, size) = (path.as_mut_ptr().cast(), path.len());
+    // SAFETY: fgetxattr reads the NUL-terminated name, and writes at most the `size` bytes that `path` has.
+    let len = unsafe { libc::fgetxattr(file.as_raw_fd(), name.as_ptr(), at, size) };
+    path.truncate(usize::try_from(len).ok()?);
+    std::fs::File::open(std::ffi::OsString::from_vec(path)).ok()
+}
+
+/// APFS writes each block anew; of others nothing is known.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn overwrites(_file: &std::fs::File) -> bool {
+    false
+}
+
+/// A Mac's APFS was not seen to fail so; of others nothing is known.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn asks_twice(_file: &std::fs::File) -> bool {
+    false
+}
+
+/// Not asked for elsewhere: how a client there sees what another host appends is not known.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn served(_file: &std::fs::File) -> bool {
+    #[cfg(test)]
+    return ON_NFS.with(|on| on.get());
+    #[cfg(not(test))]
+    false
+}
+
+/// No lock is taken for that elsewhere.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn on_nfs(_file: &std::fs::File) -> bool {
+    false
 }
 
 /// How many times this thread listed a store's parts: for tests.
@@ -586,6 +705,8 @@ thread_local! {
     static AHEAD: std::cell::Cell<i128> = const { std::cell::Cell::new(0) };
     /// Where this thread's clock stands ([`Stopped`]).
     static STOPPED: std::cell::Cell<Option<i128>> = const { std::cell::Cell::new(None) };
+    /// This thread finds every file on an NFS mount: for tests.
+    pub(crate) static ON_NFS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The unnumbered part 0 of `store`, the store's own path (§17.1).
@@ -1143,6 +1264,7 @@ mod tests {
         let before = asked();
         assert!(trust.stamp(&p).is_some());
         assert!(trust.stamp(&p).is_some());
+        after_a_tick(dir.path());
         fs::write(dir.path().join("s.tsvz.1"), "").unwrap();
         assert!(trust.stamp(&p).is_some());
         assert!(trust.stamp(&p).is_some());
@@ -1214,20 +1336,32 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn one_table_says_what_each_file_system_keeps() {
+    fn the_file_systems_whose_directories_keep_their_times_are_named() {
         let of = |f_type: u32| {
             // SAFETY: an all-zero statfs is valid.
             let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
             fs.f_type = f_type as _;
-            let fs = fs_of(&fs);
-            (fs.dir_times, fs.in_place)
+            kept(&fs)
         };
-        assert_eq!(of(0xEF53), (true, true), "ext4");
-        assert_eq!(of(0x0102_1994), (true, true), "tmpfs");
-        assert_eq!(of(0x9123_683E), (true, false), "btrfs copies on write");
-        assert_eq!(of(0x2FC1_2FC1), (true, false), "ZFS copies on write");
-        assert_eq!(of(0x6573_5546), (false, false), "FUSE");
-        assert_eq!(of(0xFE53_4D42), (false, false), "SMB2");
+        assert!(
+            of(0xEF53) && of(0x0102_1994) && of(0x9123_683E),
+            "ext4, tmpfs, btrfs"
+        );
+        assert!(!of(0x6573_5546) && !of(0xFE53_4D42), "FUSE, SMB");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_type_of_a_mount_is_found_by_its_number() {
+        // (a mount point can have " - " in its name only with its blanks as \\040)
+        let mounts = "22 1 8:2 / / rw shared:1 - ext4 /dev/sda2 rw\n36 22 0:31 / /a\\040-\\040b rw master:3 master:4 - fuse.sshfs h:/x rw\n";
+        let of = |number| mount_type(&format!("pos:\t0\nflags:\t02\nmnt_id:\t{number}\n"), mounts);
+        assert_eq!(
+            (of(22), of(36), of(3)),
+            (Some("ext4"), Some("fuse.sshfs"), None)
+        );
+        assert_eq!(mount_type("pos:\t0\n", mounts), None);
+        assert!(overwrites(&fs::File::open("/proc/self/stat").unwrap()));
     }
 
     #[test]

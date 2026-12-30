@@ -314,7 +314,7 @@ pub(crate) struct Took {
     known: Known,
     codec: Option<Codec>,
     /// They end within a line, or within a member of a compressed part.
-    open: bool,
+    pub(crate) open: bool,
 }
 
 impl Took {
@@ -322,7 +322,8 @@ impl Took {
     /// its own: whole lines, that can stand behind the part's new content as they stand behind its old one. None
     /// where it is to be read again: it does not begin with the bytes that were read; it, or what was read, ends
     /// within a line or a member; or it was written to and is no longer, as where a program that takes no lock copies
-    /// another file over it.
+    /// another file over it; or a rewrite was killed there, before it went over what was read: its first copy ([`crate::inplace`]) stands behind that then, and says the
+    /// same rows again.
     pub(crate) fn appended<'b>(
         &self,
         stamp: &Stamp,
@@ -354,6 +355,10 @@ impl Took {
             text = lines.into();
         }
         whole &= text.ends_with(b"\n");
+        // (a page of empty lines stands behind such a copy, or, but for a row that came in between, before one of TSVZ.py's; in a compressed part of
+        // zero bytes, behind ours alone)
+        let blank = if self.codec.is_some() { 0 } else { b'\n' };
+        whole &= memchr::memmem::find(rest, &[blank; 4096]).is_none();
         Ok(whole.then_some(text))
     }
 }
@@ -822,6 +827,32 @@ impl Store {
         Ok(self)
     }
 
+    /// What a reader would see of the store at `path` if `content` were all that it holds: for a check, as
+    /// [`Store::read_after`].
+    pub(crate) fn holding(path: &Path, content: &[u8]) -> Result<Store, Error> {
+        let format = name::format_of(path).ok_or_else(|| Error::BadPath(path.into()))?;
+        let options = Options {
+            scope: Scope::All,
+            ..Options::default()
+        };
+        Ok(Store::unread(path, format, options).with_part(content, true))
+    }
+
+    /// This read continued with a part that holds `content`; `first`: it is the store's first.
+    pub(crate) fn with_part(mut self, content: &[u8], first: bool) -> Store {
+        let (replay, table) = (&mut self.replay, &mut self.table);
+        replay.begin_part(&self.path, first);
+        Framer::new().push(content, &mut |l| replay.line(l, table));
+        self
+    }
+
+    /// What `lines` alone say, which another program has appended since this read: under the settings that it ended with.
+    pub(crate) fn since(&self, lines: &[u8]) -> Store {
+        let mut since = Store::unread(&self.path, self.format, Options::default());
+        since.replay.markers = self.replay.markers.clone();
+        since.with_part(lines, false)
+    }
+
     /// This read continued with `lines` as if they were appended to the last part: what a reader then
     /// reads, whatever is written there since. The store is not refreshed after it.
     #[cfg(feature = "cli")]
@@ -935,37 +966,8 @@ impl Store {
                 warnings: hold.sink(),
                 ..options.clone()
             };
-            let mut replay = Replay::new(format, options.verify, attempt.warnings.clone());
-            if !format.strict {
-                replay.lines = options.lines.clone();
-            }
-            // A loose rewrite works on the lines it keeps and reads no row: no key is wanted.
-            let no_rows = Scope::Keys(Vec::new());
-            let scope = if options.lines.is_some() && !format.strict {
-                &no_rows
-            } else {
-                &options.scope
-            };
-            let mut store = Store {
-                replay,
-                table: Table::new(scope, format),
-                path: path.clone(),
-                format,
-                options: attempt,
-                parts: Vec::new(),
-                unreadable: Vec::new(),
-                limit,
-                follow: Follow::default(),
-                took: None,
-                torn: false,
-                vanished: false,
-                overtaken: false,
-                again,
-                last: None,
-                dirs,
-                start: 0,
-                marked: false,
-            };
+            let mut store = Store::unread(&path, format, attempt);
+            (store.limit, store.dirs, store.again) = (limit, dirs, again);
             let loaded = store.load(below, &hold);
             if loaded.is_err() || store.start == 0 || store.marked {
                 hold.release();
@@ -976,6 +978,41 @@ impl Store {
             }
             below = store.start;
             dirs = store.dirs;
+        }
+    }
+
+    /// The store at `path` of which nothing is read yet.
+    fn unread(path: &Path, format: Format, options: Options) -> Store {
+        let mut replay = Replay::new(format, options.verify, options.warnings.clone());
+        if !format.strict {
+            replay.lines = options.lines.clone();
+        }
+        // A loose rewrite works on the lines it keeps and reads no row: no key is wanted.
+        let no_rows = Scope::Keys(Vec::new());
+        let scope = if options.lines.is_some() && !format.strict {
+            &no_rows
+        } else {
+            &options.scope
+        };
+        Store {
+            replay,
+            table: Table::new(scope, format),
+            path: path.to_path_buf(),
+            format,
+            options,
+            parts: Vec::new(),
+            unreadable: Vec::new(),
+            limit: None,
+            follow: Follow::default(),
+            took: None,
+            torn: false,
+            vanished: false,
+            overtaken: false,
+            again: false,
+            last: None,
+            dirs: parts::DirTrust::default(),
+            start: 0,
+            marked: false,
         }
     }
 
@@ -1448,7 +1485,7 @@ impl Store {
         self.damage().is_some()
     }
 
-    /// Where the read met damaged data last: the part and the offset.
+    /// Where the read met damaged data first: the part and the offset.
     pub(crate) fn damage(&self) -> Option<&(PathBuf, u64)> {
         self.replay.damaged.as_ref()
     }
@@ -1460,6 +1497,11 @@ impl Store {
 
     pub fn mismatches(&self) -> &[Mismatch] {
         &self.replay.mismatches
+    }
+
+    /// The warnings of checksum lines that the read did not check, one for each algorithm that this crate does not know.
+    pub(crate) fn unchecked(&self) -> &[Warning] {
+        &self.replay.unchecked
     }
 
     pub fn header(&self) -> Option<&str> {
@@ -1797,6 +1839,7 @@ mod tests {
             "nothing changed: the directory is not listed"
         );
         // A new name moves the timestamp: the directory is listed, the new part read.
+        parts::after_a_tick(dir.path());
         write(dir.path(), "s.tsvz.1", b"b\t2\n");
         store.refresh().unwrap();
         assert_eq!(store.len(), 2);
@@ -1814,6 +1857,7 @@ mod tests {
         let _ahead = parts::RunAhead::by(60);
         let mut store = Store::open(&p, Options::default()).unwrap();
         let listed = fs::metadata(dir.path()).unwrap().modified().unwrap();
+        parts::after_a_tick(dir.path());
         write(dir.path(), "s.tsvz.1", b"b\t2\n");
         fs::File::open(dir.path())
             .unwrap()
@@ -3362,6 +3406,7 @@ mod tests {
                         4 if name != "s.tsv" && parts_made < 3 => {
                             parts_made += 1;
                             part = dir.path().join(format!("{name}.{parts_made}"));
+                            parts::after_a_tick(dir.path()); // (else the directory's time can stay, and the part is not seen)
                             fs::write(&part, &text).unwrap();
                         }
                         5 => append(&part, &text.as_bytes()[..text.len() / 2]),

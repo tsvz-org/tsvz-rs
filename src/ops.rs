@@ -125,18 +125,18 @@ pub fn keys(store: &Store, out: &mut impl Out) -> Result<i32, Error> {
     Ok(status(store, 0))
 }
 
-/// `verify` of the store at `path`: one line per mismatch (§15.3), the exit status, and for status 1 why
-/// (§20.2.3). It is 4 where a digest differs, and else 1 where the read met damaged data. `options` say how it is
-/// read, but for what a check needs.
+/// `verify` of the store at `path`: one line per mismatch (§15.3), the exit status, for status 1 why
+/// (§20.2.3), and those of its warnings that say which checksum lines it did not check. The status is 4 where a digest
+/// differs, and else 1 where the read met damaged data. `options` say how it is read, but for what a check needs.
 ///
 /// A member that is cut short at the end can be an append under way, which nothing holds back while it is read:
-/// damage alone counts once a look a moment later finds the last of it at the same place, and only what that look
-/// says is said.
+/// damage alone counts where a second look, a moment later, finds the first of it at the same place, and only what that look
+/// says is said. (What another append has begun by then stands behind it.)
 pub fn verify(
     path: &Path,
     options: &Options,
     out: &mut impl Out,
-) -> Result<(i32, &'static str), Error> {
+) -> Result<(i32, &'static str, Vec<Warning>), Error> {
     let said = Arc::new(Mutex::new(Vec::new()));
     let hear = said.clone();
     let hear: WarnFn = Arc::new(move |w: &Warning| {
@@ -150,41 +150,47 @@ pub fn verify(
         warnings: options.warnings.as_ref().map(|_| hear),
         ..options.clone()
     };
-    let mut found = None;
-    let read = loop {
-        let read = Store::open(path, looking.clone());
-        let damage = match &read {
-            Ok(store) if store.mismatches().is_empty() && !store.incomplete() => store.damage(),
-            _ => None,
-        };
-        if damage.is_none() || damage == found.as_ref() {
-            break read;
+    let place = |read: &Result<Store, Error>| match read {
+        Ok(store) if store.mismatches().is_empty() && !store.incomplete() => {
+            store.damage().cloned()
         }
-        found = damage.cloned();
+        _ => None,
+    };
+    let mut read = Store::open(path, looking.clone());
+    // Where an append is under way at the second look, which is no damage.
+    let mut growing = None;
+    if let Some(found) = place(&read) {
         drop(read);
         std::thread::sleep(HOLD_STILL);
         #[cfg(test)]
         tests::act();
         said.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    };
+        read = Store::open(path, looking);
+        growing = place(&read).filter(|now| *now != found);
+    }
     if let Some(warn) = &options.warnings {
         let said = std::mem::take(&mut *said.lock().unwrap_or_else(|e| e.into_inner()));
-        said.iter().for_each(|w| warn(w));
+        let of_it = |w: &&Warning| match &growing {
+            Some((part, offset)) => w.part == *part && w.offset == Some(*offset),
+            None => false,
+        };
+        said.iter().filter(|w| !of_it(w)).for_each(|w| warn(w));
     }
     let store = read?;
     for m in store.mismatches() {
         let part = m.part.display().to_string();
         out.fields(&[&part, &m.line.to_string(), m.algo, &m.expected, &m.computed])?;
     }
-    Ok(if store.incomplete() {
+    let (code, why) = if store.incomplete() {
         (1, INCOMPLETE)
     } else if !store.mismatches().is_empty() {
         (4, "")
-    } else if store.damaged() {
+    } else if store.damaged() && growing.is_none() {
         (1, DAMAGED)
     } else {
         (0, "")
-    })
+    };
+    Ok((code, why, store.unchecked().to_vec()))
 }
 
 /// `parts`: index, the ordinal as written, path, and the flags `active` and the codec name.
@@ -370,6 +376,9 @@ pub fn setdefault(store: &Store, requested: &str, values: &[String]) -> Plan {
         let cells = row.to_vec();
         return Plan::Show { key, cells };
     }
+    if !requested.is_empty() && read(requested).is_empty() {
+        return Plan::Exit(3); // (a key of blanks alone, where they are stripped: no read shows its row)
+    }
     let written = Cells::from_values(values.iter().map(|v| read(v)));
     let width = store.width();
     let cells = Row::new(&written, &markers.defaults, markers.fill_empty, width).to_vec();
@@ -468,16 +477,10 @@ pub fn parse_records(
         }
         let no_key = || say(format!("skipped line {n}, which has an empty key"));
         if !format.strict {
-            // A loose line is read as a reader reads it (`loose::parse`): a comment, an empty line
-            // or an empty key is nothing, a `#_defaults_#` line is a record. A first field that
-            // begins with `#` and is not exactly `#_defaults_#` is skipped, even where a reader
-            // reads the line as defaults (docs/silent-choices.md).
-            let first = text.split(d as char).next().unwrap_or("");
-            if first.starts_with('#') && first != crate::loose::DEFAULTS {
-                return true;
-            }
+            // A comment, an empty line and an empty key are nothing, as to a reader.
             let Some(cells) = crate::loose::parse(&text, d, true) else {
-                if !text.trim_start_matches('\0').is_empty() {
+                let bare = text.trim_start_matches('\0');
+                if !(bare.is_empty() || bare.starts_with('#')) {
                     no_key();
                 }
                 return true;
@@ -710,7 +713,8 @@ mod tests {
         let p = d.path().join("s.tsvz");
         let mut out = Lines::default();
         let done = verify(&p, &Options::default(), &mut out);
-        assert_eq!(done.unwrap(), (4, ""));
+        let (code, why, unchecked) = done.unwrap();
+        assert_eq!((code, why, unchecked.len()), (4, "", 0));
         assert_eq!(out.0.len(), 1);
         assert!(
             out.0[0].ends_with("\t3\tcrc32\t00000000\taa3c6e15"),
@@ -791,7 +795,7 @@ mod tests {
             ..Options::default()
         };
         let mut out = Lines::default();
-        let (code, why) = verify(p, &options, &mut out).unwrap();
+        let (code, why, _) = verify(p, &options, &mut out).unwrap();
         let warned = *warned.lock().unwrap();
         (code, why, out.0.len(), warned)
     }
@@ -855,23 +859,27 @@ mod tests {
         };
         let (half, rest) = member.split_at(member.len() / 2);
         let begun = || fs::write(&p, [&member[..], half].concat()).unwrap();
-        // It is whole at the second look; or another has begun by then, whose rest is there at the third.
+        // It is whole at the second look; or another has begun by then. There is no third, however busy the store is.
         begun();
         meanwhile(vec![append(rest)]);
         assert_eq!(verified(&p), (0, "", 0, 0));
         begun();
-        meanwhile(vec![append(&[rest, half].concat()), append(rest)]);
+        let another = || append(&[rest, half].concat());
+        meanwhile(vec![another(), append(b"never looked at")]);
         assert_eq!(verified(&p), (0, "", 0, 0));
+        ACTS.with(|acts| assert_eq!(acts.take().len(), 1));
         // One that stays cut short is said, once.
         begun();
         assert_eq!(verified(&p), (1, DAMAGED, 0, 1));
-        // Damage before it is found again when that append is done.
-        begun();
-        let mut bytes = fs::read(&p).unwrap();
-        bytes[member.len() - 1] ^= 0xff;
-        fs::write(&p, &bytes).unwrap();
-        meanwhile(vec![append(rest)]);
-        assert_eq!(verified(&p), (1, DAMAGED, 0, 1));
+        // Damage before it is found again when that append is done, and when another has begun by then, which is said too.
+        for (now, warned) in [(append(rest), 1), (another(), 2)] {
+            begun();
+            let mut bytes = fs::read(&p).unwrap();
+            bytes[member.len() - 1] ^= 0xff;
+            fs::write(&p, &bytes).unwrap();
+            meanwhile(vec![now]);
+            assert_eq!(verified(&p), (1, DAMAGED, 0, warned));
+        }
     }
 
     fn popped(done: (Plan, Option<Appended>)) -> (String, Appended) {
@@ -1139,6 +1147,14 @@ mod tests {
             }
             _ => panic!("missing"),
         }
+        // A key that is stripped to nothing: no read shows its row, so none is printed, and none written.
+        assert!(matches!(
+            setdefault(&s, " ", &strings(&["v"])),
+            Plan::Exit(3)
+        ));
+        let (_d, kept) = open("#_strip_trailing_whites_#\tfalse\n");
+        let done = setdefault(&kept, " ", &strings(&["v"]));
+        assert!(matches!(done, Plan::Put { key, .. } if key == " "));
         let (_d, empty) = open("");
         // (a tab is written `<sep>`, and a reader strips what is written: it stays, and what is before it)
         for (value, read) in [("v", "v"), ("v\t", "v\t"), ("v \t ", "v \t"), ("#x ", "#x")] {
@@ -1255,28 +1271,31 @@ mod tests {
     }
 
     #[test]
-    fn loose_bulk_input_skips_the_hash_lines_tsvz_py_skips() {
-        // Bulk input keeps only the exact `#_defaults_#` of the `#` lines: a reader would read
-        // `#_defaults_# ` as a defaults line and `#_defaults_#x` as a row, and bulk input writes
-        // neither (docs/silent-choices.md).
+    fn loose_bulk_input_takes_the_lines_that_a_reader_reads() {
+        // `#_defaults_# ` is a line of defaults to a reader and `#_defaults_#x` a row; 0.2.14 left both out without a word.
         let tsv = Format {
             delimiter: b'\t',
             strict: false,
         };
-        let input = b"#_defaults_# \tP\n#_defaults_#x\t1\n#c\t1\n#_defaults_#\tP\na\tx\n";
-        let got = parse_records(input, tsv, false, Path::new("-"), None);
+        let warned = Arc::new(Mutex::new(Vec::new()));
+        let w = warned.clone();
+        let warn: WarnFn = Arc::new(move |x: &Warning| w.lock().unwrap().push(x.message.clone()));
+        let input = b"#_defaults_# \tP\n#_defaults_#x\t1\n#c\t1\n#_rotate_#\t1\n\n \t1\na\tx\n";
+        let row = |key: &str, value: &str| Record::Data {
+            key: key.into(),
+            values: strings(&[value]),
+        };
         assert_eq!(
-            got,
+            parse_records(input, tsv, false, Path::new("-"), Some(&warn)),
             [
-                Record::Data {
-                    key: "#_defaults_#".into(),
-                    values: strings(&["P"])
-                },
-                Record::Data {
-                    key: "a".into(),
-                    values: strings(&["x"])
-                },
+                row("#_defaults_#", "P"),
+                row("#_defaults_#x", "1"),
+                row("a", "x")
             ]
+        );
+        assert_eq!(
+            *warned.lock().unwrap(),
+            ["skipped line 6, which has an empty key"]
         );
     }
 

@@ -1402,13 +1402,13 @@ fn a_row_taken_and_not_printed_is_not_put_back_on_the_files_beside_a_handler_tha
 }
 
 /// Build the C `source` of a shim for `LD_PRELOAD` in `dir`, with `cc`, which the crate's own C
-/// dependencies need as well.
+/// dependencies need as well. (By name: the gcc of CentOS 7 takes C90 by default.)
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn shim(dir: &Path, source: &str) -> PathBuf {
     let (c, so) = (dir.join("shim.c"), dir.join("shim.so"));
     fs::write(&c, source).unwrap();
     let built = Command::new("cc")
-        .args(["-shared", "-fPIC", "-o"])
+        .args(["-std=gnu99", "-shared", "-fPIC", "-o"])
         .args([&so, &c])
         .arg("-ldl")
         .output()
@@ -1423,29 +1423,1328 @@ const NO_SYNC: &str = "#include <errno.h>\nint fdatasync(int fd) { errno = EIO; 
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
-fn a_scrub_whose_rewrite_cannot_be_synced_keeps_its_copy() {
-    // The disk fails once the copy of the new content is synced: the part reads as before, from memory, and the
-    // disk can hold any mix of the old and the new. So the copy stays, and the command says where it is.
+fn a_scrub_whose_rewrite_cannot_be_synced_fails_and_leaves_every_row() {
+    // The disk fails at the first sync, when the first copy of the new content is behind the old one, or at a later one, when
+    // the content goes over the old one: the file says every row either way.
+    for good in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!(
+            "#include <errno.h>\nint fsync(int fd) {{ static int n; if (n++ < {good}) return 0; errno = EIO; return -1; }}\n"
+        );
+        let so = shim(dir.path(), &source);
+        let row = |i: usize, v: &str| format!("key{i}\t{}\n", v.repeat(9));
+        let rows = |v: &str| (0..900).map(|i| row(i, v)).collect::<String>();
+        let s = store(dir.path(), &(rows("old") + &rows("new")));
+        let scrub = |command: &mut Command| {
+            let out = command.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
+            out.output().unwrap()
+        };
+        let out = scrub(tsvz().env("LD_PRELOAD", &so));
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        if good == 0 {
+            let left = fs::read_to_string(&s).unwrap();
+            assert!(left == rows("old") + &rows("new"), "the copy is cut off");
+        }
+        let read = || {
+            let out = tsvz().args(["read"]).arg(&s).output().unwrap();
+            text(&out.stdout)
+        };
+        assert!(read() == rows("new"), "{good}");
+        assert_eq!(scrub(&mut tsvz()).status.code(), Some(0));
+        assert!(read() == rows("new"), "{good}");
+        assert_eq!(
+            fs::read_to_string(&s).unwrap(),
+            "#_version_#\t1\n".to_string() + &rows("new")
+        );
+    }
+}
+
+/// A shim for `LD_PRELOAD`: of the writes and syncs of a rewrite the one numbered `SHIM_BAD` fails with `SHIM_ERRNO`, and with
+/// `SHIM_MORE` each one behind it. The mounts are those of the list `SHIM_MOUNTS`, or none, and mergerfs says that it
+/// keeps the file in `SHIM_BRANCH`. With `SHIM_PAGES` no block is free:
+/// then nothing goes into the file behind so many pages, as on a full disk where a copy shares its blocks
+/// (`cp` on XFS makes such ones). With `SHIM_ROW` another program appends that just before the place of the first copy, of which only a
+/// piece goes in then; with `SHIM_LATE` it appends that as a write finds no block behind the pages. With `SHIM_ROOT` only the blocks are free that are kept back for root, which the command runs as where that is 1.
+/// `SHIM_QUOTA` bytes may be added, which no figure says; as on NFS a refused write behind the store is in it by a part. What a file took is back once
+/// it is cut to nothing. As the trial beside the store has its first bytes, `SHIM_THEN` is run; making it fails with `SHIM_SHUT`, and its new owner is
+/// told by a file at `SHIM_OWNED`. The figure has `SHIM_FREE` bytes free. With `SHIM_BUSY` removing a file that is open ends the command (on NFS that is a rename), and with `SHIM_KEEPS`
+/// the trial's file cannot be removed. The figure counts in blocks of `SHIM_BLOCK` bytes, or of one, says with `SHIM_SYNC` that the mount is `sync`, and each
+/// `pwrite` adds a byte to the file `SHIM_COUNT`. With `SHIM_ANOTHERS` the store is another's: the trial's file has another user (0) or group (1) than the
+/// store, and `SHIM_QUOTA` is the one of whoever runs the command, which the appends to the store do not count for. With `SHIM_ASYNC` the sync of the
+/// trial's file says that the quota is used up (an asynchronous NFS mount tells it only there).
+/// With `SHIM_PLANT` a link to that is put at the name of the trial's file as soon as a leftover is removed from there.
+/// With `SHIM_REST` another program is at work on a row, whose rest that is: the write of a file's first byte waits for it.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const BAD_WRITE: &str = r#"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/statfs.h>
+#include <sys/statvfs.h>
+#include <sys/uio.h>
+#include <unistd.h>
+static long set(const char *name) { char *s = getenv(name); return s ? atol(s) : -1; }
+static long took; // (of the quota)
+static int over_quota(size_t n) { long most = set("SHIM_QUOTA"); if (most < 0 || took + (long)n <= most) { took += n; return 0; } errno = EDQUOT; return 1; }
+static int bad(void) { static int n; long at = set("SHIM_BAD"); if (++n < at || at < 1 || (n > at && set("SHIM_MORE") < 0)) return 0; errno = set("SHIM_ERRNO"); return 1; }
+// (the name that an open file has, of this process)
+static const char *name_of(int fd) {
+	static char at[64], to[4096];
+	sprintf(at, "/proc/self/fd/%d", fd);
+	ssize_t n = readlink(at, to, sizeof to - 1);
+	to[n > 0 ? n : 0] = 0;
+	return to;
+}
+static int is_trial(int fd) { return !!strstr(name_of(fd), "/.tsvz-room-"); }
+ssize_t writev(int fd, const struct iovec *v, int c) {
+	ssize_t (*real)(int, const struct iovec *, int) = dlsym(RTLD_NEXT, "writev");
+	static int rows;
+	char *row = getenv("SHIM_ROW"), p[64];
+	if (row && rows++) { errno = set("SHIM_ERRNO") > 0 ? set("SHIM_ERRNO") : EIO; return -1; }
+	if (row) {
+		struct iovec some = {v[0].iov_base, 100};
+		sprintf(p, "/proc/self/fd/%d", fd);
+		int other = open(p, O_WRONLY | O_APPEND);
+		if (write(other, row, strlen(row)) < 0) return -1;
+		close(other);
+		return real(fd, &some, 1);
+	}
+	size_t n = 0;
+	for (int i = 0; i < c; i++) n += v[i].iov_len;
+	if (set("SHIM_ANOTHERS") < 0 && over_quota(n)) { real(fd, v, 1); errno = EDQUOT; return -1; }
+	return bad() ? -1 : real(fd, v, c);
+}
+ssize_t write(int fd, const void *b, size_t n) {
+	ssize_t (*real)(int, const void *, size_t) = dlsym(RTLD_NEXT, "write");
+	char *then = getenv("SHIM_THEN");
+	if (fd < 3) return real(fd, b, n);
+	if (set("SHIM_PAGES") >= 0) { errno = ENOSPC; return -1; }
+	if (over_quota(n)) return -1;
+	ssize_t done = real(fd, b, n);
+	if (then) {
+		unsetenv("LD_PRELOAD");
+		unsetenv("SHIM_THEN");
+		if (system(then)) abort();
+	}
+	return done;
+}
+int ftruncate64(int fd, off64_t len) {
+	int (*real)(int, off64_t) = dlsym(RTLD_NEXT, "ftruncate64");
+	if (!len) took = 0;
+	return real(fd, len);
+}
+int unlink(const char *p) {
+	int (*real)(const char *) = dlsym(RTLD_NEXT, "unlink");
+	if (set("SHIM_BUSY") > 0) for (int fd = 3; fd < 256; fd++) if (!strcmp(name_of(fd), p)) abort();
+	if (set("SHIM_KEEPS") > 0 && strstr(p, "/.tsvz-room-")) { errno = EPERM; return -1; }
+	int done = real(p);
+	// (somebody puts a link at the name, between the removal of a leftover and the trial)
+	char *plant = getenv("SHIM_PLANT");
+	if (plant && strstr(p, "/.tsvz-room-")) { unsetenv("SHIM_PLANT"); if (symlink(plant, p)) abort(); }
+	return done;
+}
+// (struct statx by its fields' places, so that an old libc's headers do: the user is s[5], the group s[6])
+int statx(int dir, const char *p, int flags, unsigned mask, unsigned *s) {
+	int (*real)(int, const char *, int, unsigned, unsigned *) = dlsym(RTLD_NEXT, "statx");
+	if (!real) { errno = ENOSYS; return -1; }
+	int answer = real(dir, p, flags, mask, s);
+	long who = set("SHIM_ANOTHERS");
+	if (!answer && who >= 0 && is_trial(dir)) s[5 + who]++;
+	return answer;
+}
+// (glibc before 2.28 has no statx, and Rust asks fstat64 there, which is __fxstat64: of its struct the user is the 8th unsigned, the group the 9th)
+int __fxstat64(int ver, int fd, unsigned *s) {
+	int (*real)(int, int, unsigned *) = dlsym(RTLD_NEXT, "__fxstat64");
+	int answer = real(ver, fd, s);
+	long who = set("SHIM_ANOTHERS");
+	if (!answer && who >= 0 && is_trial(fd)) s[7 + who]++;
+	return answer;
+}
+int fchown(int fd, uid_t u, gid_t g) {
+	int (*real)(int, uid_t, gid_t) = dlsym(RTLD_NEXT, "fchown");
+	if (getenv("SHIM_OWNED")) close(creat(getenv("SHIM_OWNED"), 0600));
+	return real(fd, u, g);
+}
+ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) {
+	ssize_t (*real)(int, const void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pwrite64");
+	off64_t most = set("SHIM_PAGES") * 4096;
+	char *rest = getenv("SHIM_REST"), at_it[64];
+	if (n == 1 && !at && rest) { // (which waits for the other program)
+		ssize_t (*put)(int, const void *, size_t) = dlsym(RTLD_NEXT, "write");
+		sprintf(at_it, "/proc/self/fd/%d", fd);
+		int other = open(at_it, O_WRONLY | O_APPEND);
+		if (put(other, rest, strlen(rest)) < 0) abort();
+		close(other);
+		unsetenv("SHIM_REST");
+	}
+	char *count = getenv("SHIM_COUNT");
+	if (count) {
+		ssize_t (*put)(int, const void *, size_t) = dlsym(RTLD_NEXT, "write");
+		int to = open(count, O_WRONLY | O_APPEND | O_CREAT, 0600);
+		if (put(to, "w", 1) != 1) abort();
+		close(to);
+	}
+	if (bad()) return -1;
+	if (most >= 0 && at >= most) {
+		char *row = getenv("SHIM_LATE"), p[64];
+		if (row) {
+			ssize_t (*put)(int, const void *, size_t) = dlsym(RTLD_NEXT, "write");
+			sprintf(p, "/proc/self/fd/%d", fd);
+			int other = open(p, O_WRONLY | O_APPEND);
+			if (put(other, row, strlen(row)) < 0) return -1;
+			close(other);
+			unsetenv("SHIM_LATE");
+		}
+		errno = ENOSPC;
+		return -1;
+	}
+	return real(fd, b, most >= 0 && at + (off64_t)n > most ? most - at : n, at);
+}
+int fsync(int fd) {
+	if (set("SHIM_ASYNC") > 0 && is_trial(fd)) { errno = EDQUOT; return -1; }
+	return bad() ? -1 : 0;
+}
+ssize_t fgetxattr(int fd, const char *name, void *to, size_t size) {
+	char *branch = getenv("SHIM_BRANCH");
+	if (!branch || strcmp(name, "user.mergerfs.fullpath") || strlen(branch) > size) { errno = ENODATA; return -1; }
+	memcpy(to, branch, strlen(branch));
+	return strlen(branch);
+}
+int open64(const char *p, int flags, ...) {
+	int (*real)(const char *, int, ...) = dlsym(RTLD_NEXT, "open64");
+	char *mounts = getenv("SHIM_MOUNTS") ? getenv("SHIM_MOUNTS") : "/dev/null";
+	va_list more;
+	va_start(more, flags);
+	int mode = va_arg(more, int);
+	va_end(more);
+	if (flags & O_EXCL && set("SHIM_SHUT") > 0) { errno = set("SHIM_SHUT"); return -1; }
+	return real(strcmp(p, "/proc/self/mountinfo") ? p : mounts, flags, mode);
+}
+uid_t geteuid(void) { uid_t (*real)(void) = dlsym(RTLD_NEXT, "geteuid"); return set("SHIM_ROOT") < 0 ? real() : !set("SHIM_ROOT"); }
+int fstatfs(int fd, struct statfs *s) {
+	int (*real)(int, struct statfs *) = dlsym(RTLD_NEXT, "fstatfs");
+	int answer = real(fd, s);
+	if (set("SHIM_INODES") >= 0) s->f_files = set("SHIM_INODES");
+	return answer;
+}
+int fstatvfs(int fd, struct statvfs *s) {
+	memset(s, 0, sizeof *s);
+	if (set("SHIM_SYNC") > 0) s->f_flag = ST_SYNCHRONOUS;
+	s->f_blocks = 1;
+	s->f_frsize = set("SHIM_BLOCK") > 0 ? set("SHIM_BLOCK") : 1;
+	s->f_bavail = set("SHIM_FREE") >= 0 ? set("SHIM_FREE") : set("SHIM_PAGES") >= 0 || set("SHIM_ROOT") >= 0 ? 0 : 1 << 30;
+	s->f_bfree = set("SHIM_ROOT") >= 0 ? 1 << 30 : s->f_bavail;
+	return 0;
+}
+"#;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_rewrite_whose_write_fails_leaves_the_file_as_it_was() {
+    // Whichever write or sync fails, and for whatever reason: 0.2.14 put the old bytes back too. (One that is there and is only not yet
+    // cut, or not synced after that, fails as well.) A failed `popitem` names the job only where that is out of the file.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let rows = |v: &str| {
+        (0..400)
+            .map(|i| format!("key{i}\t{v}{i}\n"))
+            .collect::<String>()
+    };
+    let twice = "#h\n".to_string() + &rows("old") + &rows("new");
+    let jobs: String = (0..1500).map(|i| format!("job{i}\n")).collect();
+    for (name, begun, command) in [
+        ("s.tsvz", twice.clone(), &["scrub"][..]),
+        (
+            "s.tsvz",
+            twice[3..].to_string() + "#_defaults_#\tD\n",
+            &["clear"],
+        ),
+        ("s.tsvz", rows("v"), &["scrub"]), // (longer afterwards)
+        ("s.tsvz", "a\t1\na\t2\n".into(), &["scrub"]),
+        ("jobs.tsv", jobs.clone(), &["popitem", "first"]),
+        ("jobs.tsv", jobs[..70].into(), &["popitem", "first"]),
+    ] {
+        let run = |bad: usize, errno: i32| {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(name);
+            fs::write(&file, &begun).unwrap();
+            let mut command_ = tsvz();
+            command_.current_dir(dir.path()).arg(command[0]).arg(name);
+            command_.args(&command[1..]).env("LD_PRELOAD", &so);
+            let (bad, errno) = (bad.to_string(), errno.to_string());
+            let out = command_
+                .env("SHIM_BAD", bad)
+                .env("SHIM_ERRNO", errno)
+                .output();
+            let out = out.unwrap();
+            let left = fs::read_to_string(&file).unwrap();
+            (out.status.code(), left, text(&out.stderr))
+        };
+        let (code, done, _) = run(0, 0);
+        assert!(code == Some(0) && done != begun);
+        let (mut failed, mut undone) = (0, 0);
+        for errno in [libc::EIO, libc::ENOSPC, libc::EDQUOT] {
+            for bad in 1..40 {
+                let (code, left, said) = run(bad, errno);
+                let what = format!("{name} {command:?} {bad} {errno} {code:?} {said}");
+                assert!(left == begun || left == done, "{what}");
+                assert!(code == Some(1) || code == Some(0) && left == done, "{what}");
+                let named = said.contains("(job0 was not given, but can be out of the file)");
+                let out = code == Some(1) && left == done && command[0] == "popitem";
+                assert_eq!(named, out, "{what}");
+                failed += usize::from(code == Some(1));
+                undone += usize::from(left == begun);
+                // Without room, or past a quota, which the first write alone tells, it goes over the old content at once.
+                if bad == 1 && errno != libc::EIO && begun.len() > 4096 {
+                    assert_eq!(code, Some(0), "{what}");
+                }
+            }
+        }
+        // (of those that were not undone each is the one sync after the cut)
+        assert!(undone > 2, "{command:?}");
+        assert_eq!(failed, undone + 3, "{command:?}");
+    }
+    // Where the disk takes nothing any more, the error says what that can have come to: without room for a copy, with one behind the old
+    // content, and where what changes is in one page.
+    let scrub = |begun: &str, vars: &[(&str, String)]| {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), begun);
+        let mut scrub = tsvz();
+        scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
+        scrub.env("LD_PRELOAD", &so).envs(vars.iter().cloned());
+        let out = scrub.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        (fs::read_to_string(s).unwrap(), text(&out.stderr))
+    };
+    let small = "#_version_#\t1\na\t1\na\t2\n";
+    for (begun, bad, errno, damaged) in [
+        (&twice[..], 1, libc::ENOSPC, true),
+        (&twice, 1, libc::EIO, false),
+        (&twice, 9, libc::EIO, true),
+        (small, 1, libc::EIO, true),
+    ] {
+        let vars = [("SHIM_BAD", bad), ("SHIM_ERRNO", errno), ("SHIM_MORE", 1)];
+        let (_, said) = scrub(begun, &vars.map(|(name, n)| (name, n.to_string())));
+        let what = format!("{bad} {errno}: {said}");
+        assert_eq!(said.contains("the part can be damaged"), damaged, "{what}");
+    }
+    // A row that comes just before the copy's place stays, and of that place no piece: what is appended next would go on its line.
+    let (left, said) = scrub(&twice, &[("SHIM_ROW", "w\t1\n".into())]);
+    assert!(left == twice.clone() + "w\t1\n", "{said}");
+    // One that needs a page more than the file has is refused where there is none, the store as it was.
+    let long = format!("k\t{}\n{}", "v".repeat(4080), "\n".repeat(7));
+    let (left, said) = scrub(&long, &[("SHIM_PAGES", "1".into())]);
+    assert!(left == long && !said.contains("damaged"), "{said}");
+    // Rows that came before the copy found no room are in what goes over at once, and count as standing there. (This one is longer than
+    // what is left of the file's last page.)
     let dir = tempfile::tempdir().unwrap();
-    let source = "#include <errno.h>\nint fsync(int fd) { static int n; if (!n++) return 0; errno = EIO; return -1; }\n";
-    let so = shim(dir.path(), source);
-    store(dir.path(), "a\t1\na\t2\n");
-    let out = tsvz()
-        .current_dir(dir.path())
-        .args(["scrub", "s.tsvz"])
-        .env("LD_PRELOAD", &so)
+    let s = store(
+        dir.path(),
+        &format!("#_version_#\t1\nkey0\tx\n{}", rows("v")),
+    );
+    let row = format!("w\t{}\n", "y".repeat(4000));
+    let mut scrub = tsvz();
+    scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
+    scrub.env("LD_PRELOAD", &so).env("SHIM_ROW", &row);
+    let out = scrub
+        .env("SHIM_ERRNO", libc::ENOSPC.to_string())
         .output()
         .unwrap();
-    let said = text(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        fs::read_to_string(s).unwrap(),
+        format!("#_version_#\t1\n{}{row}", rows("v"))
+    );
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_row_that_another_program_is_at_work_on_is_no_line_that_nobody_finished() {
+    // The file ends within it, at the end of a page, for as long as the disk holds the append up: a `scrub` dropped that piece, and the rest
+    // became a line of its own.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let rows: String = (0..400).map(|i| format!("key{i}\tv{i}\n")).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), &(rows.clone() + "w\tha"));
+    let mut scrub = tsvz();
+    scrub.arg("scrub").arg(&s).env("LD_PRELOAD", &so);
+    let out = scrub.env("SHIM_REST", "lf\n").output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let left = fs::read_to_string(&s).unwrap();
+    assert!(left == format!("#_version_#\t1\n{rows}w\thalf\n"), "{left}");
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn room_for_the_content_is_asked_a_second_time_on_btrfs_and_zfs_and_for_a_job_list_on_a_share() {
+    // The new content goes over the old one there, which takes new room: with room for the copy alone a rewrite began, then failed, and a
+    // `pop` could be out of the file though the command failed. A share's server can do so too, but a client cannot tell which one does: there,
+    // a `pop` or a `delete` from a job list (a file of one column) asks twice as well, as its half-written line is a job that a later `pop` hands
+    // out. Every other rewrite on a share, and all of them on bcachefs and on ext4, ask for the copy's room.
+    use std::os::unix::process::CommandExt;
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let branch = Path::new("/proc/version"); // (on another mount than the store)
+    // `args` on `files` on a mount of the type `kind`, for mergerfs with the file on one of the type `under`, and for an overlay with that one's
+    // count of inodes, with the environment and `ulimit -f` in bytes that are given: whether it goes through, and the first file then.
+    let run = |args: &[&str],
+               files: &[(&str, &str)],
+               (kind, under): (&str, &str),
+               var: (&str, usize),
+               limit: u64| {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            fs::write(dir.path().join(name), text).unwrap();
+        }
+        let file = dir.path().join(files[0].0);
+        let mounts = tools.path().join("mounts");
+        fs::write(&mounts, mounted(&file, kind) + &mounted(branch, under)).unwrap();
+        let mut run = tsvz();
+        run.current_dir(dir.path()).args(args);
+        run.env("LD_PRELOAD", &so).env("SHIM_MOUNTS", &mounts);
+        run.env("SHIM_INODES", if under == "btrfs" { "0" } else { "1000" });
+        if !under.is_empty() {
+            run.env("SHIM_BRANCH", branch);
+        }
+        run.env(var.0, var.1.to_string());
+        let most = libc::rlimit {
+            rlim_cur: limit,
+            rlim_max: limit,
+        };
+        // SAFETY: setrlimit may be called between fork and exec.
+        unsafe {
+            run.pre_exec(move || {
+                libc::setrlimit(libc::RLIMIT_FSIZE, &most);
+                Ok(())
+            })
+        };
+        let out = run.output().unwrap();
+        let what = format!(
+            "{args:?} {kind} {under} {var:?} {limit}: {}",
+            text(&out.stderr)
+        );
+        assert!(!what.contains("was not given"), "{what}");
+        let left = fs::read_to_string(&file).unwrap();
+        assert!(out.status.success() || left == files[0].1, "{what}");
+        // (a job that was not taken out is not handed out, and the message says why)
+        let why = ["No space left on device", "Disk quota exceeded"];
+        assert!(
+            out.status.success()
+                || limit < libc::RLIM_INFINITY
+                || out.status.code() == Some(1)
+                    && out.stdout.is_empty()
+                    && why.iter().any(|why| what.contains(why)),
+            "{what}"
+        );
+        (out.status.success(), left)
+    };
+    let free = libc::RLIM_INFINITY;
+    let ext4 = ("ext4", "");
+    let twice_on = [
+        ("btrfs", ""),
+        ("zfs", ""),
+        ("overlay", "btrfs"),
+        ("fuse.fuse-overlayfs", "btrfs"),
+        ("fuse.mergerfs", "btrfs"),
+    ];
+    let once_on = "nfs nfs4 cifs smb3 lustre gpfs beegfs ceph afs 9p pvfs2 wekafs panfs virtiofs fuse.sshfs fuse.glusterfs fuse.ceph-fuse bcachefs";
+    let mut once_on: Vec<_> = once_on.split(' ').map(|kind| (kind, "")).collect();
+    once_on.push(("fuse.mergerfs", "nfs4"));
+    let rows: String = (0..9000).map(|i| format!("k{}\t{i}\n", i % 6000)).collect();
+    let jobs: String = (0..9000).map(|i| format!("job{i}\n")).collect();
+    // (jobs twice over at the front, which a scrub drops: all that is behind them goes over the old content)
+    let doubled = "job5\njob0\n".to_string() + &jobs;
+    for (args, file, takes_jobs) in [
+        (&["scrub", "s.tsvz"][..], ("s.tsvz", &*rows), false),
+        (&["scrub", "jobs.tsv"], ("jobs.tsv", &*doubled), false),
+        (
+            &["popitem", "jobs.tsv", "first"],
+            ("jobs.tsv", &*jobs),
+            true,
+        ),
+        (&["pop", "jobs.tsv", "job0"], ("jobs.tsv", &*jobs), true),
+        (&["delete", "jobs.tsv", "job0"], ("jobs.tsv", &*jobs), true),
+    ] {
+        let (done, left) = run(args, &[file], ext4, ("SHIM_QUOTA", usize::MAX / 2), free);
+        assert!(done && left != file.1, "{args:?}");
+        // Room for the content once, and not twice: by the figure, or by a quota that no figure shows.
+        let (once, twice) = (left.len() * 3 / 2 + 16_384, left.len() * 2 + 40_960);
+        for var in ["SHIM_QUOTA", "SHIM_FREE"] {
+            assert!(run(args, &[file], ext4, (var, once), free).0, "{var}");
+            for &on in &twice_on {
+                assert!(!run(args, &[file], on, (var, once), free).0, "{var} {on:?}");
+                assert!(run(args, &[file], on, (var, twice), free).0, "{var} {on:?}");
+            }
+            for &on in &once_on {
+                // (bcachefs is no share)
+                let asks_twice = takes_jobs && on.0 != "bcachefs";
+                let done = run(args, &[file], on, (var, once), free).0;
+                assert_eq!(done, !asks_twice, "{var} {on:?} {args:?}");
+                let done = run(args, &[file], on, (var, twice), free).0;
+                assert!(done, "{var} {on:?} {args:?}");
+                // (the copy's room is asked all the same)
+                let less = (var, left.len() / 2);
+                assert!(!run(args, &[file], on, less, free).0, "{var} {on:?}");
+            }
+        }
+    }
+    // In a store a delete appends a line: a share's room for one text is as good as any.
+    let store_delete = &["delete", "s.tsvz", "k5"];
+    let once = ("SHIM_QUOTA", rows.len() * 3 / 2 + 16_384);
+    let files = [("s.tsvz", &*rows)];
+    assert!(run(store_delete, &files, ("nfs4", ""), once, free).0);
+    // What goes over the old content is what is behind the lines that are there already: for a job in the middle of the list, half of it.
+    for var in ["SHIM_QUOTA", "SHIM_FREE"] {
+        let middle = &["delete", "jobs.tsv", "job4500"];
+        let room = (var, jobs.len() + 40_960);
+        for on in [("btrfs", ""), ("nfs4", "")] {
+            let done = run(middle, &[("jobs.tsv", &*jobs)], on, room, free).0;
+            assert!(done, "{var} {on:?}");
+        }
+    }
+    // Under `ulimit -f` the trial's file is no longer than a file may be: the store needs none as long as the copy and the content
+    // together. Of several parts the one that the others are compacted into grows by all of them.
+    let all: String = (0..3000).map(|i| format!("k{i}\t{i}\n")).collect();
+    let files = [("s.tsvz", &*all), ("s.tsvz.1", "z\t1\n"), ("s.tsvz.2", "")];
+    let mut done = 0;
+    for limit in (8..48).map(|pages| pages * 4096) {
+        let goes = |kind| {
+            let args = &["scrub", "s.tsvz"];
+            let var = ("SHIM_QUOTA", usize::MAX / 2);
+            run(args, &files, (kind, ""), var, limit).0
+        };
+        assert_eq!(goes("btrfs"), goes("ext4"), "{limit}");
+        done += usize::from(goes("ext4"));
+    }
+    assert!((1..40).contains(&done), "{done}");
+    // Where the copy's room is enough, the figure asks for no more than on ext4. Of several parts none is written over without its copy,
+    // so the exit code shows that.
+    let least = |kind: &str| {
+        let goes = |room: &usize| {
+            let args = &["scrub", "s.tsvz"];
+            run(args, &files, (kind, ""), ("SHIM_FREE", *room), free).0
+        };
+        (8..48).map(|pages| pages * 4096).find(goes)
+    };
+    let (ext4, nfs4, btrfs) = (least("ext4"), least("nfs4"), least("btrfs"));
     assert!(
-        said.contains("the part is damaged; its new content is in"),
+        ext4.is_some() && ext4 == nfs4 && ext4 < btrfs,
+        "{ext4:?} {nfs4:?} {btrfs:?}"
+    );
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_rewrite_on_a_share_writes_in_the_pieces_that_the_mount_writes_with_one_call() {
+    // A mount that is mounted `sync` waits for the server at each call: page by page a rewrite of 1 MB held the lock 3 to 7 s. Only there: a kill within
+    // a piece of several pages leaves a line made of two, in a job list a job that nobody queued.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    // (rows of more than a page: a piece that ends within one is marked)
+    let rows: String = (0..100)
+        .map(|i| format!("k{i}\t{}\n", "v".repeat(10_000)))
+        .collect();
+    let calls = |kind: &str, sync: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), &rows);
+        let (mounts, count) = (dir.path().join("mounts"), dir.path().join("calls"));
+        fs::write(&mounts, mounted(&s, kind)).unwrap();
+        let mut scrub = tsvz();
+        scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
+        scrub.env("LD_PRELOAD", &so).env("SHIM_MOUNTS", &mounts);
+        scrub.env("SHIM_BLOCK", "65536").env("SHIM_COUNT", &count);
+        scrub.env("SHIM_SYNC", sync);
+        let out = scrub.output().unwrap();
+        assert!(out.status.success(), "{kind}: {}", text(&out.stderr));
+        let left = fs::read_to_string(&s).unwrap();
+        assert_eq!(left, format!("#_version_#\t1\n{rows}"), "{kind}");
+        fs::metadata(&count).unwrap().len()
+    };
+    let (ext4, sync, not) = (calls("ext4", "1"), calls("nfs4", "1"), calls("nfs4", "0"));
+    assert!(ext4 > 500 && sync < 80 && not > 500, "{ext4} {sync} {not}");
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn root_scrubs_several_parts_with_the_blocks_that_are_kept_back_for_it() {
+    // ext4 keeps one block in twenty back: `df` says 100%, and the nightly scrub by root that makes room again went through in 0.2.14.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let rows: String = (0..3000).map(|i| format!("k{}\t{i}\n", i % 1000)).collect();
+    for (root, code) in [("1", 0), ("0", 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [("s.tsvz", "a\t1\n"), ("s.tsvz.1", &rows), ("s.tsvz.2", "")] {
+            fs::write(dir.path().join(name), text).unwrap();
+        }
+        let mut scrub = tsvz();
+        scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
+        let out = scrub.env("LD_PRELOAD", &so).env("SHIM_ROOT", root).output();
+        let out = out.unwrap();
+        assert_eq!(out.status.code(), Some(code), "{}", text(&out.stderr));
+        let left = fs::read_to_string(dir.path().join("s.tsvz.1")).unwrap();
+        assert_eq!(left == rows, code == 1);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn without_room_nothing_is_written_over_where_the_old_bytes_may_not_go_back() {
+    // btrfs writes elsewhere than over a block, and so can the server of a network share: on a nearly full disk that stopped half way,
+    // the old content did not go back, and half of the rows were lost. Under a limit on the file's size alone there is room.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let rows: String = (0..3000).map(|i| format!("k{}\t{i}\n", i % 1000)).collect();
+    let jobs: String = (0..1500).map(|i| format!("job{i}\n")).collect();
+    let branch = Path::new("/proc/version"); // (on another mount than the store)
+    // `args` on `begun` on a mount of the type `kind`, full or not, for mergerfs with the file on one of the type `under`, if it says so, and for
+    // an overlay with that one's count of inodes. Whether it goes through.
+    let run = |sh: &str, args: &[&str], begun: &str, (kind, under): (&str, &str), full: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(args[1]);
+        fs::write(&file, begun).unwrap();
+        let mounts = tools.path().join("mounts");
+        let lines = mounted(&file, kind) + &mounted(branch, under);
+        fs::write(&mounts, lines).unwrap();
+        let mut run = Command::new("sh");
+        run.current_dir(dir.path()).args(["-c", sh, "sh"]);
+        run.arg(env!("CARGO_BIN_EXE_tsvz")).args(args);
+        run.env("LD_PRELOAD", &so).env("SHIM_MOUNTS", &mounts);
+        run.env("SHIM_INODES", if under == "btrfs" { "0" } else { "1000" });
+        if !under.is_empty() {
+            run.env("SHIM_BRANCH", branch);
+        }
+        if full {
+            run.env("SHIM_PAGES", "9999");
+        }
+        let out = run.output().unwrap();
+        let what = format!("{args:?} {kind} {under} {full} {sh}: {}", text(&out.stderr));
+        assert!(!what.contains("was not given"), "{what}");
+        let same = fs::read_to_string(&file).unwrap() == *begun;
+        assert_eq!(out.status.code(), Some(i32::from(same)), "{what}");
+        !same
+    };
+    let (btrfs, ext4) = (("btrfs", ""), ("ext4", ""));
+    let (plain, scrub) = ("exec \"$@\"", &["scrub", "s.tsvz"]);
+    // (some shells count blocks of 512 bytes: 20 or 40 KiB, for a content of 10 behind an old one of 32)
+    let limit = "ulimit -f 40; exec \"$@\"";
+    assert!(!run(limit, scrub, &rows, btrfs, true));
+    assert!(run(limit, scrub, &rows, btrfs, false));
+    let pop = &["popitem", "jobs.tsv", "first"];
+    assert!(!run(plain, pop, &jobs, btrfs, true));
+    assert!(run(plain, pop, &jobs, ext4, true));
+    let anew = "btrfs zfs bcachefs nfs nfs4 cifs smb3 lustre gpfs beegfs ceph afs 9p pvfs2 wekafs panfs virtiofs fuse.sshfs fuse.glusterfs fuse.ceph-fuse";
+    for kind in anew.split(' ') {
+        assert!(!run(plain, scrub, &rows, (kind, ""), true), "{kind}");
+    }
+    for kind in ["ext4", "xfs", "tmpfs", "overlay", "fuse.other", "other"] {
+        assert!(run(plain, scrub, &rows, (kind, ""), true), "{kind}");
+    }
+    // (an overlay gives the figures of what it lies on, not its type; btrfs counts no inodes)
+    for kind in ["overlay", "fuse.fuse-overlayfs"] {
+        assert!(run(plain, scrub, &rows, (kind, "ext4"), true), "{kind}");
+        assert!(!run(plain, scrub, &rows, (kind, "btrfs"), true), "{kind}");
+    }
+    // (mergerfs says where it keeps the file; one that does not is written over)
+    for (under, over) in [("", true), ("xfs", true), ("btrfs", false)] {
+        let done = run(plain, scrub, &rows, ("fuse.mergerfs", under), true);
+        assert_eq!(done, over, "{under}");
+    }
+}
+
+/// The line of `/proc/self/mountinfo` for the mount that `file` is on, as one of the type `kind`.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn mounted(file: &Path, kind: &str) -> String {
+    use std::os::fd::AsRawFd;
+    let file = fs::File::open(file).unwrap();
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).unwrap();
+    let number = info.lines().find_map(|line| line.strip_prefix("mnt_id:"));
+    let number = number.unwrap().trim();
+    format!("{number} 1 0:5 / /m rw master:1 - {kind} a rw\n")
+}
+
+/// The names in `dir`, in their order.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn names_in(dir: &Path) -> Vec<String> {
+    let names = fs::read_dir(dir).unwrap();
+    let mut names: Vec<String> = names
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_rewrite_on_a_share_is_refused_before_it_touches_a_file_that_may_not_grow() {
+    // A share's figure for its free room says nothing of a user's quota: the rewrite began, and left the file longer by what the server took of a
+    // refused write.
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::ExitStatusExt;
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let rows: String = (0..3000).map(|i| format!("k{}\t{i}\n", i % 1000)).collect();
+    let values: String = (0..900).map(|i| format!("k{i}\tv\n")).collect();
+    let jobs: String = (0..1500).map(|i| format!("job{i}\n")).collect();
+    let long = "a\t".to_string() + &"v".repeat(30_000) + "\n";
+    let gz = {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        std::io::Write::write_all(&mut gz, rows.as_bytes()).unwrap();
+        gz.finish().unwrap()
+    };
+    let scrub = &["scrub", "s.tsvz"][..];
+    let pop = &["popitem", "jobs.tsv", "first"][..];
+    for (args, files, target) in [
+        (scrub, vec![("s.tsvz", rows.clone().into_bytes())], 0),
+        // (its last line has no end: that is mended before the copy is made)
+        (scrub, vec![("s.tsvz", (rows.clone() + "k1\t2").into())], 0),
+        // (longer afterwards, by the line of the version)
+        (scrub, vec![("s.tsvz", values.into())], 0),
+        (&["scrub", "s.tsvz.gz"], vec![("s.tsvz.gz", gz)], 0),
+        (pop, vec![("jobs.tsv", jobs.clone().into())], 0),
+        (pop, vec![("jobs.tsv", jobs.trim_end().into())], 0),
+        // (of several parts the one that the others are compacted into grows)
+        (
+            scrub,
+            vec![
+                ("s.tsvz", long.into()),
+                ("s.tsvz.1", rows.into()),
+                ("s.tsvz.2", "z\t1\n".into()),
+            ],
+            1,
+        ),
+    ] {
+        // How the command ends; whether the file is another one then.
+        let run = |vars: &[(&str, &str)]| {
+            let dir = tempfile::tempdir().unwrap();
+            for (name, bytes) in &files {
+                fs::write(dir.path().join(name), bytes).unwrap();
+            }
+            let file = dir.path().join(files[target].0);
+            let mounts = tools.path().join("mounts");
+            fs::write(&mounts, mounted(&file, "nfs4")).unwrap();
+            let begun = fs::metadata(&file).unwrap();
+            let mut run = tsvz();
+            run.current_dir(dir.path()).args(args);
+            run.env("LD_PRELOAD", &so).env("SHIM_MOUNTS", &mounts);
+            let out = run.envs(vars.iter().copied()).output().unwrap();
+            let what = format!("{args:?} {vars:?} {:?} {}", out.status, text(&out.stderr));
+            let (now, mut left) = (fs::metadata(&file).unwrap(), names_in(dir.path()));
+            // (a kill leaves the trial's file, under the store's own name for it, and that alone)
+            if out.status.signal().is_some() {
+                assert_eq!(
+                    left.remove(0),
+                    format!(".tsvz-room-{}", begun.ino()),
+                    "{what}"
+                );
+            }
+            assert!(
+                left.iter().eq(files.iter().map(|(name, _)| name)),
+                "{what}: {left:?}"
+            );
+            let time = |m: &fs::Metadata| (m.mtime(), m.mtime_nsec());
+            let same = fs::read(&file).unwrap() == files[target].1 && time(&begun) == time(&now);
+            assert_eq!(out.status.success(), !same, "{what}");
+            (what, same, out.status)
+        };
+        assert!(!run(&[]).1);
+        // Whatever the quota has room for: as it was, or done.
+        let mut refused = 0;
+        for quota in (0..120_000).step_by(1500) {
+            let (what, same, _) = run(&[("SHIM_QUOTA", &quota.to_string())]);
+            assert!(!same || what.contains("Disk quota exceeded"), "{what}");
+            refused += usize::from(same);
+        }
+        assert!((10..78).contains(&refused), "{args:?}: {refused}");
+        // An asynchronous mount tells it at the sync.
+        let (what, same, _) = run(&[("SHIM_ASYNC", "1")]);
+        assert!(same && what.contains("Disk quota exceeded"), "{what}");
+        // In a folder that takes no file, and where the trial's file cannot be made for another reason (a quota of files, a union below
+        // its `minfreespace`: the rewrite has room), the figure decides.
+        for why in [libc::EACCES, libc::EDQUOT, libc::ENOSPC] {
+            let why = why.to_string();
+            let shut = ("SHIM_SHUT", &*why);
+            assert!(!run(&[shut]).1);
+            assert!(run(&[shut, ("SHIM_ROOT", "0")]).1);
+        }
+        // The figure is asked first: where that has no room, nothing is tried. (`run` sees a file that the trial's first bytes made.)
+        assert!(run(&[("SHIM_ROOT", "0"), ("SHIM_THEN", "touch tried")]).1);
+        // A store of another's, to whose user or group the trial's file cannot be given: what the caller's quota has room for says nothing
+        // of the owner's.
+        for who in ["0", "1"] {
+            assert!(!run(&[("SHIM_ANOTHERS", who), ("SHIM_QUOTA", "0")]).1);
+        }
+        // Nothing is removed while it is open.
+        assert!(!run(&[("SHIM_BUSY", "1")]).1);
+        // A kill as the trial is written.
+        let (what, same, status) = run(&[("SHIM_THEN", "kill -9 $PPID")]);
+        assert!(same && status.signal() == Some(libc::SIGKILL), "{what}");
+    }
+}
+
+/// A shim for `LD_PRELOAD`: the file `HOST_FILE` is on an NFS mount. The process goes by the length that it last saw of it, for its appends too, until it
+/// takes a lock on it, and a cut to that length does nothing. Another host appends what the file `HOST_ROW` holds, which is gone then, just before the
+/// call for it that has the number `HOST_AT` from the read under the lock on; it makes `HOST_SAID` where that is a cut. The mounts are those of the list `HOST_MOUNTS`.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const ANOTHER_HOST: &str = r#"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+static long seen = -1, calls, locked; // (1: read once more next)
+static off64_t seek(int fd, off64_t at, int whence) { return syscall(SYS_lseek, fd, at, whence); }
+static long asked(int fd) {
+	if (seen < 0) { off64_t at = seek(fd, 0, SEEK_CUR); seen = seek(fd, 0, SEEK_END); seek(fd, at, SEEK_SET); }
+	return seen;
+}
+static int is_it(int fd, int cuts) {
+	char at[64], to[4096], row[4096];
+	sprintf(at, "/proc/self/fd/%d", fd);
+	ssize_t n = readlink(at, to, sizeof to - 1);
+	to[n > 0 ? n : 0] = 0;
+	if (fd < 3 || strcmp(to, getenv("HOST_FILE"))) return 0;
+	if (locked < 2 || ++calls != atol(getenv("HOST_AT"))) return 1;
+	int from = syscall(SYS_openat, AT_FDCWD, getenv("HOST_ROW"), O_RDONLY, 0), other = syscall(SYS_openat, AT_FDCWD, to, O_WRONLY | O_APPEND, 0);
+	n = syscall(SYS_read, from, row, sizeof row);
+	if (n < 1 || syscall(SYS_write, other, row, n) != n || unlink(getenv("HOST_ROW"))) abort();
+	close(from);
+	close(other);
+	if (cuts) close(syscall(SYS_openat, AT_FDCWD, getenv("HOST_SAID"), O_WRONLY | O_CREAT, 0600));
+	return 1;
+}
+int fcntl(int fd, int cmd, ...) {
+	va_list more;
+	va_start(more, cmd);
+	void *with = va_arg(more, void *);
+	va_end(more);
+	int lock = (cmd == 37 || cmd == 38) && is_it(fd, 0); // (F_OFD_SETLK, F_OFD_SETLKW)
+	int answer = syscall(SYS_fcntl, fd, cmd, with);
+	if (lock) { seen = -1; locked += !locked; }
+	return answer;
+}
+off64_t lseek64(int fd, off64_t at, int whence) {
+	return whence == SEEK_END && is_it(fd, 0) ? seek(fd, asked(fd) + at, SEEK_SET) : seek(fd, at, whence);
+}
+// (struct statx by its fields' places: the size is in the bytes from 40 on)
+int statx(int dir, const char *p, int flags, unsigned mask, char *s) {
+	int (*real)(int, const char *, int, unsigned, char *) = dlsym(RTLD_NEXT, "statx");
+	if (!real) { errno = ENOSYS; return -1; }
+	int answer = real(dir, p, flags, mask, s);
+	if (!answer && p && !*p && is_it(dir, 0)) { long long size = asked(dir); memcpy(s + 40, &size, 8); }
+	return answer;
+}
+// (glibc before 2.28 has no statx, and Rust asks fstat64 there, which is __fxstat64: the size is in its bytes from 48 on)
+int __fxstat64(int ver, int fd, char *s) {
+	int (*real)(int, int, char *) = dlsym(RTLD_NEXT, "__fxstat64");
+	int answer = real(ver, fd, s);
+	if (!answer && is_it(fd, 0)) { long long size = asked(fd); memcpy(s + 48, &size, 8); }
+	return answer;
+}
+static size_t upto(int fd, size_t n, off64_t at) { return at >= asked(fd) ? 0 : at + (off64_t)n > asked(fd) ? (size_t)(asked(fd) - at) : n; }
+ssize_t read(int fd, void *b, size_t n) {
+	if (is_it(fd, 0)) { n = upto(fd, n, seek(fd, 0, SEEK_CUR)); locked += locked == 1; }
+	return syscall(SYS_read, fd, b, n);
+}
+ssize_t pread64(int fd, void *b, size_t n, off64_t at) {
+	if (is_it(fd, 0)) n = upto(fd, n, at);
+	return syscall(SYS_pread64, fd, b, n, at);
+}
+ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) {
+	int it = is_it(fd, 0);
+	ssize_t done = syscall(SYS_pwrite64, fd, b, n, at);
+	if (it && done > 0 && at + done > asked(fd)) seen = at + done;
+	return done;
+}
+ssize_t writev(int fd, const struct iovec *v, int c) {
+	ssize_t (*real)(int, const struct iovec *, int) = dlsym(RTLD_NEXT, "writev");
+	int flags = syscall(SYS_fcntl, fd, F_GETFL), it = is_it(fd, 0);
+	if (it) { seek(fd, asked(fd), SEEK_SET); syscall(SYS_fcntl, fd, F_SETFL, flags & ~O_APPEND); }
+	ssize_t done = real(fd, v, c);
+	if (it) { seen = seek(fd, 0, SEEK_CUR); syscall(SYS_fcntl, fd, F_SETFL, flags); }
+	return done;
+}
+int ftruncate64(int fd, off64_t len) {
+	if (is_it(fd, 1)) { if (len == asked(fd)) return 0; seen = len; }
+	return syscall(SYS_ftruncate, fd, len);
+}
+int open64(const char *p, int flags, ...) {
+	va_list more;
+	va_start(more, flags);
+	int mode = va_arg(more, int);
+	va_end(more);
+	return syscall(SYS_openat, AT_FDCWD, strcmp(p, "/proc/self/mountinfo") ? p : getenv("HOST_MOUNTS"), flags, mode);
+}
+"#;
+
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+#[test]
+fn a_row_that_another_host_appends_to_a_store_on_a_share_is_lost_in_the_cut_alone() {
+    // An NFS client does not see what another host appends, and writes over it: a `scrub` beside a job on another node lost rows each time, some 20.
+    use std::io::Write;
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), ANOTHER_HOST);
+    let packed = |name: &str, text: &str| {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(text.as_bytes()).unwrap();
+        match name.ends_with(".gz") {
+            true => gz.finish().unwrap(),
+            false => text.into(),
+        }
+    };
+    let rows: String = (0..3000).map(|i| format!("k{}\t{i}\n", i % 1500)).collect();
+    for (name, begun, keys) in [
+        ("s.tsvz", &rows[..], 1500),
+        (
+            "s.tsvz",
+            &format!("#_version_#\t1\n{0}{0}", &rows[..50]),
+            10,
+        ),
+        ("s.tsvz.gz", &rows, 1500),
+    ] {
+        let mut cut = Vec::new();
+        for at in 1.. {
+            let dir = tempfile::tempdir().unwrap();
+            let [file, row, said, mounts] =
+                [name, "row", "said", "mounts"].map(|name| dir.path().join(name));
+            fs::write(&file, packed(name, begun)).unwrap();
+            fs::write(&row, packed(name, "w\t1\n")).unwrap();
+            fs::write(&mounts, mounted(&file, "nfs4")).unwrap();
+            let mut scrub = tsvz();
+            scrub.arg("scrub").arg(&file).env("LD_PRELOAD", &so);
+            scrub.env("HOST_FILE", file.canonicalize().unwrap());
+            scrub.env("HOST_ROW", &row).env("HOST_SAID", &said);
+            scrub
+                .env("HOST_MOUNTS", &mounts)
+                .env("HOST_AT", at.to_string());
+            let out = scrub.output().unwrap();
+            let what = format!("{name} {keys} {at}: {}", text(&out.stderr));
+            assert!(out.status.success() && out.stderr.is_empty(), "{what}");
+            let read = tsvz().arg("read").arg(&file).output().unwrap();
+            assert!(read.stderr.is_empty(), "{what}{}", text(&read.stderr));
+            let (read, came) = (text(&read.stdout), !row.exists());
+            let stays = came && !said.exists();
+            assert_eq!(read.contains("w\t1\n"), stays, "{what}");
+            assert_eq!(read.lines().count(), keys + usize::from(stays), "{what}");
+            cut.extend(said.exists().then_some(at));
+            if !came {
+                assert!(at > 8, "{what}");
+                break;
+            }
+        }
+        assert_eq!(cut.len(), 1, "{name}: {cut:?}");
+    }
+}
+
+/// A shim for `LD_PRELOAD`: each time that the write lock is taken adds a byte to the file `LOCKS`. The mounts are those of the list `LOCKS_MOUNTS`.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const LOCKS: &str = r#"#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int fcntl(int fd, int cmd, ...) {
+	va_list more;
+	va_start(more, cmd);
+	void *with = va_arg(more, void *);
+	va_end(more);
+	if ((cmd == 37 || cmd == 38) && ((struct flock *)with)->l_type == F_WRLCK) { // (F_OFD_SETLK, F_OFD_SETLKW)
+		int to = syscall(SYS_openat, AT_FDCWD, getenv("LOCKS"), O_WRONLY | O_APPEND | O_CREAT, 0600);
+		if (syscall(SYS_write, to, "l", 1) != 1) abort();
+		close(to);
+	}
+	return syscall(SYS_fcntl, fd, cmd, with);
+}
+int open64(const char *p, int flags, ...) {
+	va_list more;
+	va_start(more, flags);
+	int mode = va_arg(more, int);
+	va_end(more);
+	return syscall(SYS_openat, AT_FDCWD, strcmp(p, "/proc/self/mountinfo") ? p : getenv("LOCKS_MOUNTS"), flags, mode);
+}
+"#;
+
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+#[test]
+fn the_lock_is_taken_once_but_on_nfs() {
+    // An SMB client keeps each lock that it is asked for, and hands all of them to the server once another host opens the file. The server refuses the
+    // second, and takes back the first: both hosts had the lock then.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), LOCKS);
+    let rows: String = (0..900).map(|i| format!("k{}\t{i}\n", i % 600)).collect();
+    let taken = |kind: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), &rows);
+        let (mounts, locks) = (dir.path().join("mounts"), dir.path().join("locks"));
+        fs::write(&mounts, mounted(&s, kind)).unwrap();
+        let mut scrub = tsvz();
+        scrub.arg("scrub").arg(&s).env("LD_PRELOAD", &so);
+        scrub.env("LOCKS", &locks).env("LOCKS_MOUNTS", &mounts);
+        let out = scrub.output().unwrap();
+        assert!(out.status.success(), "{kind}: {}", text(&out.stderr));
+        fs::metadata(&locks).unwrap().len()
+    };
+    assert_eq!(["cifs", "smb3", "ext4"].map(taken), [1; 3]);
+    assert!(taken("nfs4") > 3);
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_compressed_store_on_a_share_is_left_whole_wherever_ulimit_f_ends() {
+    use std::os::unix::process::CommandExt;
+    // The last page of the place on a share ended past what the room was asked for: a write that the limit stopped there was not cut off
+    // again, and the next try took it for rows. `scrub` exited 0, and the store had a damaged member.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let rows: String = (0..300).map(|i| format!("k{}\t{i}\n", i % 200)).collect();
+    for (codec, ext) in [(tsvz::Codec::Bzip2, "bz2"), (tsvz::Codec::Xz, "xz")] {
+        if !codec.supported() {
+            continue;
+        }
+        let begun = tsvz::codec::encode_member(codec, rows.as_bytes()).unwrap();
+        for limit in (64..320).map(|step| step * 128) {
+            let dir = tempfile::tempdir().unwrap();
+            let s = dir.path().join(format!("s.tsvz.{ext}"));
+            fs::write(&s, &begun).unwrap();
+            let mounts = dir.path().join("mounts");
+            fs::write(&mounts, mounted(&s, "nfs4")).unwrap();
+            let mut scrub = tsvz();
+            scrub.arg("scrub").arg(&s).env("LD_PRELOAD", &so);
+            scrub.env("SHIM_MOUNTS", &mounts);
+            let most = libc::rlimit {
+                rlim_cur: limit,
+                rlim_max: limit,
+            };
+            // SAFETY: setrlimit may be called between fork and exec.
+            unsafe {
+                scrub.pre_exec(move || {
+                    libc::setrlimit(libc::RLIMIT_FSIZE, &most);
+                    Ok(())
+                })
+            };
+            let out = scrub.output().unwrap();
+            let checked = tsvz().arg("verify").arg(&s).output().unwrap();
+            assert!(
+                checked.status.success(),
+                "{codec:?} {limit}: {:?} {}",
+                out.status,
+                text(&checked.stderr)
+            );
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn the_trial_beside_a_store_is_no_part_of_it() {
+    // Seen by its name while it is written. It lies where the store grows, not where a link to that is.
+    use std::os::unix::fs::MetadataExt;
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let rows: String = (0..3000).map(|i| format!("k{}\t{i}\n", i % 1000)).collect();
+    for parts in [1, 3] {
+        let (dir, links) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let names = ["s.tsvz", "s.tsvz.1", "s.tsvz.2"];
+        for (n, name) in names[..parts].iter().enumerate() {
+            let text = if n == 1 || parts == 1 { &rows } else { "" };
+            fs::write(dir.path().join(name), text).unwrap();
+            std::os::unix::fs::symlink(dir.path().join(name), links.path().join(name)).unwrap();
+        }
+        let (mounts, owned) = (tools.path().join("mounts"), tools.path().join("owned"));
+        let rewritten = dir.path().join(names[usize::from(parts > 1)]);
+        let room = format!("\n.tsvz-room-{}\n", fs::metadata(rewritten).unwrap().ino());
+        fs::write(&mounts, mounted(&dir.path().join("s.tsvz"), "nfs4")).unwrap();
+        let _ = fs::remove_file(&owned);
+        let mut scrub = tsvz();
+        scrub.current_dir(links.path()).args(["scrub", "s.tsvz"]);
+        scrub.env("LD_PRELOAD", &so).env("SHIM_MOUNTS", &mounts);
+        scrub.env("SHIM_OWNED", &owned);
+        scrub
+            .env("DIR", dir.path())
+            .env("TSVZ", env!("CARGO_BIN_EXE_tsvz"));
+        // (`set` waits for the lock where the part is the one that is rewritten)
+        let then = "ls -a \"$DIR\"; \"$TSVZ\" len s.tsvz; printf 'w\\t1\\n' >> s.tsvz.2; \"$TSVZ\" set s.tsvz x 1 &";
+        let then = if parts == 1 {
+            then.replace("s.tsvz.2", "s.tsvz")
+        } else {
+            then.into()
+        };
+        let out = scrub.env("SHIM_THEN", then).output().unwrap();
+        let (said, what) = (text(&out.stdout), text(&out.stderr));
+        assert_eq!(out.status.code(), Some(0), "{what}");
+        assert!(
+            said.contains(&room) && said.contains("\n1000\n"),
+            "{said} {what}"
+        );
+        assert_eq!(names_in(dir.path()), names[..parts]);
+        assert!(owned.exists(), "it counts for the store's owner");
+        let out = tsvz()
+            .arg("read")
+            .arg(dir.path().join("s.tsvz"))
+            .output()
+            .unwrap();
+        let read = text(&out.stdout);
+        assert_eq!(read.lines().count(), 1002);
+        assert!(read.contains("w\t1\n") && read.contains("x\t1\n"));
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn what_a_killed_trial_leaves_beside_a_store_the_next_rewrite_takes_away() {
+    // A file that is removed while it is open is renamed on NFS, and a kill between the calls left either name for good.
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::ExitStatusExt;
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let dir = tempfile::tempdir().unwrap();
+    let rows: String = (0..3000).map(|i| format!("k{}\t{i}\n", i % 1000)).collect();
+    let stores = ["a.tsvz", "b.tsvz"];
+    for name in stores {
+        fs::write(dir.path().join(name), &rows).unwrap();
+    }
+    let [a, b] = stores.map(|name| {
+        let number = fs::metadata(dir.path().join(name)).unwrap().ino();
+        format!(".tsvz-room-{number}")
+    });
+    let mounts = tools.path().join("mounts");
+    fs::write(&mounts, mounted(&dir.path().join("a.tsvz"), "nfs4")).unwrap();
+    let scrub = |name: &str, vars: &[(&str, &str)]| {
+        let mut scrub = tsvz();
+        scrub.current_dir(dir.path()).args(["scrub", name]);
+        scrub.env("LD_PRELOAD", &so).env("SHIM_MOUNTS", &mounts);
+        let out = scrub.envs(vars.iter().copied()).output().unwrap();
+        (out.status, text(&out.stderr))
+    };
+    let there = |names: &[&str]| {
+        let mut names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        names.sort();
+        assert_eq!(names_in(dir.path()), names);
+    };
+    let holds = |name: &str| fs::read_to_string(dir.path().join(name)).unwrap();
+    // Killed as the trial's first bytes are there: one file for each store, with what was to go into it.
+    for name in stores {
+        let (status, said) = scrub(name, &[("SHIM_THEN", "kill -9 $PPID")]);
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{said}");
+        assert!(holds(name) == rows, "{said}");
+    }
+    there(&[&a, &b, "a.tsvz", "b.tsvz"]);
+    assert!(holds(&a).contains("k999\t2999\n"));
+    assert_eq!(
+        fs::metadata(dir.path().join(&a)).unwrap().mode() & 0o777,
+        0o600
+    );
+    // The next rewrite of a store takes its file away, also where the figure has no room and nothing is tried; the other's stays.
+    let (status, said) = scrub("a.tsvz", &[("SHIM_ROOT", "0")]);
+    assert!(!status.success() && holds("a.tsvz") == rows, "{said}");
+    there(&[&b, "a.tsvz", "b.tsvz"]);
+    let (status, said) = scrub("b.tsvz", &[]);
+    assert!(status.success() && holds("b.tsvz") != rows, "{said}");
+    there(&["a.tsvz", "b.tsvz"]);
+    // A link that somebody put at the name is removed, never followed.
+    fs::write(dir.path().join("victim"), "x").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("victim"), dir.path().join(&a)).unwrap();
+    // Where the folder lets the file not be removed it is left empty, and then the figure decides.
+    let (status, said) = scrub("a.tsvz", &[]);
+    assert!(status.success(), "{said}");
+    assert_eq!(holds("victim"), "x");
+    fs::write(dir.path().join("a.tsvz"), &rows).unwrap();
+    for _ in 0..2 {
+        let (status, said) = scrub("a.tsvz", &[("SHIM_KEEPS", "1")]);
+        assert!(status.success(), "{said}");
+        there(&[&a, "a.tsvz", "b.tsvz", "victim"]);
+        assert_eq!(holds(&a), "");
+        fs::write(dir.path().join("a.tsvz"), &rows).unwrap();
+    }
+    let (status, said) = scrub("a.tsvz", &[("SHIM_PLANT", "victim")]);
+    assert!(status.success() && holds("victim") == "x", "{said}");
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_pop_whose_rewrite_fails_names_the_job_where_it_can_be_out_of_the_file() {
+    // The disk fails at one of the syncs, and at each later one. At the first of a file of two pages the new content is behind the old
+    // one, and is cut off again: the job is still there. At any later one, and in a file of one page, the old content had gone, and
+    // nothing says that it is on the disk again.
+    for (jobs, good, gone) in [
+        (900, 0, false),
+        (900, 1, true),
+        (900, 2, true),
+        (9, 0, true),
+        (9, 1, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!(
+            "#include <errno.h>\nint fsync(int fd) {{ static int n; if (n++ < {good}) return 0; errno = EIO; return -1; }}\n"
+        );
+        let so = shim(dir.path(), &source);
+        let list = dir.path().join("jobs.tsv");
+        let begun: Vec<String> = (0..jobs).map(|i| format!("job{i}")).collect();
+        fs::write(&list, begun.join("\n") + "\n").unwrap();
+        let mut pop = tsvz();
+        pop.current_dir(dir.path())
+            .args(["popitem", "jobs.tsv", "first"]);
+        let out = pop.env("LD_PRELOAD", &so).output().unwrap();
+        let what = format!("{jobs} jobs, {good} good syncs");
+        assert_eq!(
+            (out.status.code(), text(&out.stdout).as_str()),
+            (Some(1), ""),
+            "{what}"
+        );
+        let said = text(&out.stderr);
+        let named = " (job0 was not given, but can be out of the file)\n";
+        assert_eq!(said.ends_with(named), gone, "{what}: {said}");
+        assert!(said.contains("error (os error 5)"), "{what}: {said}");
+        let left = fs::read_to_string(&list).unwrap();
+        assert!(gone || left == begun.join("\n") + "\n", "{what}");
+        let left: Vec<&str> = left
+            .lines()
+            .filter(|job| begun.iter().any(|b| b == job))
+            .collect();
+        assert!(
+            begun[1..].iter().all(|job| left.contains(&job.as_str())),
+            "{what}"
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_scrub_without_room_for_the_blocks_that_a_copy_shares_changes_nothing() {
+    // `cp` on XFS lets a copy share the blocks of the file: on a full disk there is no room for a second copy of the content, nor to
+    // write over the old one, whose blocks have to be copied for that. It stopped half way through the rows.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let rows: String = (0..9000).map(|i| format!("k{}\t{i}\n", i % 3000)).collect();
+    for pages in 0..4 {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), &rows);
+        let mut scrub = tsvz();
+        scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
+        scrub
+            .env("LD_PRELOAD", &so)
+            .env("SHIM_PAGES", pages.to_string());
+        let out = scrub.output().unwrap();
+        let said = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        assert!(said.contains("No space left on device"), "{said}");
+        assert!(!said.contains("damaged"), "{said}");
+        assert!(fs::read_to_string(&s).unwrap() == rows, "{pages}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn without_room_a_rewrite_leaves_no_row_that_nobody_wrote() {
+    // Also where the new content is longer: its end goes into the file's last page. Written behind the old end before the rest, from the middle of a row
+    // on, it left such a row where a kill, or a disk that takes nothing more, ended it there.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let rows: String = (0..400).map(|i| format!("key{i}\tv{i}\n")).collect();
+    let rows = rows + "the-last-of-the-keys\tz\n";
+    // No block is free, and the file's own take every write. From the write `bad` on none goes through (0: each does).
+    let run = |name: &str, begun: &str, command: &[&str], bad: u32| {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(name);
+        fs::write(&file, begun).unwrap();
+        let mut run = tsvz();
+        run.current_dir(dir.path()).arg(command[0]).arg(name);
+        run.args(&command[1..]).env("LD_PRELOAD", &so);
+        let pages = begun.len().div_ceil(4096).to_string();
+        run.env("SHIM_PAGES", pages).env("SHIM_MORE", "1");
+        run.env("SHIM_ERRNO", libc::ENOSPC.to_string());
+        let out = run.env("SHIM_BAD", bad.to_string()).output().unwrap();
+        let left = fs::read_to_string(file).unwrap();
+        (out.status.code(), left, text(&out.stderr))
+    };
+    let version = "#_version_#\t1\n".to_string();
+    for (name, begun, command, done) in [
+        // (no version line and nothing to drop: longer by that line)
+        (
+            "s.tsvz",
+            rows.clone(),
+            &["scrub"][..],
+            version.clone() + &rows,
+        ),
+        // (the key that set one column goes, and a longer one takes its place)
+        (
+            "jobs.tsv",
+            "a\nthe-next-job\t1\nother\n".into(),
+            &["delete", "a"],
+            "the-next-job\nthe-next-job\t1\nother\n".into(),
+        ),
+        // (the first row is as long as the version line)
+        (
+            "s.tsvz",
+            "key0\t12345678\n".to_string() + &rows,
+            &["scrub"],
+            version.clone() + &rows,
+        ),
+    ] {
+        for bad in 0..6 {
+            let (code, left, said) = run(name, &begun, command, bad);
+            assert!(left == begun || left == done, "{name} {bad} {said}\n{left}");
+            assert!(bad > 0 || code == Some(0) && left == done, "{name}: {said}");
+        }
+    }
+    // One that needs a page more than the file has, where there is none: refused.
+    let full = rows.clone() + &format!("last\t{}\n", "v".repeat(8192 - rows.len() - 6));
+    for bad in 0..6 {
+        let (code, left, said) = run("s.tsvz", &full, &["scrub"], bad);
+        assert!(left == full && code == Some(1), "{bad} {code:?}: {said}");
+        assert!(said.contains("No space left on device") && !said.contains("damaged"));
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn without_room_for_a_copy_a_longer_content_goes_over_the_old_one_where_its_new_page_has_room() {
+    // It was refused wherever it needed a page more than the file has, though the disk had that page. Where the disk then does not take
+    // it after all, the old content goes back, and what another program has appended behind the piece that went in stays.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), BAD_WRITE);
+    let row = format!("k\t{}\n", "v".repeat(4080));
+    let (old, new) = (
+        row.clone() + &"\n".repeat(7),
+        format!("#_version_#\t1\n{row}"),
+    );
+    // (the figure has `SHIM_FREE` bytes less one: room for no copy. With `SHIM_PAGES` nothing goes in behind so many pages)
+    let run = |vars: &[(&str, &str)]| {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), &old);
+        let mut scrub = tsvz();
+        scrub.current_dir(dir.path()).args(["scrub", "s.tsvz"]);
+        let out = scrub.env("LD_PRELOAD", &so).envs(vars.iter().copied());
+        let out = out.output().unwrap();
+        let left = fs::read_to_string(&s).unwrap();
+        (out.status.code(), left, text(&out.stderr))
+    };
+    let (code, left, said) = run(&[("SHIM_FREE", "100")]);
+    assert_eq!((code, left), (Some(0), new), "{said}");
+    // (the figure has no byte to spare for the one that goes on the new page)
+    let (code, left, said) = run(&[("SHIM_FREE", "1")]);
+    assert_eq!((code, left), (Some(1), old.clone()), "{said}");
+    let (code, left, said) = run(&[
+        ("SHIM_FREE", "100"),
+        ("SHIM_PAGES", "1"),
+        ("SHIM_LATE", "w\t1\n"),
+    ]);
+    assert_eq!((code, left), (Some(1), old.clone() + "w\t1\n"), "{said}");
+    assert!(
+        said.contains("No space left on device") && !said.contains("damaged"),
         "{said}"
     );
-    let mut names = fs::read_dir(dir.path()).unwrap().map(|f| f.unwrap().path());
-    let copy = names.find(|p| p.to_str().unwrap().contains(".scrub-"));
-    let copy = fs::read_to_string(copy.expect("the copy")).unwrap();
-    assert_eq!(copy, "#_version_#\t1\na\t2\n");
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

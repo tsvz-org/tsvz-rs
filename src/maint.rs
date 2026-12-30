@@ -3,12 +3,13 @@
 //! compacting the parts before the active one into the last of them, in place.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::escape;
+use crate::inplace::{self, Beside, Form, New};
 use crate::loose;
 use crate::name::Codec;
 use crate::parts::{self, Stamp};
@@ -31,11 +32,11 @@ pub enum Outcome {
 }
 
 /// Reads a scrub, a clear or a loose delete makes before it gives up on a store that keeps changing
-/// (§18.8): another scrub or a clear, a file put in the store's place, a line that was not whole yet as it was
-/// read, or a program that takes no lock and writes in the very moment of the rewrite comes between once
-/// or twice. The last read of a `.tsvz` store of one part is made under its lock, as those of a loose file after the first are
-/// ([`lock_to_read`]): beside other scrubs, or beside large appends, which a read without it can find half done each
-/// time, it gets through. An append does not count: it stays, behind what a scrub writes ([`How::keep`]).
+/// (§18.8): another scrub or a clear, a file put in the store's place, or a line that was not whole yet as it was
+/// read comes between once or twice. The last read of a `.tsvz` store of one part is made under its lock, as those of a
+/// loose file after the first are ([`lock_to_read`]): beside other scrubs, or beside large appends, which a read without it
+/// can find half done each time, it gets through. An append does not count: it stays, behind what a scrub writes
+/// ([`How::keep`]).
 const ATTEMPTS: usize = 3;
 
 fn marker_line(out: &mut String, d: u8, key: &str, value: &str) {
@@ -247,19 +248,20 @@ fn readable(path: &Path) -> bool {
     File::open(path).is_ok_and(|file| file.read_at(&mut [0], 0).is_ok())
 }
 
-/// The bytes a part holds for `content`.
+/// `content` as the part at `path`, in `codec`, is to hold it.
 fn stored(
     path: &Path,
     content: Vec<u8>,
+    format: crate::Format,
     codec: Option<Codec>,
     member_size: u64,
-) -> Result<Vec<u8>, Error> {
-    match codec {
-        Some(c) if !content.is_empty() => {
-            codec::encode_members(c, &content, member_size as usize).map_err(|e| Error::io(path, e))
-        }
-        _ => Ok(content),
-    }
+) -> Result<New, Error> {
+    let form = Form {
+        codec,
+        strict: format.strict,
+        delimiter: format.delimiter,
+    };
+    New::of(content, form, member_size as usize).map_err(|e| Error::io(path, e))
 }
 
 fn open_to_rewrite(path: &Path) -> Result<File, Error> {
@@ -299,28 +301,26 @@ struct How<'a> {
     /// What other programs have appended since the read stays, behind the new content: this one leaves a reader in the
     /// state that the old one left it in, as for any row that is appended after a scrub. Else the part is read again.
     keep: bool,
-    /// The copy of the new content that is there while the part is written ([`write_recovery`]): its file and its path.
-    recovery: Option<(&'a File, &'a Path)>,
+    /// Nothing is written beside a program on another host that appends to the part and is never still ([`inplace::who_appends`]).
+    yields: bool,
     /// The part's old bytes are first copied to a `.damaged-` backup ([`copy_damaged`]), just before the rewrite, once
     /// the part is the one read and holds other bytes. The backup's path is put here, for the caller to tell
     /// ([`tell_kept`]) once the lock is let go.
     damaged: Option<&'a mut Option<PathBuf>>,
     /// The parts whose rows the new content holds, where there are several: the part is made no more open than any of
-    /// them ([`narrow`]). It is as open as before again only where it surely holds its old bytes.
+    /// them ([`narrow`]). It is as open as before again only where it surely holds none of those rows.
     rows_of: &'a [parts::Part],
+    /// Set where the old content has gone, or could not be put back after an error ([`inplace::over`]): a row that the new one does
+    /// not hold can be out of the part, also where the rewrite fails.
+    touched: Option<&'a mut bool>,
 }
 
-/// Make `raw` a part's bytes in place, keeping the file (§18.7, §19.8), under the write lock, for which other writers
-/// wait no longer than this takes: the part was read without it (but for a later try's read), and `took` tells what
-/// they have done to it since.
-/// Ok(None): it is to be read again ([`held_now`]), or a program without the lock appended to it while it was written
-/// ([`overwrite`]); Ok(Some(false)): it already held these bytes.
-fn rewrite(
-    path: &Path,
-    mut raw: Vec<u8>,
-    took: &Took,
-    how: How<'_>,
-) -> Result<Option<bool>, Error> {
+/// Make `new` a part's bytes in place, keeping the file (§18.7, §19.8: [`inplace::over`]), under the write lock, for which
+/// other writers wait no longer than this takes: the part was read without it (but for a later try's read), and `took` tells
+/// what they have done to it since.
+/// Ok(None): it is to be read again ([`held_now`]), or a program on another host appends to it and is never still ([`inplace::who_appends`]);
+/// Ok(Some(false)): it already held these bytes.
+fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Option<bool>, Error> {
     let io = |e: io::Error| Error::io(path, e);
     let opened;
     let held = match how.held {
@@ -330,105 +330,54 @@ fn rewrite(
             lock::lock(&opened).map_err(io)?
         }
     };
-    let (file, recovery) = (held.file(), how.recovery.map(|(_, path)| path));
+    let file = held.file();
+    let mut beside = Beside::Nobody;
+    if how.yields {
+        match inplace::who_appends(file).map_err(io)? {
+            Some(known) => beside = known,
+            None => return Ok(None),
+        }
+    }
     let old = match held_now(path, file, took)? {
-        Some(now) if now.appended.is_empty() => now.bytes,
-        Some(now) if how.keep => {
-            raw.extend_from_slice(&now.bytes[took.stamp.size as usize..]);
-            if let Some((mut copy, path)) = how.recovery {
-                // (all there is of these rows too, should the part be left damaged)
-                let io = |e: io::Error| Error::io(path, e);
-                copy.write_all(&now.appended).map_err(io)?;
-                sync(copy, File::sync_all).map_err(io)?;
-            }
+        Some(now) if now.appended.is_empty() || how.keep => {
+            let since = &now.bytes[took.stamp.size as usize..];
+            new.add(since, &now.appended);
+            beside = beside.or(!now.appended.is_empty());
             now.bytes
         }
         _ => return Ok(None),
     };
-    // From here on a Ctrl-C waits until the part is whole again, with the mode of the rows in it, and the copy that
-    // nobody needs then is gone.
+    // A line or member that the read ended within can be one that a program without the lock is writing now: it is waited for, and all read anew.
+    // (Only where the read ended so and something is to be written: the wait writes a byte, which changes the file's time.)
+    if took.open && old != new.bytes && inplace::grows(file, old.len()).map_err(io)? {
+        return Ok(None);
+    }
+    // From here on a Ctrl-C waits until the part is whole again, no longer than its content, with the mode of the rows in it.
     uninterrupted(|| {
         let narrowed = narrow(file, path, how.rows_of)?;
-        if old == raw {
+        if old == new.bytes {
             return Ok(Some(false));
         }
+        let mut own = false;
+        let touched = how.touched.unwrap_or(&mut own);
         let written = (|| {
             if let Some(kept) = how.damaged {
                 let part = file.metadata().map_err(io)?;
                 *kept = Some(copy_damaged(path, &part, &old)?);
             }
-            ahead();
-            if file.metadata().map_err(io)?.len() != old.len() as u64 {
-                return Ok(false); // (a longer content would go over what a program without the lock appended)
-            }
-            // Reserve the space first (§19.8), so a full disk or a file-size limit refuses the rewrite
-            // before any byte changes.
-            if let Err(e) = reserve(file, raw.len() as u64) {
-                cut_zeros(file, old.len() as u64);
-                return Err(io(e));
-            }
-            overwrite(path, file, &raw, &old, recovery)
+            let alone = how.rows_of.is_empty();
+            inplace::over(file, path, old, new, alone, beside, touched).map_err(io)
         })();
-        if let (Some(mode), true) = (narrowed, holds_old(&written)) {
+        if let (Some(mode), false, Err(_)) = (narrowed, *touched, &written) {
             let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
         }
-        if let (Some(copy), false) = (recovery, written.as_ref().is_err_and(is_damaged)) {
-            let _ = std::fs::remove_file(copy);
-        }
-        Ok(written?.then_some(true))
+        written.map(|()| Some(true))
     })
 }
 
-/// Whether a part surely holds its old bytes, and none of the rows of others, after a rewrite that came to
-/// `written`.
-fn holds_old(written: &Result<bool, Error>) -> bool {
-    match written {
-        Ok(written) => !written,
-        Err(e) => !is_damaged(e),
-    }
-}
-
-/// Write `new` over `old`, which `file` (at `path`) holds, from offset 0, cut the file to it, and sync
-/// it. Ok(false): a program that takes no lock (`>>`) has appended to the file meanwhile, and the cut
-/// would lose its rows: the old bytes are back, and what it wrote behind them. (A row that comes
-/// between the look and the cut is still lost.)
-fn overwrite(
-    path: &Path,
-    file: &File,
-    new: &[u8],
-    old: &[u8],
-    recovery: Option<&Path>,
-) -> Result<bool, Error> {
-    let mut appended = false;
-    // After a sync that failed the file reads as it was written, and the disk can hold any mix of both.
-    let unsynced = std::cell::Cell::new(false);
-    let put = |bytes: &[u8]| {
-        let mut f = file;
-        f.seek(SeekFrom::Start(0))?;
-        f.write_all(bytes)?;
-        within();
-        if bytes.len() < old.len() {
-            let _ = reserve(file, 1); // (there already: it waits for an append that waited for the write)
-            if file.metadata()?.len() > old.len() as u64 {
-                appended = true;
-                return Err(io::Error::other("another program appended to it"));
-            }
-            file.set_len(bytes.len() as u64)?;
-        } else if bytes.len() < new.len() {
-            file.set_len(bytes.len() as u64)?; // the old bytes, in a file that the new ones made longer
-        }
-        sync(file, File::sync_all).inspect_err(|_| unsynced.set(true))
-    };
-    let holds = |bytes: &[u8]| !unsynced.get() && holds(file, bytes);
-    match replace(path, new, old, recovery, put, holds) {
-        Err(e) if appended && !is_damaged(&e) => Ok(false),
-        replaced => replaced.map(|()| true),
-    }
-}
-
 /// `act`, for whose length Ctrl-C, SIGTERM and SIGHUP wait: one that came ends the program after it. A part that
-/// is rewritten holds its old bytes or its new ones by then, not a mix of them, which would read with rows
-/// missing. (A handler has them blocked all the time.) A thread that is started in it never takes one.
+/// is rewritten is as long as its content by then, its rows in their order. (A handler has them blocked all the time.) A
+/// thread that is started in it never takes one.
 pub(crate) fn uninterrupted<T>(act: impl FnOnce() -> T) -> T {
     // SAFETY: the sets are initialized by sigemptyset and pthread_sigmask before use, and the mask is this
     // thread's own.
@@ -446,130 +395,6 @@ pub(crate) fn uninterrupted<T>(act: impl FnOnce() -> T) -> T {
     // SAFETY: `before` is the mask that this thread had.
     unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut()) };
     done
-}
-
-#[cfg(test)]
-thread_local! {
-    /// What a program that takes no lock does in the middle of this thread's next rewrite.
-    static WITHIN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
-    /// And what one does once the part is found as it was read, before anything is written to it.
-    static AHEAD: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
-}
-
-/// In a rewrite, before it looks at the length a last time and writes: where a test lets another program act
-/// ([`AHEAD`]).
-fn ahead() {
-    #[cfg(test)]
-    if let Some(act) = AHEAD.take() {
-        act();
-    }
-}
-
-/// In a rewrite, the new bytes written and the file not yet cut to them: where a test lets another program
-/// act ([`WITHIN`]).
-fn within() {
-    #[cfg(test)]
-    if let Some(act) = WITHIN.with(|w| w.borrow_mut().take()) {
-        act();
-    }
-}
-
-/// Whether `file` holds `bytes` and nothing else.
-fn holds(mut file: &File, bytes: &[u8]) -> bool {
-    let (mut rest, mut page) = (bytes, vec![0; 1 << 16]);
-    if file.rewind().is_err() {
-        return false;
-    }
-    loop {
-        match file.read(&mut page) {
-            Ok(0) => return rest.is_empty(),
-            Ok(n) => match rest.strip_prefix(&page[..n]) {
-                Some(after) => rest = after,
-                None => return false,
-            },
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return false,
-        }
-    }
-}
-
-/// Why a part holds neither its old bytes nor its new ones: an in-place rewrite failed, and so
-/// did putting the old bytes back.
-#[derive(Debug)]
-struct Damaged(String);
-
-impl std::fmt::Display for Damaged {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Damaged {}
-
-/// Whether `e` says a part was left damaged by a failed rewrite.
-fn is_damaged(e: &Error) -> bool {
-    matches!(e, Error::Io { source, .. } if source.get_ref().is_some_and(|r| r.is::<Damaged>()))
-}
-
-/// Put `new` in place of `old` with `put`. When that fails, put the old bytes back (they fit
-/// before) rather than leave a half-rewritten part; when that fails too, and the part does not hold
-/// them all the same (`holds`; a full disk that copies on write takes neither), it holds
-/// neither, and the error says so ("the part is damaged") and where the `recovery` copy of
-/// the new content is.
-fn replace(
-    path: &Path,
-    new: &[u8],
-    old: &[u8],
-    recovery: Option<&Path>,
-    mut put: impl FnMut(&[u8]) -> io::Result<()>,
-    holds: impl FnOnce(&[u8]) -> bool,
-) -> Result<(), Error> {
-    let Err(e) = put(new) else {
-        return Ok(());
-    };
-    let again = match put(old) {
-        Err(again) if !holds(old) => again,
-        _ => return Err(Error::io(path, e)),
-    };
-    let kept = recovery
-        .map(|r| format!("; its new content is in {}", r.display()))
-        .unwrap_or_default();
-    let why =
-        format!("{e}; putting its old bytes back failed too ({again}): the part is damaged{kept}");
-    Err(Error::io(path, io::Error::new(e.kind(), Damaged(why))))
-}
-
-/// Reserve `len` bytes from the start of `file` before it is rewritten. A file system that
-/// cannot reserve space is written without it.
-#[cfg(target_os = "linux")]
-fn reserve(file: &File, len: u64) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    if len == 0 {
-        return Ok(());
-    }
-    // SAFETY: posix_fallocate only uses the descriptor and the range given.
-    match unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, len as libc::off_t) } {
-        0 | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL => Ok(()),
-        e => Err(io::Error::from_raw_os_error(e)),
-    }
-}
-
-/// Reserve `len` bytes before a rewrite: not available here; the restore on failure remains.
-#[cfg(not(target_os = "linux"))]
-fn reserve(_file: &File, _len: u64) -> io::Result<()> {
-    Ok(())
-}
-
-/// Cut `file` to its first `len` bytes where nothing but zeros is behind them: ext4 can leave some there where it
-/// finds room for a part of what [`reserve`] asks for. Anything else a program without the lock has appended.
-fn cut_zeros(mut file: &File, len: u64) {
-    let mut behind = Vec::new();
-    let read = file
-        .seek(SeekFrom::Start(len))
-        .and_then(|_| file.read_to_end(&mut behind));
-    if read.is_ok() && !behind.is_empty() && behind.iter().all(|&b| b == 0) {
-        let _ = file.set_len(len);
-    }
 }
 
 fn local_timestamp() -> String {
@@ -593,7 +418,7 @@ fn local_timestamp() -> String {
 
 /// Give a new file, which its owner alone may open yet, the owner and group of the part `part` describes, or its group
 /// alone, where that is allowed.
-fn match_owner(copy: &File, part: &std::fs::Metadata) {
+pub(crate) fn match_owner(copy: &File, part: &std::fs::Metadata) {
     use std::os::unix::fs::{MetadataExt, fchown};
     let gid = Some(part.gid());
     let _ = fchown(copy, Some(part.uid()), gid).or_else(|_| fchown(copy, None, gid));
@@ -764,8 +589,8 @@ fn write_kept(
 /// so readers see the parts before or after it, never a part being rewritten), else compacted into the last of
 /// them, in place (as where that part cannot be linked in, or cannot be given their access control list's
 /// group); then `#_rotate_#` applies to the parts the snapshot holds (§19.5). The active part is
-/// never touched, so writers go on appending. A part rewritten in place is first written to a
-/// recovery copy beside it, removed once the part holds it. A multi-part scrub is refused, with
+/// never touched, so writers go on appending. A part rewritten in place says every row wherever a kill ends that, but for
+/// the one part of a store where there is no room for its new content twice. A multi-part scrub is refused, with
 /// nothing written, when those parts cannot be read whole or hold checksum segments (§15),
 /// which compacting them would break for the active part.
 pub fn scrub(store: &Path, options: &Options) -> Result<Outcome, Error> {
@@ -855,11 +680,9 @@ fn io_path(e: &Error) -> Option<&Path> {
     }
 }
 
-/// Whether `e` says a file being read is not there (any more): never a rewrite that left a
-/// part damaged, whatever its kind.
+/// Whether `e` says a file being read is not there (any more).
 fn gone(e: &Error) -> bool {
     matches!(e, Error::Io { source, .. } if source.kind() == io::ErrorKind::NotFound)
-        && !is_damaged(e)
 }
 
 /// The value of a read, or, when its file is gone (the parts changed), an early return of
@@ -1036,7 +859,8 @@ fn attempt(
             name(&active.path)
         ),
     };
-    if multi {
+    // (one part alone keeps its list: its rows go nowhere else)
+    if !others.is_empty() {
         use std::os::unix::fs::MetadataExt;
         let metas = read!(metas(prefix), Step::Again);
         let own = &metas[metas.len() - 1];
@@ -1109,82 +933,43 @@ fn attempt(
             None => return Ok(Step::Again(None)), // the parts changed under the read
         },
     };
-    // A one-part scrub that can make no copy rewrites in place without one (TSVZ.py never writes one):
-    // where this user may write the part and make no file beside it (a directory of root's, a file
-    // mounted alone into a container); and with no room for it (it is how a full disk gets room back)
-    // where the file system overwrites
-    // in place: the rewrite reserves its length first, so it still changes nothing when even
-    // that does not fit. A copy-on-write one gives no such promise: refused there.
-    let recovery = match write_recovery(store, &target.path, &content) {
-        Ok(copy) => Some(copy),
-        Err(e) if !multi && (may_not(&e) || no_room(&e) && overwrites_in_place(&target.path)) => {
-            let why = match no_room(&e) {
-                true => "no room for a recovery copy of the new content".to_string(),
-                false => format!("cannot make a recovery copy of the new content beside it ({e})"),
-            };
-            if let Some(w) = &options.warnings {
-                w(&Warning {
-                    part: target.path.clone(),
-                    offset: None,
-                    message: format!("{why}; rewriting the part in place without one (§19.8)"),
-                });
-            }
-            None
-        }
-        Err(e) if gone(&e) => return Ok(Step::Again(Some(e))),
-        Err(e) => return Err(e),
-    };
-    let drop_copy = || {
-        if let Some((_, copy)) = &recovery {
-            let _ = std::fs::remove_file(copy);
-        }
-    };
+    // A guard before a part of several is rewritten: its new content reads as the parts that it holds, alone, and behind the
+    // ones that stay before it for now.
     let damaged_before = earlier.as_ref().is_some_and(|e| e.lossy().is_some());
-    if let (true, Some((_, copy))) = (multi, &recovery) {
-        let same = reads_as(copy, &s).and_then(|alone| match earlier {
-            Some(earlier) if alone => reads_as_after(earlier, copy, &s),
-            _ => Ok(alone),
-        });
-        if !matches!(same, Ok(true)) {
-            drop_copy();
-        }
-        if !read!(same, Step::Again) {
+    if multi {
+        let alone = Store::holding(store, &content)?;
+        let after = earlier.map(|earlier| earlier.with_part(&content, false));
+        if !(same_reading(&alone, &s) && after.is_none_or(|after| same_reading(&after, &s))) {
             return Ok(Step::Refused(
                 "the compacted content did not read back as the parts it replaces (please report this)".into(),
             ));
         }
     }
     if !unchanged(others, &before) {
-        drop_copy();
         return Ok(Step::Again(None)); // another process changed a part being compacted
     }
     between();
     // The rows go now that the content holds them: what follows takes room for an encoder on each core
     // and for the old bytes.
-    let (markers, stopped) = (s.markers().clone(), s.stopped().is_some());
+    let (markers, stopped, format) = (s.markers().clone(), s.stopped().is_some(), s.format());
     let recovered = damaged_before || s.lossy().is_some();
     drop(s);
-    let written =
-        stored(&target.path, content, target.codec, markers.member_size).and_then(|raw| {
-            rewrite(
-                &target.path,
-                raw,
-                &took,
-                How {
-                    held,
-                    keep: true,
-                    recovery: recovery.as_ref().map(|(file, path)| (file, path.as_path())),
-                    rows_of: if multi { prefix } else { &[] },
-                    ..How::default()
-                },
-            )
-        });
-    // The recovery copy goes, unless the part was left damaged: then it is all there is.
-    if !written.as_ref().is_err_and(is_damaged) {
-        drop_copy();
-    }
-    // Missing before a byte was written (a rewrite that damaged the part is never `gone`).
-    let written = read!(written, Step::Again);
+    let new = stored(
+        &target.path,
+        content,
+        format,
+        target.codec,
+        markers.member_size,
+    )?;
+    let how = How {
+        held,
+        keep: true,
+        yields: true,
+        rows_of: if multi { prefix } else { &[] },
+        ..How::default()
+    };
+    // (missing before a byte was written)
+    let written = read!(rewrite(&target.path, new, &took, how), Step::Again);
     let Some(written) = written else {
         return Ok(Step::Again(None)); // another writer committed after the read
     };
@@ -1427,6 +1212,15 @@ fn opening(
     if lists.iter().all(Option::is_none) {
         return Ok(Ok(Opening::Mode(closed_mode(mode, metas, gid))));
     }
+    if let Some(i) = lists
+        .iter()
+        .position(|list| list.as_ref().is_some_and(|list| names_nobody(list)))
+    {
+        return Ok(Err(format!(
+            "the access control list of {} names a user or group that has no number in this user namespace (getfacl), so that nothing says who may read the rows and no part can be given that list; scrub outside the namespace, or take the lists away (setfacl -b), first",
+            parts[i].path.display()
+        )));
+    }
     let last = parts.len() - 1;
     let other = (0..=last).find(|&i| lists[i] != lists[last] || metas[i].gid() != gid);
     Ok(match (other, lists.swap_remove(last)) {
@@ -1437,6 +1231,14 @@ fn opening(
             parts[last].path.display()
         )),
     })
+}
+
+/// Whether the access control list `list` names a user or group that has no number in the user namespace of this process:
+/// it reads as the highest one there, whoever it is. (Behind the version, each entry is a kind, 2 for a user and 8 for a
+/// group, what they may do, and the number.)
+fn names_nobody(list: &[u8]) -> bool {
+    let mut entries = list.get(4..).unwrap_or_default().chunks_exact(8);
+    entries.any(|e| matches!(e[..2], [2 | 8, 0]) && e[4..] == [0xff; 4])
 }
 
 /// The access control list of the file at `path`, as the system keeps it; None where it has none, or its file system
@@ -1561,46 +1363,10 @@ fn stem_and_ext(store: &Path) -> (String, String) {
     (stem.to_string(), ext.to_string())
 }
 
-/// Write the new content of `part` to a recovery copy beside it, private and synced, before the
-/// part is rewritten in place (§19.8 is not crash-atomic): `<part>.scrub-<time>-<pid>-<n>.<ext>`
-/// (`n` counts this process's copies), a plain store of its own (no part of this store) that a
-/// crash would leave behind. Its file, for what else is to go behind the content, and its path.
-fn write_recovery(store: &Path, part: &Path, content: &[u8]) -> Result<(File, PathBuf), Error> {
-    static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let (mut file, path) = loop {
-        let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = PathBuf::from(format!(
-            "{}.scrub-{}-{}-{n}.{}",
-            part.display(),
-            local_timestamp(),
-            std::process::id(),
-            stem_and_ext(store).1
-        ));
-        // Taken (another host's scrub, same second and pid): the next number.
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(file) => break (file, path),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(Error::io(&path, e)),
-        }
-    };
-    let io = |e: io::Error| Error::io(&path, e);
-    let written = file.write_all(content);
-    if let Err(e) = written.and_then(|()| sync(&file, File::sync_all)) {
-        let _ = std::fs::remove_file(&path);
-        return Err(io(e));
-    }
-    Ok((file, path))
-}
-
-/// Whether the recovery copy reads as the store it compacts: the same rows (padding aside, §3.6)
-/// and the same final markers (§19.4). A guard before a part is rewritten.
-fn reads_as(recovery: &Path, s: &Store) -> Result<bool, Error> {
-    Ok(same_reading(&Store::open(recovery, all_rows())?, s))
+/// Whether the snapshot written to `path` reads as the store it compacts: the same rows (padding aside, §3.6)
+/// and the same final markers (§19.4).
+fn reads_as(path: &Path, s: &Store) -> Result<bool, Error> {
+    Ok(same_reading(&Store::open(path, all_rows())?, s))
 }
 
 /// A read of every row, for a check of what a part reads as alone.
@@ -1611,10 +1377,10 @@ fn all_rows() -> Options {
     }
 }
 
-/// Whether the recovery copy, read after the parts `earlier` read, reads as the store it
+/// Whether it, read after the parts that `earlier` read, reads as the store it
 /// compacts: what a reader of the store sees while those parts stay (§19.5).
-fn reads_as_after(earlier: Store, recovery: &Path, s: &Store) -> Result<bool, Error> {
-    Ok(same_reading(&earlier.read_after(recovery)?, s))
+fn reads_as_after(earlier: Store, path: &Path, s: &Store) -> Result<bool, Error> {
+    Ok(same_reading(&earlier.read_after(path)?, s))
 }
 
 fn same_reading(r: &Store, s: &Store) -> bool {
@@ -1673,24 +1439,6 @@ fn live_after_any_prefix(
     }
     add(earlier);
     Ok(Some(keys))
-}
-
-/// Whether the file system holding `path` overwrites a file's blocks in place, so that the
-/// space `reserve` takes for a rewrite is really there ([`parts::Fs`]).
-fn overwrites_in_place(path: &Path) -> bool {
-    parts::fs_at(path).in_place
-}
-
-/// Whether `e` is a full disk or quota.
-fn no_room(e: &Error) -> bool {
-    matches!(e, Error::Io { source, .. }
-        if matches!(source.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)))
-}
-
-/// Whether `e` says that this user may not make a file there, or none with so long a name.
-fn may_not(e: &Error) -> bool {
-    matches!(e, Error::Io { source, .. }
-        if matches!(source.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS | libc::ENAMETOOLONG)))
 }
 
 /// Whether `s` read exactly `parts`: else the parts changed under the read.
@@ -1846,7 +1594,7 @@ fn owners_checked(tmp: &Path) {
 /// ([`opening`]), except that its owner keeps reading and writing it. Its mode before, where that changed.
 fn narrow(file: &File, path: &Path, rows_of: &[parts::Part]) -> Result<Option<u32>, Error> {
     use std::os::unix::fs::MetadataExt;
-    if rows_of.is_empty() {
+    if rows_of.len() < 2 {
         return Ok(None);
     }
     let io = |e: io::Error| Error::io(path, e);
@@ -1985,7 +1733,8 @@ thread_local! {
 
 /// Make the store empty (§20.2 `clear`): rewrite a one-part store keeping its header comment and
 /// markers (§19.8), and what other programs append meanwhile, as [`scrub`] does (a loose file is read
-/// again there, under its lock); append a tombstone for every live key of a multi-part store (§18.8);
+/// again there, under its lock); append a tombstone for every live key of a multi-part store (§18.8) that no other program
+/// has written since it was read;
 /// create a missing store (§20.2.2).
 pub fn clear(store: &Path, options: &Options) -> Result<Outcome, Error> {
     refuse_a_part("clear", store)?;
@@ -2028,23 +1777,37 @@ pub fn clear(store: &Path, options: &Options) -> Result<Outcome, Error> {
         between();
         if s.parts().len() > 1 {
             drop(held); // (a part came since: the one held can be the one appended to)
-            let tombstones = crate::write::tombstones(
-                s.iter().map(|(k, _)| k),
-                s.format().strict && s.markers().strip,
-                s.format().delimiter,
-            );
-            if tombstones.is_empty() {
-                return Ok(Outcome::Unchanged);
-            }
+            let (Some(took), Some(active)) = (s.took(), s.parts().last()) else {
+                continue;
+            };
+            let mut gone = None;
             // Synced as a one-part clear is (rewritten and synced): a clear that answers is
             // durable, whatever #_write_ack_# says (§19.8, §21.9.2).
-            Writer::open(store)?
-                .member_size(s.markers().member_size as usize)
-                .fsync(true)
+            let cleared = Writer::open(store)?
                 .warnings(options.warnings.clone())
-                .delimiter(options.delimiter)
-                .append(&tombstones)?;
-            return Ok(Outcome::Written);
+                .append_decided(&mut |lock| {
+                    let now = held_now(&active.path, lock.file(), took)?;
+                    // No key goes that another program has written since the read.
+                    gone = now.map(|now| {
+                        let since = s.since(&now.appended);
+                        let old = s.iter().map(|(key, _)| key);
+                        let old = old.filter(|key| since.get(key).is_none());
+                        crate::write::tombstones(old, since.markers().strip, s.format().delimiter)
+                    });
+                    let Some(gone) = gone.as_ref().filter(|gone| !gone.is_empty()) else {
+                        return Ok(None);
+                    };
+                    Ok(Some(crate::write::Batch {
+                        payload: crate::write::encode(gone, s.format())?.into_bytes().into(),
+                        member_size: s.markers().member_size,
+                        fsync: true,
+                    }))
+                })?;
+            match (cleared, gone) {
+                (Some(_), _) => return Ok(Outcome::Written),
+                (None, Some(_)) => return Ok(Outcome::Unchanged),
+                (None, None) => continue,
+            }
         }
         let Some(took) = s.took() else { continue };
         if let Some(version) = newer_version(&s) {
@@ -2066,13 +1829,14 @@ pub fn clear(store: &Path, options: &Options) -> Result<Outcome, Error> {
             }
         };
         let part = &s.parts()[0];
-        let raw = stored(&part.path, content, part.codec, s.markers().member_size)?;
+        let size = s.markers().member_size;
+        let new = stored(&part.path, content, s.format(), part.codec, size)?;
         let how = How {
             held,
             keep: plan.is_none(), // (a loose file loses its column count here: a key alone, a deletion, would be a row)
             ..How::default()
         };
-        match rewrite(&part.path, raw, took, how)? {
+        match rewrite(&part.path, new, took, how)? {
             None => continue,
             Some(true) => return Ok(Outcome::Written),
             Some(false) => return Ok(Outcome::Unchanged),
@@ -2088,7 +1852,7 @@ pub fn clear(store: &Path, options: &Options) -> Result<Outcome, Error> {
 thread_local! {
     /// What another process does while a scrub, a clear or a loose delete in this thread works, for a
     /// test: one is run at each step of an attempt ([`between`]), in turn.
-    static BETWEEN: std::cell::RefCell<std::collections::VecDeque<Box<dyn FnOnce()>>> =
+    pub(crate) static BETWEEN: std::cell::RefCell<std::collections::VecDeque<Box<dyn FnOnce()>>> =
         Default::default();
 }
 
@@ -2164,7 +1928,7 @@ pub(crate) fn delete_loose(
             (Err(e), _) => return Err(e),
             (Ok(None), Some(_)) => {}
         }
-        if let Some(done) = take_out(store, options, &mut || Ok(keys.to_vec()))? {
+        if let Some(done) = take_out(store, options, &mut false, &mut || Ok(keys.to_vec()))? {
             return Ok(done);
         }
         // Another program has written the file anew since, with more columns or none.
@@ -2184,11 +1948,12 @@ fn kept_changing(store: &Path) -> Error {
 /// `popitem`), read, planned and written under the file's lock ([`loose::WithoutPlan`]). `keys` gives
 /// the keys, as a reader names them, just before the read that the rewrite is planned from: what a
 /// `pop` takes is what is there then. None, with nothing written, where the file does not have one
-/// column, or is gone.
+/// column, or is gone. `touched`: as [`How::touched`].
 #[cfg(feature = "cli")]
 pub(crate) fn take_out(
     store: &Path,
     options: &Options,
+    touched: &mut bool,
     keys: &mut dyn FnMut() -> Result<Vec<String>, Error>,
 ) -> Result<Option<LooseDelete>, Error> {
     let d = loose_delimiter(store, options)?.expect("a loose file");
@@ -2225,15 +1990,17 @@ pub(crate) fn take_out(
         between();
         // A damaged file is backed up by the rewrite itself, under its lock: an attempt that finds the file
         // changed makes no copy (one that a program without the lock overtakes later has made it).
-        let raw = stored(store, content, codec, DEFAULT_MEMBER_SIZE)?;
+        let mut new = stored(store, content, s.format(), codec, DEFAULT_MEMBER_SIZE)?;
+        new.job_list = true; // (its `delete`, `pop` or `popitem`: not a `scrub`, which compacts such a file too)
         let mut kept = None;
         let damaged = s.damaged().then_some(&mut kept);
         let how = How {
             held,
             damaged,
+            touched: Some(touched),
             ..How::default()
         };
-        let written = rewrite(store, raw, took, how);
+        let written = rewrite(store, new, took, how);
         if let Some(copy) = &kept {
             tell_kept(store, copy, options);
         }
@@ -2465,23 +2232,24 @@ mod tests {
     #[test]
     fn a_signal_waits_until_the_part_that_is_overwritten_is_whole() {
         // A Ctrl-C, or systemd's SIGTERM, in the middle of it ended the command there, and a store of
-        // several parts read without a third of its rows, exit 0.
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        // several parts read without a third of its rows, exit 0. (Since 0.2.15 it reads whole there too, but is
+        // longer than its content.)
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         static CAME: AtomicBool = AtomicBool::new(false);
-        static FILES: AtomicUsize = AtomicUsize::new(0);
+        static SIZE: AtomicU64 = AtomicU64::new(0);
         static AT: Mutex<Option<PathBuf>> = Mutex::new(None);
         extern "C" fn came(_: libc::c_int) {
             CAME.store(true, Ordering::SeqCst);
             // (it comes as it is let through, in the middle of nothing)
             let at = AT.lock().unwrap();
-            FILES.store(files(at.as_ref().unwrap()).len(), Ordering::SeqCst);
+            let size = fs::metadata(at.as_ref().unwrap()).unwrap().len();
+            SIZE.store(size, Ordering::SeqCst);
         }
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
-        fs::write(&p, "a\t1\na\t2\n").unwrap();
-        *AT.lock().unwrap() = Some(dir.path().to_path_buf());
-        let within = std::rc::Rc::new(std::cell::Cell::new(None));
-        let seen = within.clone();
+        fs::write(&p, "a\t1\na\t2\n".repeat(9)).unwrap();
+        *AT.lock().unwrap() = Some(p.clone());
+        let seen = std::rc::Rc::new(std::cell::Cell::new(None));
         // SAFETY: the handler comes where this thread holds nothing that it takes; the action before is put back.
         let old = unsafe {
             let mut act: libc::sigaction = std::mem::zeroed();
@@ -2490,18 +2258,22 @@ mod tests {
             assert_eq!(libc::sigaction(libc::SIGHUP, &act, &mut old), 0);
             old
         };
-        WITHIN.with(|w| {
-            *w.borrow_mut() = Some(Box::new(move || {
-                // SAFETY: a signal to this thread, whose action is the handler above.
-                unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGHUP) };
-                seen.set(Some(CAME.load(Ordering::SeqCst)));
-            }))
-        });
+        let sees = seen.clone();
+        within(Box::new(move || {
+            // SAFETY: a signal to this thread, whose action is the handler above.
+            unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGHUP) };
+            sees.set(Some(CAME.load(Ordering::SeqCst)));
+        }));
         assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
-        assert_eq!(within.get(), Some(false), "it came in the middle");
+        assert_eq!(seen.get(), Some(false), "it came in the middle");
         assert!(CAME.load(Ordering::SeqCst), "it comes afterwards");
-        let left = FILES.load(Ordering::SeqCst);
-        assert_eq!(left, 1, "the copy of the new content is gone by then");
+        let left = fs::read(&p).unwrap();
+        assert_eq!(left, b"#_version_#\t1\na\t2\n");
+        assert_eq!(
+            SIZE.load(Ordering::SeqCst),
+            left.len() as u64,
+            "cut by then"
+        );
         // SAFETY: `old` is the action that was read above.
         unsafe { libc::sigaction(libc::SIGHUP, &old, std::ptr::null_mut()) };
     }
@@ -2571,12 +2343,34 @@ mod tests {
     }
 
     /// Append `text` to `p` as a program does that takes no lock.
-    fn unlocked(p: &Path, text: &str) -> Box<dyn FnOnce()> {
-        let (p, text) = (p.to_path_buf(), text.to_string());
+    fn unlocked(p: &Path, text: impl AsRef<[u8]>) -> Box<dyn FnOnce()> {
+        let (p, text) = (p.to_path_buf(), text.as_ref().to_vec());
         Box::new(move || {
             let mut f = OpenOptions::new().append(true).open(p).unwrap();
-            f.write_all(text.as_bytes()).unwrap();
+            f.write_all(&text).unwrap();
         })
+    }
+
+    /// `act` is what another program does at `step` of this thread's next rewrite ([`crate::write::meanwhile`]).
+    fn at_step(step: &'static str, act: Box<dyn FnOnce()>) {
+        let mut act = Some(act);
+        crate::write::another_program(move |at| {
+            if at == step {
+                act.take().into_iter().for_each(|act| act());
+            }
+        });
+    }
+
+    /// `act` is what another program does once this thread's next rewrite has written the content, before the cut to it.
+    fn within(act: Box<dyn FnOnce()>) {
+        at_step("written", act);
+    }
+
+    /// `text` as a rewrite gives it to the part `p`.
+    fn given(p: &Path, text: &str) -> New {
+        let format = crate::name::format_of(p).unwrap();
+        let codec = crate::name::split_codec(p.to_str().unwrap()).1;
+        stored(p, text.into(), format, codec, DEFAULT_MEMBER_SIZE).unwrap()
     }
 
     /// Set `key` in the store `p`, here and now: nobody else holds its lock.
@@ -2624,18 +2418,17 @@ mod tests {
 
     /// `text` as a part named `name` holds it.
     fn bytes_of(name: &str, text: &str) -> Vec<u8> {
-        match name.ends_with(".gz") {
-            true => codec::encode_member(Codec::Gzip, text.as_bytes()).unwrap(),
-            false => text.into(),
+        match crate::name::split_codec(name).1 {
+            Some(codec) => codec::encode_member(codec, text.as_bytes()).unwrap(),
+            None => text.into(),
         }
     }
 
     #[test]
     fn a_scrub_and_a_clear_beside_a_program_that_keeps_writing_get_through() {
-        // Another program sets a row after the read, which stays, behind the new content (in the recovery copy
-        // too, all there is should the part be left damaged); and one that comes while the part is written waits
-        // for that alone. 0.2.13 read again with every other writer held back, and before 0.2.10 it gave up. A
-        // clear of a loose file takes a set that came during its read with it, as if it had come before.
+        // Another program sets a row after the read, which stays, behind the new content; and one that comes while
+        // the part is written waits for that alone. 0.2.13 read again with every other writer held back, and before
+        // 0.2.10 it gave up. A clear of a loose file takes a set that came during its read with it, as if it had come before.
         for name in ["s.tsvz", "s.tsvz.gz", "s.tsv", "s.tsv.gz"] {
             let loose = !name.contains("tsvz");
             for (op, left, reads) in [
@@ -2649,27 +2442,13 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let p = dir.path().join(name);
                 fs::write(&p, bytes_of(name, "#h\na\t0\na\t1\n")).unwrap();
-                let (at, waits) = (dir.path().to_path_buf(), set_that_waits(&p, "w2"));
-                let scrubs = left[0] == "a";
-                WITHIN.with(|w| {
-                    *w.borrow_mut() = Some(Box::new(move || {
-                        let copy = files(&at).into_iter().find(|f| f.contains(".scrub-"));
-                        assert_eq!(copy.is_some(), scrubs);
-                        if let Some(copy) = copy {
-                            let text = fs::read_to_string(at.join(copy)).unwrap();
-                            // (an append to a compressed loose file begins with a newline)
-                            let text = text.replace("\n\n", "\n");
-                            assert!(text.ends_with("a\t1\nw1\t1\n"), "{text:?}");
-                        }
-                        waits();
-                    }))
-                });
+                within(set_that_waits(&p, "w2"));
                 let acts = 2 * reads;
                 meanwhile(vec![nothing(), set(&p, "w1"), nothing(), nothing()]);
                 assert_eq!(op(&p, &opts()).unwrap(), Outcome::Written, "{name}");
                 assert_eq!(BETWEEN.with(|b| b.take().len()), 4 - acts, "{name}");
                 assert_eq!(keys_once(&p, left.len()), left, "{name}");
-                assert_eq!(files(dir.path()), [name], "no copy is left");
+                assert_eq!(files(dir.path()), [name], "no other file is left");
             }
         }
     }
@@ -2835,8 +2614,8 @@ mod tests {
     #[test]
     fn a_scrub_of_a_store_in_a_directory_that_takes_no_file_makes_no_copy() {
         // The store may be written, its directory not (root's, or the store alone mounted into a container):
-        // the scrub failed at its recovery copy, where `set`, `clear` and TSVZ.py's scrub work. The bytes of
-        // a damaged part are kept, or it is not rewritten.
+        // the scrub failed at its recovery copy, where `set`, `clear` and TSVZ.py's scrub work; and from 0.2.13 it warned that it
+        // made none. The bytes of a damaged part are kept, or it is not rewritten.
         use std::os::unix::fs::PermissionsExt;
         // SAFETY: geteuid only reads the process's user id.
         if unsafe { libc::geteuid() } == 0 {
@@ -2850,21 +2629,14 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join("s.tsvz");
             fs::write(&p, text).unwrap();
-            let said = Arc::new(Mutex::new(Vec::new()));
-            let log = said.clone();
-            let mut options = opts();
-            options.warnings = Some(Arc::new(move |w: &Warning| {
-                log.lock().unwrap().push(w.message.clone())
-            }));
+            let (options, said) = telling();
             shut(dir.path(), 0o555);
             let outcome = scrub(&p, &options);
             shut(dir.path(), 0o755);
             assert_eq!(outcome.is_ok(), done, "{outcome:?}");
             let now = fs::read_to_string(&p).unwrap();
             assert_eq!(now == text, !done, "{now:?}");
-            let said = said.lock().unwrap();
-            let told = said.iter().any(|m| m.contains("recovery copy"));
-            assert_eq!(told, done, "{said:?}");
+            assert_eq!(said.lock().unwrap().is_empty(), done);
         }
     }
 
@@ -2880,7 +2652,7 @@ mod tests {
                 let mut acts: Vec<Box<dyn FnOnce()>> = Vec::new();
                 for n in 0..writes {
                     acts.push(nothing());
-                    acts.push(unlocked(&p, &format!("w{n}")));
+                    acts.push(unlocked(&p, format!("w{n}")));
                 }
                 meanwhile(acts);
                 let done = op(&p, &opts());
@@ -3060,6 +2832,31 @@ mod tests {
         assert_eq!(clear(&loose, &opts()).unwrap(), Outcome::Written);
         assert_eq!(fs::read(&loose).unwrap(), b"\n");
         assert_eq!(clear(&loose, &opts()).unwrap(), Outcome::Unchanged);
+    }
+
+    #[test]
+    fn a_clear_of_several_parts_deletes_no_key_that_was_written_since_it_read_them() {
+        // The new value of `k` went with the old one, though the program that wrote it had been told that it was stored.
+        let new = "k\tnew\nc\n#_strip_trailing_whites_#\tfalse\nb \tnew\n";
+        let row = |k: &str, v: &str| vec![k.to_string(), v.to_string()];
+        for name in ["s.tsvz.1", "s.tsvz.1.gz"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (p, active) = (dir.path().join("s.tsvz"), dir.path().join(name));
+            fs::write(&p, "a\t1\nk\told\nb\t1\n").unwrap();
+            fs::write(&active, bytes_of(name, "c\t1\n")).unwrap();
+            meanwhile(vec![nothing(), unlocked(&active, bytes_of(name, new))]);
+            assert_eq!(clear(&p, &opts()).unwrap(), Outcome::Written);
+            assert_eq!(rows(&p), [row("k", "new"), row("b ", "new")], "{name}");
+            // One that has been written anew since, not only appended to, is read again.
+            let (again, text) = (active.clone(), bytes_of(name, "d\t1\n"));
+            meanwhile(vec![
+                nothing(),
+                Box::new(move || fs::write(again, text).unwrap()),
+            ]);
+            assert_eq!(clear(&p, &opts()).unwrap(), Outcome::Written);
+            assert!(rows(&p).is_empty(), "{name}");
+            assert_eq!(clear(&p, &opts()).unwrap(), Outcome::Unchanged);
+        }
     }
 
     #[test]
@@ -3254,54 +3051,56 @@ mod tests {
                 keep,
                 ..How::default()
             };
-            let refused = rewrite(&p, b"x\n".to_vec(), &took, keep(false)).unwrap();
+            let refused = rewrite(&p, given(&p, "x\n"), &took, keep(false)).unwrap();
             assert_eq!(refused, None, "{name}: {now:?}");
             assert_eq!(fs::read(&p).unwrap(), now);
-            let done = rewrite(&p, b"x\n".to_vec(), &took, keep(true)).unwrap();
+            let done = rewrite(&p, given(&p, "x\n"), &took, keep(true)).unwrap();
             assert_eq!(done, kept.then_some(true), "{name}: {now:?}");
-            let rest = [b"x\n", now.get(read.len()..).unwrap_or_default()].concat();
+            let rest = now.get(read.len()..).unwrap_or_default();
+            let rest = [&given(&p, "x\n").bytes, rest].concat();
             assert_eq!(fs::read(&p).unwrap(), if kept { rest } else { now });
         }
     }
 
     #[test]
-    fn a_rewrite_that_would_write_over_a_row_appended_meanwhile_writes_nothing() {
-        // A `>>` comes once the part was found as it was read, before the write: a longer content would go over it.
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("s.tsvz");
-        fs::write(&p, "a\t1\n").unwrap();
-        let read = took(&p);
-        AHEAD.set(Some(unlocked(&p, "b\t3\n")));
-        let got = rewrite(&p, "a\t2\nc\t4\n".into(), &read, How::default()).unwrap();
-        assert_eq!(got, None, "to be read again");
-        assert_eq!(fs::read_to_string(&p).unwrap(), "a\t1\nb\t3\n");
-    }
-
-    #[test]
     fn a_rewrite_keeps_what_a_program_without_the_lock_appends_meanwhile() {
-        // A `>>` comes once the new bytes are written, before the cut to them, which lost its row without a
-        // word. Where the new content is shorter the old one goes back, `b` behind it, and the caller reads
-        // again; where it is not, nothing is cut, and `b` stays behind it.
+        // A `>>` comes just before the first copy is written, once it is there, and once the content is written, before
+        // the cut to it: its row was cut off without a word, and since 0.2.13 it had the store read again, until a `scrub` gave up. Now
+        // it is moved up, whatever became of the length.
         let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("s.tsvz");
-        for (new, comes, done, after) in [
-            ("a\t2\n", true, None, "a\t1\na\t2\nb\t3\n"),
-            ("a\t2\nc\t4\n", true, Some(true), "a\t2\nc\t4\nb\t3\n"),
-            (
-                "a\t2\nc\t4\nd\t5\n",
-                true,
-                Some(true),
-                "a\t2\nc\t4\nd\t5\nb\t3\n",
-            ),
-            ("a\t2\n", false, Some(true), "a\t2\n"),
-        ] {
-            fs::write(&p, "a\t1\na\t2\n").unwrap();
-            let appends = comes.then(|| unlocked(&p, "b\t3\n"));
-            WITHIN.with(|w| *w.borrow_mut() = appends);
-            let read = took(&p);
-            let got = rewrite(&p, new.into(), &read, How::default()).unwrap();
-            assert_eq!(got, done, "{new:?}");
-            assert_eq!(fs::read_to_string(&p).unwrap(), after);
+        let old = |n: usize| "k\told\nk\tolder\n".repeat(n);
+        for name in ["s.tsvz", "s.tsvz.gz", "s.tsv.gz"] {
+            let p = dir.path().join(name);
+            for (n, rows) in [(1, 1), (1, 3), (1, 900), (900, 1), (900, 900)] {
+                let new: String = (0..rows).map(|i| format!("k{i}\t{i}\n")).collect();
+                for step in ["looked", "copied", "written"] {
+                    fs::write(&p, bytes_of(name, &old(n))).unwrap();
+                    let row = bytes_of(name, "b\t3\n");
+                    let (came, act) = (
+                        std::rc::Rc::new(std::cell::Cell::new(false)),
+                        unlocked(&p, &row),
+                    );
+                    let comes = came.clone();
+                    at_step(
+                        step,
+                        Box::new(move || {
+                            act();
+                            comes.set(true);
+                        }),
+                    );
+                    let read = took(&p);
+                    let done = rewrite(&p, given(&p, &new), &read, How::default()).unwrap();
+                    assert_eq!(done, Some(true));
+                    // (what is in one page has the last step alone)
+                    assert!(
+                        came.get() || step != "written" && (n, rows) != (900, 900),
+                        "{name} {step}"
+                    );
+                    let row = if came.get() { &row[..] } else { b"" };
+                    let left = [&given(&p, &new).bytes, row].concat();
+                    assert!(fs::read(&p).unwrap() == left, "{name} {n} {rows} {step}");
+                }
+            }
         }
         // So a scrub keeps it.
         for (name, left) in [
@@ -3310,26 +3109,154 @@ mod tests {
         ] {
             let p = dir.path().join(name);
             fs::write(&p, format!("#h\n{}a\t2\n", "a\t1\n".repeat(9))).unwrap();
-            WITHIN.with(|w| *w.borrow_mut() = Some(unlocked(&p, "b\t3\n")));
+            within(unlocked(&p, "b\t3\n"));
             assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
             assert_eq!(fs::read_to_string(&p).unwrap(), left);
         }
     }
 
+    #[cfg(feature = "cli")]
     #[test]
-    fn zeros_behind_a_part_go_and_a_row_there_stays() {
-        // Behind the old bytes, once the space for longer new ones was refused.
+    fn a_part_that_a_program_goes_on_appending_to_keeps_its_rows() {
+        for name in ["s.tsvz", "s.tsvz.gz", "s.tsvz.zst", "s.tsv", "jobs.tsv"] {
+            // (one row, some, and one at each look: then it is not cut, and what is left is passed over)
+            for (rows, times) in [(3, 1), (3, 3), (3, usize::MAX), (900, 3), (900, usize::MAX)] {
+                let what = format!("{name} {rows} {times}");
+                let dir = tempfile::tempdir().unwrap();
+                let p = dir.path().join(name);
+                let one = name == "jobs.tsv";
+                let line = move |k: String, v: &str| k + if one { "" } else { v } + "\n";
+                let all = |v: &'static str| (0..rows).map(move |i| line(format!("k{i}"), v));
+                let old: String = all("\told").chain(all("\tnew")).collect();
+                fs::write(&p, bytes_of(name, &old)).unwrap();
+                let (file, came) = (p.clone(), std::rc::Rc::new(std::cell::Cell::new(0)));
+                let count = came.clone();
+                let row = move |n: usize| bytes_of(name, &line(format!("w{n}"), "\t1"));
+                crate::write::another_program(move |at| {
+                    let n = count.get();
+                    if n < times && ["written", "cuts"].contains(&at) {
+                        unlocked(&file, row(n))();
+                        count.set(n + 1);
+                    }
+                });
+                let left = if one {
+                    let mut keys = || Ok(vec![format!("k{}", rows - 1)]);
+                    let done = take_out(&p, &opts(), &mut false, &mut keys).unwrap();
+                    assert_eq!(done, Some(LooseDelete::Rewrote), "{what}");
+                    rows - 1
+                } else {
+                    assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written, "{what}");
+                    rows
+                };
+                crate::write::another_program(|_| ());
+                let came = came.get();
+                assert!(came > 3 || came == times, "{what}: {came}");
+                let read = self::rows(&p);
+                assert_eq!(read.len(), left + came, "{what}");
+                let of = |i: usize| match i.checked_sub(left) {
+                    None => line(format!("k{i}"), "\tnew"),
+                    Some(n) => line(format!("w{n}"), "\t1"),
+                };
+                let same = |(i, row): (usize, &Vec<String>)| row.join("\t") + "\n" == of(i);
+                assert!(read.iter().enumerate().all(same), "{what}: {read:?}");
+                let text = fs::read(&p).unwrap();
+                let odd = |line: &[u8]| {
+                    line.is_empty() || line.starts_with(b"#_r") || line.starts_with(b"##")
+                };
+                let long = text.trim_ascii_end().split(|b| *b == b'\n').any(odd);
+                assert!(
+                    !long || times == usize::MAX || name.contains("z."),
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_store_beside_a_program_that_never_pauses_is_rewritten_but_beside_one_on_another_host() {
+        // On a local disk no row is lost, and what is left uncut is passed over until the next scrub.
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
-        for (behind, left) in [
-            ("\0\0\0", ""),
-            ("b\t2\n", "b\t2\n"),
-            ("b\t2\n\0\0", "b\t2\n\0\0"),
-            ("\0\0b\t2\n", "\0\0b\t2\n"),
-        ] {
-            fs::write(&p, format!("a\t1\n{behind}")).unwrap();
-            cut_zeros(&open_to_rewrite(&p).unwrap(), 4);
-            assert_eq!(fs::read_to_string(&p).unwrap(), format!("a\t1\n{left}"));
+        let old = "a\t1\na\t2\n".repeat(9);
+        fs::write(&p, &old).unwrap();
+        let beside = |steps: &'static [&'static str]| {
+            let (file, count) = (p.clone(), Arc::new(Mutex::new(0)));
+            let rows = count.clone();
+            crate::write::another_program(move |at| {
+                if steps.contains(&at) {
+                    let mut n = count.lock().unwrap();
+                    unlocked(&file, format!("w{n}\t1\n"))();
+                    *n += 1;
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
+            });
+            rows
+        };
+        let rows_of = |n: usize| (0..n).map(|i| format!("w{i}\t1\n")).collect::<String>();
+        let came = beside(&["written", "cuts"]);
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        crate::write::another_program(|_| ());
+        let all = "#_version_#\t1\na\t2\n".to_string() + &rows_of(*came.lock().unwrap());
+        let left = fs::read_to_string(&p).unwrap();
+        let passed = left
+            .lines()
+            .filter(|line| line.starts_with("#_rewriting_#"));
+        assert_eq!(passed.count(), 1);
+        assert_eq!(rows(&p).len(), *came.lock().unwrap() + 1);
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        assert!(fs::read_to_string(&p).unwrap() == all);
+        // So too on a network mount beside one on this host. Beside one on another, where it could not be cut each time, nothing is written.
+        parts::ON_NFS.with(|on| on.set(true));
+        fs::write(&p, &old).unwrap();
+        let came = beside(&["waits", "cuts"]);
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        crate::write::another_program(|_| ());
+        assert_eq!(rows(&p).len(), *came.lock().unwrap() + 1);
+        fs::write(&p, &old).unwrap();
+        let came = beside(&["asks"]);
+        let e = scrub(&p, &opts()).unwrap_err().to_string();
+        assert!(e.contains("kept changing"), "{e}");
+        crate::write::another_program(|_| ());
+        let rows = rows_of(*came.lock().unwrap());
+        assert_eq!(fs::read_to_string(&p).unwrap(), old + &rows);
+        // (a `clear` goes on)
+        crate::write::another_program(|at| assert!(at != "waits" && at != "asks"));
+        assert_eq!(clear(&p, &opts()).unwrap(), Outcome::Written);
+        crate::write::another_program(|_| ());
+        parts::ON_NFS.with(|on| on.set(false));
+    }
+
+    #[test]
+    fn a_copy_over_a_part_that_goes_on_while_it_is_rewritten_keeps_its_rows() {
+        // `cp` goes on where it was, at the old end, over the first copy of the new content: the cut would take its rows, and what is
+        // left of that copy would undo them.
+        use std::os::unix::fs::FileExt;
+        // (it writes whole pages, and the last keys, which are in what it leaves of that copy)
+        let text = |keys: std::ops::Range<usize>, v: &str| {
+            let rows: String = keys.map(|i| format!("k{i}\t{v}\n")).collect();
+            let end = "#".repeat(4095 - rows.len() % 4096);
+            rows + &end + "\n"
+        };
+        let old = text(0..900, "old") + &text(0..900, "older");
+        for n in [3, 700, 1900] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz");
+            fs::write(&p, &old).unwrap();
+            let new = 900usize.saturating_sub(n)..n.max(900);
+            let more = text(new.clone(), "new");
+            let (at, file) = (old.len() as u64, p.clone());
+            let goes_on = move || {
+                let file = OpenOptions::new().write(true).open(file).unwrap();
+                file.write_all_at(more.as_bytes(), at).unwrap();
+            };
+            at_step("copied", Box::new(goes_on));
+            assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+            let left = rows(&p);
+            assert_eq!(left.len(), n.max(900), "{n}");
+            for (i, row) in left.iter().enumerate() {
+                let value = if new.contains(&i) { "new" } else { "older" };
+                assert_eq!(row[..], [format!("k{i}"), value.to_string()], "{n}");
+            }
         }
     }
 
@@ -3351,7 +3278,7 @@ mod tests {
                 keep: true,
                 ..How::default()
             };
-            std::thread::spawn(move || rewrite(&p, "a\t2\n".into(), &before, how))
+            std::thread::spawn(move || rewrite(&p, given(&p, "a\t2\n"), &before, how))
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         while lock::waiters_on(&p) == 0 {
@@ -3420,10 +3347,10 @@ mod tests {
         let p = dir.path().join("s.tsv");
         let mut keys = || Ok(vec!["k".to_string()]);
         fs::write(&p, "k\t1\n").unwrap();
-        assert_eq!(take_out(&p, &opts(), &mut keys).unwrap(), None);
+        assert_eq!(take_out(&p, &opts(), &mut false, &mut keys).unwrap(), None);
         assert_eq!(fs::read(&p).unwrap(), b"k\t1\n");
         fs::remove_file(&p).unwrap();
-        assert_eq!(take_out(&p, &opts(), &mut keys).unwrap(), None);
+        assert_eq!(take_out(&p, &opts(), &mut false, &mut keys).unwrap(), None);
         assert!(!p.exists());
     }
 
@@ -3443,7 +3370,7 @@ mod tests {
             }
             Ok(vec!["k".to_string()])
         };
-        let done = take_out(&p, &opts(), &mut keys).unwrap();
+        let done = take_out(&p, &opts(), &mut false, &mut keys).unwrap();
         assert_eq!(done, Some(LooseDelete::Rewrote));
         assert_eq!(reads.len(), 2);
         assert_eq!(reads[1][0], ["k", "2"], "the row that is taken is read");
@@ -3874,52 +3801,6 @@ mod tests {
     }
 
     #[test]
-    fn two_recovery_copies_of_one_part_never_share_a_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("s.tsvz");
-        fs::write(&p, "a\t1\n").unwrap();
-        let (_, a) = write_recovery(&p, &p, b"a\t1\n").unwrap();
-        let (_, b) = write_recovery(&p, &p, b"a\t1\n").unwrap();
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn a_row_that_comes_during_a_scrub_goes_into_the_copy_that_the_scrub_made() {
-        // Whatever has the copy's name by then.
-        let dir = tempfile::tempdir().unwrap();
-        let at = |name: &str| dir.path().join(name);
-        let (p, other) = (at("s.tsvz"), at("other"));
-        fs::write(&p, "a\t1\na\t2\n").unwrap();
-        fs::write(&other, "as it was\n").unwrap();
-        let (folder, to, row) = (dir.path().to_path_buf(), other.clone(), set(&p, "w"));
-        let named = move || {
-            let copy = files(&folder).into_iter().find(|f| f.contains(".scrub-"));
-            let copy = folder.join(copy.unwrap());
-            fs::rename(&copy, folder.join("the copy")).unwrap();
-            std::os::unix::fs::symlink(to, copy).unwrap();
-            row();
-        };
-        meanwhile(vec![nothing(), Box::new(named)]);
-        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
-        assert_eq!(rows(&p), [["a", "2"], ["w", "1"]]);
-        assert_eq!(fs::read_to_string(other).unwrap(), "as it was\n");
-        let copy = fs::read_to_string(at("the copy")).unwrap();
-        assert!(copy.ends_with("a\t2\nw\t1\n"), "{copy:?}");
-    }
-
-    #[test]
-    fn a_rewrite_that_left_a_part_damaged_is_never_taken_for_a_missing_file() {
-        let e = Error::io(
-            Path::new("s.tsvz"),
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                Damaged("the part is damaged".into()),
-            ),
-        );
-        assert!(is_damaged(&e) && !gone(&e));
-    }
-
-    #[test]
     fn a_part_another_scrub_rotated_already_counts_as_rotated() {
         for action in ["delete", "rename"] {
             let dir = tempfile::tempdir().unwrap();
@@ -4209,7 +4090,7 @@ mod tests {
 
     #[test]
     fn a_rewrite_that_comes_to_nothing_leaves_the_part_as_open_as_it_was() {
-        // Here since a program without the lock appends to it in the middle.
+        // Here since a program without the lock cuts it in the middle.
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let dir = tempfile::tempdir().unwrap();
@@ -4222,18 +4103,20 @@ mod tests {
             codec: None,
         };
         let rows_of = [part(&p, None), part(&one, Some("1"))];
-        for (appended, done, left) in [(true, None, 0o644), (false, Some(true), 0o600)] {
+        for (cut, left) in [(true, 0o644), (false, 0o600)] {
             fs::write(&one, "b\t2\nb\t2\n").unwrap();
             fs::set_permissions(&one, fs::Permissions::from_mode(0o644)).unwrap();
-            let appends = appended.then(|| unlocked(&one, "d\t4\n"));
-            WITHIN.with(|w| *w.borrow_mut() = appends);
+            if cut {
+                let one = one.clone();
+                at_step("looked", Box::new(move || drop(File::create(one))));
+            }
             let read = took(&one);
             let how = How {
                 rows_of: &rows_of,
                 ..How::default()
             };
-            let got = rewrite(&one, "b\t2\n".into(), &read, how).unwrap();
-            assert_eq!((got, mode(&one)), (done, left));
+            let got = rewrite(&one, given(&one, "b\t2\nsecret\t1\n"), &read, how);
+            assert_eq!((got.is_err(), mode(&one)), (cut, left), "{got:?}");
         }
     }
 
@@ -4352,7 +4235,7 @@ mod tests {
     }
 
     #[test]
-    fn no_recovery_copy_is_left_after_a_scrub() {
+    fn no_other_file_is_left_after_a_scrub() {
         // Nor a snapshot's temporary file: in place (no ordinal free between .4 and .5), as a
         // new part (.6 between .4 and .9).
         for (active, left) in [
@@ -4390,6 +4273,23 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn listed(path: &Path, list: &[u8]) -> bool {
         set_access_list(&File::open(path).unwrap(), Some(list)).is_ok()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_list_that_names_somebody_without_a_number_here_is_known() {
+        const NONE: u32 = u32::MAX;
+        let rest = [(1, 6, NONE), (4, 4, NONE), (0x10, 4, NONE), (0x20, 0, NONE)];
+        for (kind, id, nobody) in [
+            (2, 33, false),
+            (2, NONE, true),
+            (8, 4, false),
+            (8, NONE, true),
+        ] {
+            let list = acl(&[&[(kind, 4, id)][..], &rest].concat());
+            assert_eq!(names_nobody(&list), nobody, "{kind} {id}");
+        }
+        assert!(!names_nobody(&acl(&rest)) && !names_nobody(b""));
     }
 
     #[test]
@@ -4537,87 +4437,6 @@ mod tests {
     }
 
     #[test]
-    fn a_file_holds_bytes_only_whole_and_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("f");
-        let bytes = b"0123456789".repeat(20_000); // (longer than a page of the read)
-        for (held, same) in [
-            (bytes.clone(), true),
-            (bytes[..bytes.len() - 1].to_vec(), false),
-            ([&bytes[..], b"\0"].concat(), false),
-            ([b"1", &bytes[1..]].concat(), false),
-            (Vec::new(), false),
-        ] {
-            fs::write(&p, &held).unwrap();
-            assert_eq!(
-                holds(&File::open(&p).unwrap(), &bytes),
-                same,
-                "{}",
-                held.len()
-            );
-        }
-    }
-
-    #[test]
-    fn a_rewrite_whose_old_bytes_cannot_be_put_back_says_the_part_is_damaged() {
-        let p = Path::new("s.tsvz");
-        let copy = Path::new("s.tsvz.scrub-copy.tsvz");
-        let full = || io::Error::new(io::ErrorKind::StorageFull, "no space left");
-        let mut calls = Vec::new();
-        replace(
-            p,
-            b"new",
-            b"old",
-            None,
-            |b| {
-                calls.push(b.to_vec());
-                Ok(())
-            },
-            |_| false,
-        )
-        .unwrap();
-        assert_eq!(calls, [b"new".to_vec()], "a rewrite that works writes once");
-        calls.clear();
-        let e = replace(
-            p,
-            b"new",
-            b"old",
-            Some(copy),
-            |b| {
-                calls.push(b.to_vec());
-                if b == b"new" { Err(full()) } else { Ok(()) }
-            },
-            |_| false,
-        )
-        .unwrap_err();
-        assert_eq!(
-            calls,
-            [b"new".to_vec(), b"old".to_vec()],
-            "the old bytes go back"
-        );
-        assert!(!e.to_string().contains("damaged") && !is_damaged(&e), "{e}");
-        // Where the part holds the old bytes all the same (a full disk that copies on write took neither),
-        // it is not.
-        let fails = |_: &[u8]| Err(full());
-        let e = replace(p, b"new", b"old", Some(copy), fails, |b| b == b"old").unwrap_err();
-        assert!(!is_damaged(&e) && !e.to_string().contains("damaged"), "{e}");
-        // (its mode goes back then, as after a program that takes no lock came in between, and never over new rows)
-        assert!(holds_old(&Err(e)) && holds_old(&Ok(false)) && !holds_old(&Ok(true)));
-        let e = replace(p, b"new", b"old", Some(copy), fails, |_| false).unwrap_err();
-        let text = e.to_string();
-        assert!(
-            text.contains("s.tsvz") && text.contains("the part is damaged"),
-            "{text}"
-        );
-        assert!(text.contains("s.tsvz.scrub-copy.tsvz"), "{text}");
-        assert!(
-            is_damaged(&e),
-            "scrub keeps the recovery copy of a damaged part"
-        );
-        assert!(!holds_old(&Err(e)));
-    }
-
-    #[test]
     fn clear_in_place_refuses_a_part_that_declares_a_newer_spec_version() {
         // Its active markers cannot be kept for a version this tsvz does not know (§19.8).
         let dir = tempfile::tempdir().unwrap();
@@ -4734,28 +4553,6 @@ mod tests {
             fs::read_to_string(dir.path().join("s.tsvz.1")).unwrap(),
             "z\t9\n"
         );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_rewrite_without_a_copy_is_only_for_file_systems_that_overwrite_in_place() {
-        // A copy-on-write file system (btrfs, ZFS, APFS) needs new blocks even to overwrite:
-        // there a full disk can leave a rewrite half done, so the copy is not skipped.
-        let dir = tempfile::tempdir().unwrap();
-        let tmpfs = {
-            let _alone = lock::forking();
-            std::process::Command::new("stat")
-                .args(["-f", "-c", "%T"])
-                .arg(dir.path())
-                .output()
-        };
-        let kind = tmpfs.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-        if let Ok(kind) = kind {
-            let expected = matches!(kind.as_str(), "tmpfs" | "ext2/ext3" | "xfs" | "f2fs");
-            assert_eq!(overwrites_in_place(dir.path()), expected, "{kind}");
-        }
-        assert!(!overwrites_in_place(Path::new("/proc")), "procfs");
-        assert!(!overwrites_in_place(Path::new("/no/such/dir")), "unknown");
     }
 
     #[test]

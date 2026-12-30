@@ -61,7 +61,7 @@ options:
   -h, --help                   show this help
   -V, --version                show the version
   --format table|records       output format (default: table on a terminal, else records)
-  -q, --quiet                  print errors only
+  -q, --quiet                  print errors only (verify still names the checksum lines that it did not check)
   -v, --verbose                print informational messages
   -d, --delimiter D            delimiter of a .tsv-family file: tab, comma, pipe, null or one character
   --x-direct                   work on the files even when a handler serves the store
