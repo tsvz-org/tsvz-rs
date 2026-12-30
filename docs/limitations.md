@@ -250,16 +250,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: the next version.
 - Noted: 2026-12-29.
 
-### A `scrub` beside a program that appends in blocks can drop half a line
-- Kind: deferred
-- What the operator sees: a program whose `>>` output is written in blocks (as most programs do where it is no terminal) ends a write within a line; the half
-  line that stands at the end as a `scrub` reads the file to rewrite it is dropped, and its other half becomes a line of its own: 189 rows in 701
-  scrubs beside 4 KiB every 2 ms. 0.2.14 and TSVZ.py do the same.
-- The way out: write whole lines (`stdbuf -oL`, `tsvz append -`), or stop the writer for the scrub.
-- Why: a line without its end is taken for one that a killed program left.
-- Revisit when: the next version, which is to keep the half line behind the new content.
-- Noted: 2026-12-27.
-
 ### A rewrite that is killed, or cut by a power failure, can in rare shapes leave a row too many or an old one
 - Kind: known limitation
 - What the operator sees: with room for the new content twice, a kill in a `scrub`, or in a `delete` or `pop` in a file of one column, leaves no
@@ -331,8 +321,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   as damaged after a killed `scrub`. A `set` exits 0 then, but no read shows its row, and the next `scrub` drops it; the `.damaged-` copy that this one leaves keeps its bytes,
   but a read of it stops at the same place. 0.2.14 does the same.
 - The way out: `scrub` before anything writes to the store again.
-- Why: under `stop` a read ends at the damage, and what is appended comes behind that.
-- Revisit when: the next version.
+- Why: under `stop` a read ends at the damage, and what is appended comes behind that. A `set` looks at the end of the store alone, which is whole: the damage and the
+  `#_on_corruption_#` line stand before it, and to find them it would have to read the whole store, each time. TSVZ.py does the same.
+- Revisit when: it is decided whether this stays (looked at for 0.2.16).
 - Noted: 2026-12-28.
 
 ### A rewrite on a share whose server writes each block anew can fail after its copy is there

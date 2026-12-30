@@ -305,7 +305,8 @@ struct How<'a> {
     /// The part's write lock, where the caller has it.
     held: Option<lock::Guard<'a>>,
     /// What other programs have appended since the read stays, behind the new content: this one leaves a reader in the
-    /// state that the old one left it in, as for any row that is appended after a scrub. Else the part is read again.
+    /// state that the old one left it in, as for any row that is appended after a scrub. Else the part is read again. So does a store's last line
+    /// whose end is still to come ([`Form::whole`]).
     keep: bool,
     /// Nothing is written beside a program on another host that appends to the part and is never still ([`inplace::who_appends`]).
     yields: bool,
@@ -348,9 +349,16 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
     }
     let old = match held_now(path, file, took, new.list)? {
         Some(now) if now.appended.is_empty() || how.keep => {
-            let since = &now.bytes[took.stamp.size as usize..];
+            // (and the line that the read ended within, whose end is still to come: it is no row yet)
+            let read = &now.bytes[..took.stamp.size as usize];
+            let from = if how.keep {
+                new.form.whole(read)
+            } else {
+                read.len()
+            };
+            let since = &now.bytes[from..];
             new.add(since, &now.appended);
-            beside = beside.or(!now.appended.is_empty());
+            beside = beside.or(!since.is_empty());
             now.bytes
         }
         _ => return Ok(None),
@@ -1224,7 +1232,8 @@ enum Opening {
 }
 
 /// The [`Opening`] of a file of `mode` and group `gid` that holds the rows of `parts`, with `metas`, or why nothing says who may
-/// read them all: the parts do not all have one access control list and this group, or some have none. (A new part
+/// read them all: the parts do not all have one access control list and this group, or some have none, or the owner or group of one may have no
+/// number here ([`nameless`]). (A new part
 /// cannot have their group where this user is not in it: [`snapshot_part`].)
 fn opening(
     mode: u32,
@@ -1233,6 +1242,12 @@ fn opening(
     metas: &[std::fs::Metadata],
 ) -> Result<Result<Opening, String>, Error> {
     use std::os::unix::fs::MetadataExt;
+    if let Some(i) = metas.iter().position(nameless) {
+        return Ok(Err(format!(
+            "the owner or the group of {} may be one that has no number in this user namespace, so that nothing says who may read the rows; scrub outside the namespace, first",
+            parts[i].path.display()
+        )));
+    }
     let list = |p: &parts::Part| access_list(&p.path).map_err(|e| Error::io(&p.path, e));
     let mut lists: Vec<_> = parts.iter().map(list).collect::<Result<_, _>>()?;
     if lists.iter().all(Option::is_none) {
@@ -1257,6 +1272,28 @@ fn opening(
             parts[last].path.display()
         )),
     })
+}
+
+/// Whether nothing says who may read the file with `meta`: it lets its group do something else than all others, and its owner or its group may be one
+/// without a number in the user namespace of this process. Each of those reads as one and the same number.
+fn nameless(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let read = |path: String| std::fs::read_to_string(path).unwrap_or_default();
+    let stands_for_all = |id: u32, kind: &str| {
+        read(format!("/proc/sys/kernel/overflow{kind}id")).trim() == id.to_string()
+            && !all_numbered(&read(format!("/proc/self/{kind}id_map")))
+    };
+    (meta.mode() >> 3 ^ meta.mode()) & 0o7 != 0
+        && (stands_for_all(meta.uid(), "u") || stands_for_all(meta.gid(), "g"))
+}
+
+/// Whether every user (or group) has a number in the user namespace that `map` describes (`/proc/self/uid_map`: each line ends with how many numbers it
+/// gives), as outside of any.
+fn all_numbered(map: &str) -> bool {
+    let counts = map
+        .lines()
+        .filter_map(|line| line.split_whitespace().last()?.parse::<u64>().ok());
+    counts.sum::<u64>() >= u32::MAX.into()
 }
 
 /// Whether the access control list `list` names a user or group that has no number in the user namespace of this process:
@@ -3171,6 +3208,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_line_whose_end_comes_during_a_scrub_or_a_clear_is_whole_after_it() {
+        // A program whose output is written in blocks ends most of them within a line. What was there of that line was dropped, and what came
+        // next was a line that nobody wrote.
+        let row = "k1\tthe value of its last row\n";
+        for (name, n, act) in [
+            ("s.tsvz", 1, false),
+            ("s.tsvz", 900, false),
+            ("s.tsvz", 1, true),
+            ("s.tsvz", 900, true),
+            ("s.tsv", 5, false),
+            ("s.tsv", 900, false),
+        ] {
+            let old: String = (0..2 * n).map(|i| format!("k{}\t{i}\n", i % n)).collect();
+            // (`k`, no key; `k1` alone, which would delete one; a value cut short; the end alone still to come)
+            for at in [1, 2, 9, row.len() - 1] {
+                let (half, rest) = row.split_at(at);
+                for step in ["tried", "looked", "copied", "written", "cuts", "sure", ""] {
+                    let what = format!("{name} {n} {act} {at} {step}");
+                    let dir = tempfile::tempdir().unwrap();
+                    let p = dir.path().join(name);
+                    fs::write(&p, old.clone() + half).unwrap();
+                    let (came, comes) = (
+                        std::rc::Rc::new(std::cell::Cell::new(false)),
+                        unlocked(&p, rest),
+                    );
+                    let (seen, mut comes) = (came.clone(), Some(comes));
+                    crate::write::another_program(move |now| {
+                        if let Some(comes) = (now == step).then(|| comes.take()).flatten() {
+                            comes();
+                            seen.set(true);
+                        }
+                    });
+                    let done = if act {
+                        clear(&p, &opts())
+                    } else {
+                        scrub(&p, &opts())
+                    };
+                    crate::write::another_program(|_| ());
+                    assert_eq!(done.unwrap(), Outcome::Written, "{what}");
+                    let text = fs::read_to_string(&p).unwrap();
+                    let left = if act { 0 } else { n };
+                    let end = if came.get() { row } else { half };
+                    assert!(
+                        text.ends_with(&format!("\n{end}")) || act && text == end,
+                        "{what}: {text:?}"
+                    );
+                    // (so it is whole once its end has come)
+                    if !came.get() {
+                        unlocked(&p, rest)();
+                    }
+                    let read = rows(&p);
+                    assert_eq!(
+                        read.len(),
+                        left + usize::from(act || n == 1),
+                        "{what}: {read:?}"
+                    );
+                    let last = read.iter().find(|row| row[0] == "k1").unwrap();
+                    assert_eq!(last[1], "the value of its last row", "{what}");
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "cli")]
     #[test]
     fn a_part_that_a_program_goes_on_appending_to_keeps_its_rows() {
@@ -4389,6 +4490,19 @@ mod tests {
             assert_eq!(names_nobody(&list), nobody, "{kind} {id}");
         }
         assert!(!names_nobody(&acl(&rest)) && !names_nobody(b""));
+    }
+
+    #[test]
+    fn a_user_namespace_that_gives_some_no_number_is_known() {
+        for (map, all) in [
+            ("         0          0 4294967295\n", true),
+            ("0 0 1000\n1000 1000 4294966295\n", true),
+            ("         0       1000          1\n", false),
+            ("0 1000 1\n1 100000 65536\n", false),
+            ("", false),
+        ] {
+            assert_eq!(all_numbered(map), all, "{map}");
+        }
     }
 
     #[test]

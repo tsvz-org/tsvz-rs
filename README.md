@@ -8,10 +8,10 @@ implementation, [TSVZ](https://github.com/tsvz-org/TSVZ).
 ## Install
 
 ```bash
-cargo install tsvz
+cargo install --locked tsvz
 ```
 
-or download a binary for Linux (x86_64, aarch64; static) or macOS (arm64, x86_64) from the
+(Rust 1.85 or newer; without `--locked` it can need a newer one), or download a binary for Linux (x86_64, aarch64; static) or macOS (arm64, x86_64) from the
 GitHub releases. TSVZ.py also installs a `tsvz` command; both speak the same specification, so
 whichever comes first on your `PATH` works the same on spec stores.
 
@@ -168,6 +168,14 @@ The store format, the handler protocol and the library's documented API are as b
 - **On an NFS mount whose lock service does not run** (`No locks available`) a write fails as before, exit status 1, the file as it was, and says what ends that: `systemctl start rpc-statd`, or the mount option `nolock` where one host alone writes.
 - **A write that has waited 5 s for a store's lock says so once on standard error,** and goes on waiting: another program holds it, or an NFS server's lock service cannot be reached, which has no end by itself. `-q` drops the message, and it is not
   given under `ulimit -v`.
+- **Install with `cargo install --locked tsvz`.** On Rust 1.85 to 1.87 it fails without `--locked`: the newest `sha2` needs 1.88.
+- **A `scrub` or `clear` beside a program that appends in blocks no longer breaks the line that the program is within.** Most programs write so where their
+  output is no terminal (`prog >> s.tsvz &`). The half line at the end was dropped, and its other half became a line that nobody wrote. It stays now, behind the new
+  content; in a loose file, where it stayed at a `scrub` already, it no longer has other lines removed (`k1`, the beginning of `k12`, deleted `k1`). A kill in the
+  middle of the `scrub` can still cost that line. **Worse than before in one case:** half a line that a killed program left in a store stays too, so reads go on warning
+  of it, and the row that the next `>>` appends is joined to it and lost. A `tsvz set` or `append` cuts it off first, as before.
+- **In a user namespace (a rootless container, say) a `scrub` of a store of several parts can exit 1** and write nothing: where the owner or the group of a part
+  may be one that has no number there (`ls -n` shows 65534), and the group may do something else with the part than all others (0640, 0660). Scrub outside it.
 
 ## Upgrading to 0.2.15 from 0.2.14
 

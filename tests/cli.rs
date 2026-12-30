@@ -2068,6 +2068,57 @@ fn an_unreadable_part_exits_1_naming_it() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn a_scrub_of_parts_whose_group_may_have_no_number_in_its_user_namespace_exits_1() {
+    use std::os::unix::fs::PermissionsExt;
+    // (what a group of a part may do counts only where all others may do something else)
+    for (modes, group, exits) in [
+        ([0o640, 0o660], 2, 1),
+        ([0o640, 0o640], 1, 1),
+        ([0o640, 0o640], 0, 1),
+        ([0o644, 0o666], 2, 0),
+        ([0o600, 0o600], 2, 0),
+    ] {
+        for active in ["s.tsvz.3", "s.tsvz.8"] {
+            let d = store("a\t1\na\t2\n");
+            let at = |name: &str| d.path().join(name);
+            fs::write(at("s.tsvz.2"), "b\t1\nb\t2\n").unwrap();
+            fs::write(at(active), "c\t3\n").unwrap();
+            let parts = ["s.tsvz", "s.tsvz.2"];
+            for (i, name) in parts.into_iter().enumerate() {
+                fs::set_permissions(at(name), fs::Permissions::from_mode(modes[i])).unwrap();
+                let group = if i == 0 { 1 } else { group };
+                if std::os::unix::fs::chown(at(name), None, Some(group)).is_err() {
+                    eprintln!("skipped: only root can give files to other groups");
+                    return;
+                }
+            }
+            // (one that has a number for this user alone)
+            let mut within = Command::new("unshare");
+            let within = within.args(["-U", "-r"]).current_dir(d.path());
+            if !within.arg("true").status().is_ok_and(|s| s.success()) {
+                eprintln!("skipped: no user namespaces here");
+                return;
+            }
+            let mut within = Command::new("unshare");
+            let within = within.args(["-U", "-r"]).current_dir(d.path());
+            let done = within.args([env!("CARGO_BIN_EXE_tsvz"), "scrub", "s.tsvz"]);
+            let done = done.output().unwrap();
+            let err = String::from_utf8_lossy(&done.stderr);
+            assert_eq!(done.status.code(), Some(exits), "{modes:?} {active}: {err}");
+            if exits == 1 {
+                assert!(err.contains("no number in this user namespace"), "{err}");
+                assert!(err.trim_end().ends_with("nothing was written"), "{err}");
+                let texts = parts.map(|name| file(d.path(), name));
+                assert_eq!(texts, ["a\t1\na\t2\n", "b\t1\nb\t2\n"]);
+            }
+            let rows = records(d.path(), &["read", "s.tsvz"]).1;
+            assert_eq!(rows, "a\t2\nb\t2\nc\t3\n");
+        }
+    }
+}
+
+#[test]
 fn a_key_ending_in_white_space_names_the_live_key_equal_to_it() {
     // §20.2.7: k<space> was written while stripping was off; stripping is on at the end.
     let both = "#_strip_trailing_whites_#\tfalse\nk \tv1\n#_strip_trailing_whites_#\ttrue\nk\tv2\n";
