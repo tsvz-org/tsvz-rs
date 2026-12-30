@@ -193,9 +193,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   passes over: it is cut all the same, and a row can be lost. Beside such a program others can wait up to 1 s longer for the lock.
 
   A `pop`, `popitem` or `delete` in a list of one column is cut so too, and leaves what comes meanwhile, whole or not, behind what it writes (0.2.16): a block of `gzip -c >>` that comes
-  in several pieces loses its jobs only where one of them comes in the instant of the cut. Four workers that took jobs from one
-  list beside some 130 `>>` or `gzip -c >>` a second lost 14 of 5,241 jobs (0.2.15: 28 of 4,655), one worker none of 5,018 (25 of 5,233). Of a line that a shell writes in two pieces (bash's `printf "\nJOB"`: the line
-  end first) the first can go alone, and two jobs then stand on one line (proposed, not approved yet). In that instant (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
+  in several pieces loses its jobs only where one of them comes in the instant of the cut. Beside a shell that adds jobs with `>>`
+  or `gzip -c >>` one worker lost none of 100,800 (0.2.15: 89). Two and four workers on the list beside `>>` lost 99 of 184,800 (0.2.15: 80), four beside
+  `gzip -c >>` 12 of 61,200 (0.2.15: 7): for several workers the rounds show no gain and no loss. Of a line that a shell writes in two pieces (bash's `printf "\nJOB"`: the line
+  end first) the first can go alone, and two jobs then stand on one line, seldom, as with 0.2.15 (proposed, not approved yet). In that instant (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
   a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. (This sentence too is
   proposed, not approved yet.)
 
@@ -249,6 +250,44 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: the longest pause seen sets how long the cut waits, and what comes after it may never pause that long again.
 - Revisit when: the next version.
 - Noted: 2026-12-29.
+
+### A `scrub` or `clear` of a compressed file can lose a block that a program is just writing
+- Kind: deferred
+- What the operator sees: `gzip -c big >> s.tsvz.gz` writes a larger block in pieces, and a `scrub` or `clear` that comes between two of them takes the piece that is there for
+  damage: exit 0, a `.damaged-` copy, and the rows of the rest of the block are gone (beside blocks of 400 rows in three pieces, 1 ms apart, 1,945 of 1,120,000 rows in 1,015 `scrub`s;
+  0.2.15 1,567 in 982; TSVZ.py 5.36 none in 158). A `pop`, `popitem` or `delete` in a list of one column keeps such a block (0.2.16).
+- The way out: `... | tsvz append s.tsvz.gz -`, or stop the writer for the scrub.
+- Why: a member that is not all there looks like one that a killed program left. Whether somebody still has the file open tells them apart, but only on a disk of the machine's own.
+- Revisit when: the next version, which is to read a compressed file as far as it is whole, as a `pop` from a list does.
+- Noted: 2026-12-30.
+
+### Beside a program that appends in blocks a read can miss a row, or see one that nobody wrote, while a `scrub` cuts the file
+- Kind: deferred
+- What the operator sees: where a block that comes as a `scrub` or `clear` cuts the file ends within a line, the piece that is there of that line reads as a row, or as the deletion of a
+  key (`k1`, the beginning of `k12`), until the file is cut, some milliseconds: a `get` just then can exit 3 for a key that is there, and a kill just then leaves it so. Once the `scrub`
+  has ended every row is as it was written. 0.2.15 does the same, and could leave such a line for good.
+- The way out: write whole lines (`stdbuf -oL`, `tsvz append -`), or stop the writer for the scrub.
+- Why: a half line that stands there before the new content is written is hidden until the cut (`##`); one that comes while the file is cut is moved up with a line end behind it.
+- Revisit when: the next version: the cut hides each such piece in one place.
+- Noted: 2026-12-30.
+
+### What a killed program left at the end of a file can stay there
+- Kind: known limitation (proposed, not approved yet)
+- What the operator sees: half a line in a store stays through a `scrub` or `clear`, reads warn of it, and the row that the next `>>` appends is joined to it: it is lost, and the half
+  line's key gets a wrong value. Of a block that is cut short in a compressed list of one column no job is given: `popitem` and `pop` exit 3 for them and `delete` exits 0 and leaves
+  them, while reads show them, until another program has appended, or a `scrub`. Both only where something else has the file open, or where that cannot be told (a share, a Mac, another
+  user's file).
+- The way out: `tsvz set` or `append` for half a line, `scrub` for a block.
+- Why: it looks like a write that is under way, and only on a disk of the machine's own can Linux tell that nobody has the file open.
+- Revisit when: somebody loses a row so.
+
+### A job list that is written with `>` while workers take from it loses jobs
+- Kind: known limitation (proposed, not approved yet)
+- What the operator sees: a program that writes a list with `>` (`find ... > jobs.tsv &`) goes on where it was as each `pop`, `popitem` or `delete` rewrites the file: zero bytes stand within
+  a line, and that line reads as another job. A job is lost, or one that nobody wrote is given, at many of the pops made while it writes. 0.2.15 and TSVZ.py 5.36 do it too.
+- The way out: write the list with `>>`, or under another name and `mv` it there.
+- Why: a program without `O_APPEND` writes at a place of its own, which a rewrite of the file does not move.
+- Revisit when: somebody loses a job so.
 
 ### A rewrite that is killed, or cut by a power failure, can in rare shapes leave a row too many or an old one
 - Kind: known limitation
@@ -316,14 +355,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   written anew at an append". The other three (`.bz2`, `.xz`, `.zst`): chief's decision C1768, 2026-12-28, not the user's words; to undo: "the entry names .gz alone".
 
 ### After a killed `scrub` a compressed store that stops at damage takes a row that no read shows
-- Kind: deferred
+- Kind: known limitation (proposed, not approved yet)
 - What the operator sees: a compressed store (`.tsvz.gz`, `.tsvz.zst`, `.tsvz.bz2`, `.tsvz.xz`, or one of the `.csvz`, `.nsvz` and `.psvz` kind) under `#_on_corruption_# stop` can read
   as damaged after a killed `scrub`. A `set` exits 0 then, but no read shows its row, and the next `scrub` drops it; the `.damaged-` copy that this one leaves keeps its bytes,
   but a read of it stops at the same place. 0.2.14 does the same.
 - The way out: `scrub` before anything writes to the store again.
 - Why: under `stop` a read ends at the damage, and what is appended comes behind that. A `set` looks at the end of the store alone, which is whole: the damage and the
   `#_on_corruption_#` line stand before it, and to find them it would have to read the whole store, each time. TSVZ.py does the same.
-- Revisit when: it is decided whether this stays (looked at for 0.2.16).
+- Revisit when: somebody loses a row so.
 - Noted: 2026-12-28.
 
 ### A rewrite on a share whose server writes each block anew can fail after its copy is there
