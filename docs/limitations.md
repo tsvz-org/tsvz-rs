@@ -342,7 +342,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: somebody loses a job so, or 0.2.16's synced filler ends the made-up lines.
 - Approved: the user, 2026-12-28: "Once on a share": "One text's room is enough on a share, as in 5.34; the damage on a btrfs or ZFS server (a job taken out
   though the command failed, made-up lines) is written down as a known limitation." Not the option that was recommended. That a `delete` or a `pop` of a
-  job list asks for room twice: (QT79, to be answered). What is said of bcachefs and a Mac: the main session's call, not the user's words.
+  job list asks for room twice: the user, 2026-12-29: "Job lists ask twice (Recommended)": "Only a file of one column (a job list) asks for the room twice: a `pop` or `delete` without that room
+  exits 1, says so and changes nothing, also on an ext4 or XFS server with room between once and about twice the list. Every store, `scrub` and `clear` stays as picked." What is said of bcachefs and a Mac: the main session's call, not the user's words.
 
 ### Without room for the new content twice, a kill can leave a store of one part half written
 - Kind: known limitation
@@ -374,7 +375,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   GlusterFS) and on a Mac, a `scrub`, a `clear`, or a `delete` or `pop` in a file of one column exits 1 on a full disk or over a quota (`No space left on device` or
   `Disk quota exceeded`) and changes nothing, unless all that changes lies in the file's last 4 KiB (0.2.14 refused a `scrub` there, not the others); on btrfs
   and ZFS also with room for one copy of the new content and not for two, and on a network mount so a `delete` or `pop` in a file of one column
-  (QT79, to be answered). Two copies' room on btrfs and ZFS is not part of the pick: the main session's call
+  (the user, 2026-12-29: "Job lists ask twice (Recommended)"). Two copies' room on btrfs and ZFS is not part of the pick: the main session's call
   of 2026-12-28, not the user's words; to undo: "once on btrfs and ZFS too". On NFS the last block, of the mount's write size (often 1 MiB), does not count: a small store is refused
   with less than that free. That sentence is not part of the pick: chief's decision C1768, 2026-12-28, not the user's words; to undo: "the trial with a file decides
   on NFS". The room is tried with a file beside the store, which goes again. On mergerfs the file system counts that it keeps the file on, and in
