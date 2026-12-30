@@ -1206,7 +1206,8 @@ enum Opening {
 }
 
 /// The [`Opening`] of a file of `mode` and group `gid` that holds the rows of `parts`, with `metas`, or why nothing says who may
-/// read them all: the parts do not all have one access control list and this group, or some have none. (A new part
+/// read them all: the parts do not all have one access control list and this group, or some have none, or the owner or group of one may have no
+/// number here ([`nameless`]). (A new part
 /// cannot have their group where this user is not in it: [`snapshot_part`].)
 fn opening(
     mode: u32,
@@ -1215,6 +1216,12 @@ fn opening(
     metas: &[std::fs::Metadata],
 ) -> Result<Result<Opening, String>, Error> {
     use std::os::unix::fs::MetadataExt;
+    if let Some(i) = metas.iter().position(nameless) {
+        return Ok(Err(format!(
+            "the owner or the group of {} may be one that has no number in this user namespace, so that nothing says who may read the rows; scrub outside the namespace, first",
+            parts[i].path.display()
+        )));
+    }
     let list = |p: &parts::Part| access_list(&p.path).map_err(|e| Error::io(&p.path, e));
     let mut lists: Vec<_> = parts.iter().map(list).collect::<Result<_, _>>()?;
     if lists.iter().all(Option::is_none) {
@@ -1239,6 +1246,28 @@ fn opening(
             parts[last].path.display()
         )),
     })
+}
+
+/// Whether nothing says who may read the file with `meta`: it lets its group do something else than all others, and its owner or its group may be one
+/// without a number in the user namespace of this process. Each of those reads as one and the same number.
+fn nameless(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let read = |path: String| std::fs::read_to_string(path).unwrap_or_default();
+    let stands_for_all = |id: u32, kind: &str| {
+        read(format!("/proc/sys/kernel/overflow{kind}id")).trim() == id.to_string()
+            && !all_numbered(&read(format!("/proc/self/{kind}id_map")))
+    };
+    (meta.mode() >> 3 ^ meta.mode()) & 0o7 != 0
+        && (stands_for_all(meta.uid(), "u") || stands_for_all(meta.gid(), "g"))
+}
+
+/// Whether every user (or group) has a number in the user namespace that `map` describes (`/proc/self/uid_map`: each line ends with how many numbers it
+/// gives), as outside of any.
+fn all_numbered(map: &str) -> bool {
+    let counts = map
+        .lines()
+        .filter_map(|line| line.split_whitespace().last()?.parse::<u64>().ok());
+    counts.sum::<u64>() >= u32::MAX.into()
 }
 
 /// Whether the access control list `list` names a user or group that has no number in the user namespace of this process:
@@ -4362,6 +4391,19 @@ mod tests {
             assert_eq!(names_nobody(&list), nobody, "{kind} {id}");
         }
         assert!(!names_nobody(&acl(&rest)) && !names_nobody(b""));
+    }
+
+    #[test]
+    fn a_user_namespace_that_gives_some_no_number_is_known() {
+        for (map, all) in [
+            ("         0          0 4294967295\n", true),
+            ("0 0 1000\n1000 1000 4294966295\n", true),
+            ("         0       1000          1\n", false),
+            ("0 1000 1\n1 100000 65536\n", false),
+            ("", false),
+        ] {
+            assert_eq!(all_numbered(map), all, "{map}");
+        }
     }
 
     #[test]

@@ -153,6 +153,8 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
   content; a loose file is so scrubbed too. (A kill in the middle of the `scrub` can still cost that line.) Worse than before in one case: half a line that a
   **killed** program left stays through a `scrub` too, so reads go on warning of it, and what the next `>>` appends goes on that line. The next `tsvz set` or
   `append` cuts it off, as before.
+- **In a user namespace (a rootless container, say) a `scrub` of a store of several parts can exit 1** and write nothing: where the owner or the group of a part
+  may be one that has no number there (`ls -n` shows 65534), and the group may do something else with the part than all others (0640, 0660). Scrub outside it.
 
 ## Upgrading to 0.2.15 from 0.2.14
 
