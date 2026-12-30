@@ -74,3 +74,4 @@ Claude Code read returns, measured 2026-11-15), ask the user.
 - **2026-12-27 Bulk input takes what a reader reads**: take over the reason of a behaviour, not one version's behaviour: ask what the other program meant, and write that rule once.
 - **2026-12-27 A failed pop names its row**: an error names what is at stake, and only where it is: ask at which step a thing can be lost.
 - **2026-12-27 `verify` looks twice, and no more**: compare two looks at what cannot have moved, and the second one settles it.
+- **2026-12-30 A scrub keeps the line that a program is within**: what may still be going on is not yours to clear away: put it back where its writer goes on with it, and out of sight until it can be nothing else than what it is.

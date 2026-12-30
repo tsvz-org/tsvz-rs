@@ -84,6 +84,15 @@ impl Form {
         }
     }
 
+    /// How much of `text`, up to where a part ends, is whole: of a store's plain part all but a last line whose end is still to come, which is no row yet
+    /// (§4.3); else all.
+    pub(crate) fn whole(self, text: &[u8]) -> usize {
+        match self.strict && self.codec.is_none() {
+            true => memchr::memrchr(b'\n', text).map_or(0, |i| i + 1),
+            false => text.len(),
+        }
+    }
+
     fn rules(self) -> &'static [&'static str] {
         &RULES[..if self.strict { RULES.len() } else { 1 }]
     }
@@ -195,8 +204,8 @@ impl Rules {
 
 /// What a part is to hold.
 pub(crate) struct New {
-    form: Form,
-    /// As the part holds it: the new content, and behind it what others have appended to the old one.
+    pub form: Form,
+    /// As the part holds it: the new content, and behind it what others have appended to the old one, also a line whose end is still to come.
     pub bytes: Vec<u8>,
     /// A `pop` or `delete` takes lines out of a file of one column, a job list: on a share it asks for room twice ([`room`]).
     pub job_list: bool,
@@ -483,7 +492,26 @@ pub(crate) fn over(
         *touched = true;
         meanwhile("written");
         let (stop, beside) = (new.bytes.len(), beside.or(new.bytes.len() > known));
+        // A line whose end is still to come would read as a row until the file is cut behind it: a comment stands in its place so long.
+        let whole = form.whole(&new.bytes);
+        let half = new.bytes.split_off(whole);
+        let marks = half.len().min(2);
+        let mut hidden = [&b"##"[..marks], &half[marks..]].concat();
+        if marks > 0 {
+            // (what is left of the file is empty lines where it is no longer than that)
+            if now.end > stop as u64 + 2 {
+                hidden.extend_from_slice(form.tail(&half));
+            }
+            write_at(file, &hidden, whole as u64)?;
+        }
         cut(file, form, stop as u64, now.end, beside)?;
+        // (behind what is left where nothing was cut)
+        for at in [whole as u64, whole as u64 + now.end - stop as u64] {
+            if marks > 0 && bytes_at(file, at, half.len())? == hidden[..half.len()] {
+                write_at(file, &half[..marks], at)?;
+                break;
+            }
+        }
         synced(file)?;
     }
     Ok(())
@@ -544,7 +572,10 @@ fn twice(
     };
     let line = memchr::memrchr(b'\n', &old).map_or(0, |i| i + 1) as u64; // (where the last one begins)
     drop(old);
+    // (a store's line whose end is still to come would be a row in the copy: it goes in with its end, where that has come)
+    let half = new.bytes.split_off(form.whole(&new.bytes));
     let mut first = First::of(new, at, now.end, open)?;
+    new.bytes.extend_from_slice(&half);
     // All that `First::place` is to put behind the old content, and the end of its last line, before a byte of the file changes: the copy, in front
     // of it what the new content is longer, and what stays empty.
     let before = (form.start(now.end + 1, new.bytes.len() as u64) - now.end) as usize;
@@ -564,7 +595,7 @@ fn twice(
         // The last line has no end. It gets one, and that is synced, before the copy is there: where a power cut takes this page
         // and not one of the copy's, zero bytes would stand on that line.
         if form.strict {
-            // (in a store it was never committed: it goes)
+            // (in a store it is no row, and would be one with an end: it goes in again behind the new content)
             write_at(file, &vec![b'\n'; (now.end - line) as usize], line)?;
         } else {
             let mut came = Vec::new();
@@ -583,6 +614,7 @@ fn twice(
     now.end += came.len() as u64;
     now.stays = now.end;
     new.bytes.extend_from_slice(&came);
+    came.splice(..0, half);
     let whole = |came: &[u8]| match form.codec {
         Some(_) => came.len(),
         None => memchr::memrchr(b'\n', came).map_or(0, |i| i + 1),
@@ -629,14 +661,15 @@ fn twice(
         .collect();
     drop(copy);
     now.keep(file)?;
+    let text = &new.bytes[..form.whole(&new.bytes)];
     if new.head > 0 && stop > PAGE as u64 {
         if same < new.head {
             write_at(file, &new.bytes[..new.head], 0)?;
             synced(file)?; // (first: a row can be in it)
         }
-        lay(file, form, &new.bytes, new.head)?;
+        lay(file, form, text, new.head)?;
     } else {
-        lay(file, form, &new.bytes, at)?;
+        lay(file, form, text, at)?;
     }
     synced(file)?;
     // A program that writes at places of its own (`cp` over the file) goes on where it was, at the old end. Where it has done so
@@ -720,6 +753,7 @@ fn at_once(file: &File, new: &mut New, now: &mut Ends) -> io::Result<bool> {
         now.old = None; // (nothing is written)
         return Err(io::Error::from_raw_os_error(libc::EFBIG));
     }
+    text.truncate(new.form.whole(&new.bytes) - at); // (the rest: [`over`])
     text.resize(until.min(limit).max(stop) - at, new.form.blank());
     write_on(file, &text, now.at, &mut now.end)?;
     synced(file)?;
@@ -1401,8 +1435,9 @@ pub(crate) mod tests {
             assert_eq!(found, None, "{what}: kill {n}");
             // (what `>>` appends next is a line of its own, but where a row is longer than a page)
             let end = state.last().is_none_or(|b| *b == b'\n');
-            // (as it began, its last line can be open: the byte that waits for an append at work changes nothing)
-            let any = !plain || what.contains("long rows") || state == new || state == begun;
+            // (as it began, its last line can be open: the byte that waits for an append at work changes nothing; and so it is once it is cut)
+            let cut = state.len() == new.len() && !new.ends_with(b"\n");
+            let any = cut || !plain || what.contains("long rows") || state == new || state == begun;
             assert!(end || any, "{what}: kill {n}");
             (n, last) = (n + 1, state);
         });

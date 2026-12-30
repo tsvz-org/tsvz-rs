@@ -236,16 +236,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: 0.2.16 looks at the cut from the top.
 - Noted: 2026-12-29.
 
-### A `scrub` beside a program that appends in blocks can drop half a line
-- Kind: deferred
-- What the operator sees: a program whose `>>` output is written in blocks (as most programs do where it is no terminal) ends a write within a line; the half
-  line that stands at the end as a `scrub` reads the file to rewrite it is dropped, and its other half becomes a line of its own: 189 rows in 701
-  scrubs beside 4 KiB every 2 ms. 0.2.14 and TSVZ.py do the same.
-- The way out: write whole lines (`stdbuf -oL`, `tsvz append -`), or stop the writer for the scrub.
-- Why: a line without its end is taken for one that a killed program left.
-- Revisit when: the next version, which is to keep the half line behind the new content.
-- Noted: 2026-12-27.
-
 ### A rewrite that is killed, or cut by a power failure, can in rare shapes leave a row too many or an old one
 - Kind: known limitation
 - What the operator sees: with room for the new content twice, a kill in a `scrub`, or in a `delete` or `pop` in a file of one column, leaves no

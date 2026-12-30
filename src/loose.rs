@@ -752,7 +752,8 @@ struct Pin {
 /// line it reads as a row of the key since its last deletion (the key's place among its keys, and
 /// its value); and a reader's last deletion of a key where a line of the key kept lies before it,
 /// which the deletion undoes. Comments, empty lines, keys of only whitespace and every other line
-/// go. One change of place: a key's last line takes the place of its first where every reader that
+/// go. A last line without an end stays, and decides nothing: a program can be writing it just now, and what is there of its key can be another's.
+/// One change of place: a key's last line takes the place of its first where every reader that
 /// reads a row of the key reads its first and its last there (to one that reads none the key stays
 /// gone), no `#_defaults_#` line lies between them, the first is not line 1, nor a line that sets
 /// a column count unless the two have as many cells, the last ends in a newline, and the key is not
@@ -867,8 +868,9 @@ impl Planner for ScrubPlan {
             }
         }
         let (text, terminated) = text_of(raw);
-        let Some(line) = split(&text, d, terminated) else {
-            self.keep.push(i == 0);
+        let line = split(&text, d, terminated);
+        let Some(line) = line.filter(|_| terminated || i == 0) else {
+            self.keep.push(i == 0 || !terminated);
             return;
         };
         let s = Shape::of(&line);

@@ -299,7 +299,8 @@ struct How<'a> {
     /// The part's write lock, where the caller has it.
     held: Option<lock::Guard<'a>>,
     /// What other programs have appended since the read stays, behind the new content: this one leaves a reader in the
-    /// state that the old one left it in, as for any row that is appended after a scrub. Else the part is read again.
+    /// state that the old one left it in, as for any row that is appended after a scrub. Else the part is read again. So does a store's last line
+    /// whose end is still to come ([`Form::whole`]).
     keep: bool,
     /// Nothing is written beside a program on another host that appends to the part and is never still ([`inplace::who_appends`]).
     yields: bool,
@@ -340,9 +341,16 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
     }
     let old = match held_now(path, file, took)? {
         Some(now) if now.appended.is_empty() || how.keep => {
-            let since = &now.bytes[took.stamp.size as usize..];
+            // (and the line that the read ended within, whose end is still to come: it is no row yet)
+            let read = &now.bytes[..took.stamp.size as usize];
+            let from = if how.keep {
+                new.form.whole(read)
+            } else {
+                read.len()
+            };
+            let since = &now.bytes[from..];
             new.add(since, &now.appended);
-            beside = beside.or(!now.appended.is_empty());
+            beside = beside.or(!since.is_empty());
             now.bytes
         }
         _ => return Ok(None),
@@ -3112,6 +3120,70 @@ mod tests {
             within(unlocked(&p, "b\t3\n"));
             assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
             assert_eq!(fs::read_to_string(&p).unwrap(), left);
+        }
+    }
+
+    #[test]
+    fn a_line_whose_end_comes_during_a_scrub_or_a_clear_is_whole_after_it() {
+        // A program whose output is written in blocks ends most of them within a line. What was there of that line was dropped, and what came
+        // next was a line that nobody wrote.
+        let row = "k1\tthe value of its last row\n";
+        for (name, n, act) in [
+            ("s.tsvz", 1, false),
+            ("s.tsvz", 900, false),
+            ("s.tsvz", 1, true),
+            ("s.tsvz", 900, true),
+            ("s.tsv", 5, false),
+            ("s.tsv", 900, false),
+        ] {
+            let old: String = (0..2 * n).map(|i| format!("k{}\t{i}\n", i % n)).collect();
+            // (`k`, no key; `k1` alone, which would delete one; a value cut short; the end alone still to come)
+            for at in [1, 2, 9, row.len() - 1] {
+                let (half, rest) = row.split_at(at);
+                for step in ["tried", "looked", "copied", "written", "cuts", "sure", ""] {
+                    let what = format!("{name} {n} {act} {at} {step}");
+                    let dir = tempfile::tempdir().unwrap();
+                    let p = dir.path().join(name);
+                    fs::write(&p, old.clone() + half).unwrap();
+                    let (came, comes) = (
+                        std::rc::Rc::new(std::cell::Cell::new(false)),
+                        unlocked(&p, rest),
+                    );
+                    let (seen, mut comes) = (came.clone(), Some(comes));
+                    crate::write::another_program(move |now| {
+                        if let Some(comes) = (now == step).then(|| comes.take()).flatten() {
+                            comes();
+                            seen.set(true);
+                        }
+                    });
+                    let done = if act {
+                        clear(&p, &opts())
+                    } else {
+                        scrub(&p, &opts())
+                    };
+                    crate::write::another_program(|_| ());
+                    assert_eq!(done.unwrap(), Outcome::Written, "{what}");
+                    let text = fs::read_to_string(&p).unwrap();
+                    let left = if act { 0 } else { n };
+                    let end = if came.get() { row } else { half };
+                    assert!(
+                        text.ends_with(&format!("\n{end}")) || act && text == end,
+                        "{what}: {text:?}"
+                    );
+                    // (so it is whole once its end has come)
+                    if !came.get() {
+                        unlocked(&p, rest)();
+                    }
+                    let read = rows(&p);
+                    assert_eq!(
+                        read.len(),
+                        left + usize::from(act || n == 1),
+                        "{what}: {read:?}"
+                    );
+                    let last = read.iter().find(|row| row[0] == "k1").unwrap();
+                    assert_eq!(last[1], "the value of its last row", "{what}");
+                }
+            }
         }
     }
 

@@ -148,6 +148,11 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 ## Upgrading to 0.2.16 from 0.2.15
 
 - **Install with `cargo install --locked tsvz`.** On Rust 1.85 to 1.87 it fails without `--locked`: the newest `sha2` needs 1.88.
+- **A `scrub` or `clear` beside a program that appends in blocks no longer breaks the line that the program is within.** Most programs write so where their
+  output is no terminal (`prog >> s.tsvz &`). The half line at the end was dropped, and its other half became a line that nobody wrote. It stays now, behind the new
+  content; a loose file is so scrubbed too. (A kill in the middle of the `scrub` can still cost that line.) Worse than before in one case: half a line that a
+  **killed** program left stays through a `scrub` too, so reads go on warning of it, and what the next `>>` appends goes on that line. The next `tsvz set` or
+  `append` cuts it off, as before.
 
 ## Upgrading to 0.2.15 from 0.2.14
 
