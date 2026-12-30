@@ -1386,6 +1386,62 @@ fn a_one_column_delete_that_removes_no_line_writes_and_says_nothing() {
     assert_eq!(records(dir, &["keys", "c.tsv.gz"]).1, "b\n");
 }
 
+/// `gzip -c >> jobs.tsv.gz` in several pieces: a `pop` or `delete` took what was there of its block out of the list, and its jobs were gone.
+#[test]
+fn a_compressed_job_list_keeps_the_block_that_a_program_is_just_writing() {
+    use std::io::Write;
+    use tsvz::name::Codec;
+    for (ext, codec) in [
+        ("gz", Codec::Gzip),
+        ("bz2", Codec::Bzip2),
+        ("xz", Codec::Xz),
+        ("zst", Codec::Zstd),
+    ] {
+        let name = format!("jobs.tsv.{ext}");
+        let member = |t: &str| tsvz::codec::encode_member(codec, t.as_bytes()).unwrap();
+        let first = member("job0\njob1\njob2\n");
+        let late: String = (0..500).map(|i| format!("late{}\n", i * 7919)).collect();
+        let block = member(&late);
+        let (half, rest) = block.split_at(block.len() / 2);
+        for (args, given, left) in [
+            (&["popitem"][..], "job2\n", "job0\njob1\n"),
+            (&["popitem", "first"], "job0\n", "job1\njob2\n"),
+            (&["pop", "job1"], "job1\n", "job0\njob2\n"),
+            (&["delete", "job1", "late0"], "", "job0\njob2\n"),
+        ] {
+            let what = format!("{name} {args:?}");
+            let d = tempfile::tempdir().unwrap();
+            let (dir, p) = (d.path(), d.path().join(&name));
+            let command = [&args[..1], &[&name], &args[1..]].concat();
+            fs::write(&p, [&first, half].concat()).unwrap();
+            let (code, out, err) = records(dir, &command);
+            assert_eq!((code, out.as_str()), (0, given), "{what}: {err}");
+            assert!(fs::read(&p).unwrap().ends_with(half), "{what}");
+            // (one that a killed program left looks the same)
+            assert_eq!(records(dir, &["verify", &name]).0, 1, "{what}");
+            let mut file = fs::OpenOptions::new().append(true).open(&p).unwrap();
+            file.write_all(rest).unwrap();
+            let (code, keys, err) = records(dir, &["keys", &name]);
+            assert!(keys == left.to_string() + &late, "{what}: {keys}");
+            assert_eq!((code, err.as_str()), (0, ""), "{what}");
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 1, "{what}: no copy");
+            // Nothing else in the list yet: no job is there.
+            for begun in [half.to_vec(), [&member("#h\n"), half].concat()] {
+                fs::write(&p, &begun).unwrap();
+                let (code, out, err) = records(dir, &command);
+                let none = if args[0] == "delete" { 0 } else { 3 };
+                assert_eq!((code, out.as_str()), (none, ""), "{what}: {err}");
+                assert!(fs::read(&p).unwrap() == begun, "{what}");
+            }
+            // Behind one that a killed program left another goes on: it is damage in the middle then, its whole lines are jobs, and a copy is kept.
+            fs::write(&p, [&first, half, &member("job9\n")].concat()).unwrap();
+            assert_eq!(records(dir, &["popitem", &name]).1, "job9\n", "{what}");
+            assert_eq!(records(dir, &["verify", &name]).0, 0, "{what}");
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 2, "{what}");
+        }
+    }
+}
+
 /// A delete of a key that is not there writes nothing in a damaged compressed file either: the
 /// rewrite that would drop the key's lines has none to drop, and would only leave a copy of the
 /// damaged bytes (`.damaged-`) and replace them by the recovered lines.

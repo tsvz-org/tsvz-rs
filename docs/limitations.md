@@ -149,7 +149,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: the row is deleted first and answered or printed then, so that no two commands are given the same
   row. (1) A handler that is killed (SIGKILL, out of memory) between the two has lost it: the command exits 1 (`lost the
   handler`), naming no row. So has a client that is killed before it used the answer, and on the files a command that is
-  killed, or cut by a Ctrl-C, before it printed the row. (2) A row whose answer the handler cannot write, or that the
+  killed, or cut by a Ctrl-C, before it printed the row (from 0.2.16 on a Ctrl-C while a `pop` takes its row out of a file of one column names the row). (2) A row whose answer the handler cannot write, or that the
   command cannot print, is put back with `setdefault`. A row written for its key since stays in its place, and the row
   taken is then printed on standard error (`serve`'s, where a handler could not write its answer), as it is where the
   put-back cannot be written; but a `delete` or `clear` of
@@ -210,9 +210,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   behind zero bytes. A `scrub` asks the server where the file ends before it puts anything behind that, and before the cut. Beside a
   program on another host that appends more than some 30 rows a second it gives up before it writes, exit 1.
   A `clear` does not give up for such a program.
-  In a loose file a `clear`, and a `delete` where it has one column, are tried again for a row that comes while they read, on a
+  In a loose file a `clear` is tried again for a row that comes while it reads, on a
   cifs (SMB) mount of a Linux client before 7.0 also for one of `tsvz set`. A `scrub` or `clear` is also tried again for a line that is not
-  whole. After three tries they exit 1 (`the store kept changing`; a `delete` says `the file`) and rewrite nothing. A deletion (a key alone)
+  whole. After three tries they exit 1 (`the store kept changing`) and rewrite nothing. A deletion (a key alone)
   that comes while a `clear` of a loose file writes is kept, and reads as a row there.
 - The way out: write with `tsvz set` or `append`, from any host; on such a mount, or with `>>`, stop the writers for the scrub.
 - Why: a rewrite in place cannot hold back an append that takes no lock, and NFS has none that the server puts at the end.

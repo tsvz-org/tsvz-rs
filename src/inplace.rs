@@ -198,8 +198,9 @@ pub(crate) struct New {
     form: Form,
     /// As the part holds it: the new content, and behind it what others have appended to the old one.
     pub bytes: Vec<u8>,
-    /// A `pop` or `delete` takes lines out of a file of one column, a job list: on a share it asks for room twice ([`room`]).
-    pub job_list: bool,
+    /// A `pop` or `delete` takes lines out of a file of one column, a job list: on a share it asks for room twice ([`room`]), and what stands behind
+    /// the end that it was read to ([`crate::maint::list_end`]) stays there, whole or not.
+    pub list: bool,
     /// Of a compressed loose file: its first member, the lines up to the one that sets the column count. It goes over the
     /// old content before the rest and is not in the first copy, where line 1 would be a row to a program that is given
     /// it as the header.
@@ -222,7 +223,7 @@ impl New {
             rules: Vec::new(),
             change: false,
             first: Vec::new(),
-            job_list: false,
+            list: false,
         };
         if let Some(codec) = form.codec {
             let content = std::mem::take(&mut new.bytes);
@@ -557,7 +558,7 @@ fn twice(
         now.end,
         &[&first.bytes, longer, &blank],
         &new.bytes[now.at as usize..],
-        new.job_list,
+        new.list,
     )?;
     meanwhile("tried");
     if open && form.codec.is_none() {
@@ -810,11 +811,14 @@ fn settle(file: &File, there: bool) {
     }
 }
 
-/// Whether `file`, which was read as `len` bytes that end within a line or a member, is longer once an append that is at work has ended: its size shows
-/// page by page, and what is there of its row would be taken for a line that nobody finished.
-pub(crate) fn grows(file: &File, len: usize) -> io::Result<bool> {
+/// Whether `file`, which was read as `len` bytes that end within a line or a member, goes on there once an append that is at work has ended: its size shows
+/// page by page, and what is there of its row would be taken for a line that nobody finished. Of a list ([`New::list`]), which was still at that end,
+/// a member that follows is the next one, and so is a line behind the end of that one.
+pub(crate) fn goes_on(file: &File, len: usize, new: &New) -> io::Result<bool> {
     settle(file, parts::served(file));
-    Ok(lock::end(file, parts::on_nfs(file))? > len as u64)
+    let grows = lock::end(file, parts::on_nfs(file))? > len as u64;
+    let next = |b: &[u8]| new.form.codec.is_some() || b == b"\n";
+    Ok(grows && !(new.list && next(&bytes_at(file, len as u64, 1)?)))
 }
 
 /// What the cut divides the longest pause of a program by, 2 to 4: behind half of it the next row is still as far away as the last, and the rows of one burst
@@ -1087,7 +1091,7 @@ fn synced(file: &File) -> io::Result<()> {
 /// there is. What other programs write there just then fails, and one past a limit on the file's size can end this one. The file system's own
 /// figure says it; where that has room and a write that fails may not be undone (not [`parts::overwrites`]), a [`trial`] too, for what no figure
 /// shows. (The figure first: a trial that has to fail takes the last room there is from the others.) A write over what the file holds can
-/// take new room too: where [`parts::asks_twice`], and for a `job_list` where a server keeps the file ([`parts::served`]), `again`, what goes over it,
+/// take new room too: where [`parts::asks_twice`], and for a `list` where a server keeps the file ([`parts::served`]), `again`, what goes over it,
 /// is asked for as well.
 fn room(
     file: &File,
@@ -1095,13 +1099,13 @@ fn room(
     end: u64,
     data: &[&[u8]],
     again: &[u8],
-    job_list: bool,
+    list: bool,
 ) -> io::Result<()> {
     let len: u64 = data.iter().map(|d| d.len() as u64).sum();
     if end + len > limit() {
         return Err(io::Error::from_raw_os_error(libc::EFBIG));
     }
-    let twice = parts::asks_twice(file) || job_list && parts::served(file);
+    let twice = parts::asks_twice(file) || list && parts::served(file);
     let again = if twice { again } else { &[] };
     figure(file, len + again.len() as u64)?;
     if parts::overwrites(file) {
@@ -2451,10 +2455,10 @@ pub(crate) mod tests {
                 let p = dir.path().join(&name);
                 let jobs: String = (0..1500).map(|i| format!("job{i}\n")).collect();
                 let begun = held(&name, &format!("{jobs}job1\tmore\n"), false);
-                let mut keys = || Ok(vec![key.to_string()]);
+                let mut keys = |_| Ok(vec![key.to_string()]);
                 let act = || {
-                    let done =
-                        crate::maint::take_out(&p, &Options::default(), &mut false, &mut keys);
+                    let options = Options::default();
+                    let done = crate::maint::take_out(&p, &options, &mut false, &mut keys, &|_| ());
                     assert!(done.is_ok(), "{done:?}");
                 };
                 cut_everywhere(&p, &p, &begun, act, &format!("{name}: {what}"));

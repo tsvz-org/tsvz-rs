@@ -943,3 +943,13 @@ entries go last, in the same commit as the change:
 - Why we had to change: beside a program that appends all the time an append is under way at every look, each at another place.
 - Original design was wrong because: it compared the end of the file, the one place that changes there. What is damaged stands before it.
 - Lesson: compare two looks at what cannot have moved, and the second one settles it.
+
+## 2026-12-30 A `pop` from a job list reads as far as the list was whole as it looked
+- Changed: a `pop`, `popitem` or `delete` in a file of one column fixes, once it has the lock, how far the list goes: to the end of its last whole member where it is compressed, else to the end of its
+  last line (one without an end counts where it is still for 10 ms). The job is chosen, and the file planned and written, by that. What comes behind it stays there, whole or not.
+- Why we had to change: `gzip -c >> jobs.tsv.gz` writes a larger block in pieces, and a `popitem` that came between two of them took the piece out as damage: its jobs were gone (2,089 of 153,600 in 20 s). And each row that `>>`
+  appended while a `popitem` read had it begin again, three times at the most, then exit 1: beside a loop without a pause 94 of 95 were refused.
+- Original design was wrong because: it asked whether the file had changed since the read, and took any change for one that spoils it. A row that is only added spoils nothing; and what stands half written at the end is no damage while its
+  writer is there.
+- What it costs: what a killed writer left at the end of a compressed list stays until a member stands behind it, or a `scrub`. TSVZ.py 5.36 does the same.
+- Lesson: a file that others go on adding to has no end of its own: set one at the first look, before what is still being written, and let every later step go by it.

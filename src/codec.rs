@@ -528,6 +528,22 @@ pub(crate) fn read_items<S: Source + ?Sized>(
     }
 }
 
+/// Where the last whole member of the compressed file `src` ends, but for damage in front of it: where the member begins that a program is writing just now
+/// (one that a killed one left looks the same), or where `src` ends.
+#[cfg(feature = "cli")]
+pub(crate) fn whole_members<S: Source + ?Sized>(codec: Codec, src: &S) -> io::Result<u64> {
+    let mut begun = None;
+    let end = read_items(codec, src, &mut |item| {
+        match item {
+            Item::Data(_) => begun = None,
+            Item::CutShort { offset, .. } => _ = begun.get_or_insert(offset as u64),
+            Item::Corrupt { .. } | Item::Break => {}
+        }
+        true
+    })?;
+    Ok(begun.unwrap_or(end))
+}
+
 /// The first position from `pos` that holds no zero byte.
 fn past_zeros<S: Source + ?Sized>(src: &S, mut pos: u64, page: &mut [u8]) -> io::Result<u64> {
     loop {

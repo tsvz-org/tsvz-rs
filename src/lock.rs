@@ -91,6 +91,16 @@ pub(crate) fn end(mut file: &File, _nfs: bool) -> io::Result<u64> {
     file.seek(SeekFrom::End(0))
 }
 
+/// What this program does on `signal`: SIG_DFL, SIG_IGN, or a handler of its own.
+pub(crate) fn on_signal(signal: libc::c_int) -> libc::sighandler_t {
+    // SAFETY: an all-zero sigaction is valid, and this call only reads the one in force.
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut now);
+        now.sa_sigaction
+    }
+}
+
 /// [`lock`] by a classic POSIX lock, behind the in-process gate.
 pub(crate) fn lock_classic(file: &File) -> io::Result<Guard<'_>> {
     let meta = file.metadata()?;

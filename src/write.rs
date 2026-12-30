@@ -395,7 +395,7 @@ fn stamp(file: &File) -> io::Result<parts::Stamp> {
 /// store`, which cuts the file, then writes it piece by piece), whose next piece is written over what is
 /// appended now, and which misses what is cut off now. So the file is let go of and looked at again
 /// after [`HOLD_STILL`]: an end that is the same then is what an earlier writer left.
-fn last_line(file: &File) -> io::Result<End> {
+pub(crate) fn last_line(file: &File) -> io::Result<End> {
     let size = file.metadata()?.len();
     meanwhile("sized");
     let (mut end, mut len) = (size, 1); // (the last byte alone first: it nearly always ends a line)
@@ -436,7 +436,7 @@ enum Turn {
 }
 
 /// How long a file is, and where its last whole line ends, as [`last_line`] says.
-type End = (u64, Option<u64>);
+pub(crate) type End = (u64, Option<u64>);
 
 /// The `len` bytes of `file` at `at`; None when it ends before them: a file that another process
 /// truncated since its length was taken is a file that changed, not an I/O error.

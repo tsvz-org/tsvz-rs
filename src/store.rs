@@ -306,10 +306,10 @@ impl Known {
     }
 }
 
-/// The bytes that a read for a rewrite took of the last part ([`Options::upto`]): all that it held as it was opened.
+/// The bytes that a read for a rewrite took of the last part ([`Options::upto`]).
 #[derive(Clone, Debug)]
 pub(crate) struct Took {
-    /// The part as it was opened.
+    /// The part as it was opened, its size as far as it was to be read.
     pub stamp: Stamp,
     known: Known,
     codec: Option<Codec>,
@@ -1237,11 +1237,12 @@ impl Store {
         }
         if takes {
             let codec = part.codec;
-            let all = codec.map_or(got, |_| packed.len() as u64) == stamp.size;
+            let size = upto; // (no more than the part had)
+            let all = codec.map_or(got, |_| packed.len() as u64) == size;
             let read = known.clone().filter(|_| all);
             let open = open || codec.is_some() && !framer.tail().is_empty();
             self.took = read.map(|known| Took {
-                stamp,
+                stamp: Stamp { size, ..stamp },
                 known,
                 codec,
                 open,
@@ -1564,6 +1565,25 @@ impl Store {
             }
         }
         Ok(Some(Refreshed::Unchanged))
+    }
+
+    /// [`Store::refresh`], but the store then holds what the last part's first `end` bytes say, no more. It keeps no file open: the next look reads all
+    /// again.
+    #[cfg(feature = "cli")]
+    pub(crate) fn refresh_upto(&mut self, end: u64) -> Result<(), Error> {
+        self.refresh()?;
+        if self.last_look().is_none_or(|at| at.size != end) {
+            let options = Options {
+                upto: Some(end),
+                warnings: None, // (said by the read before)
+                ..self.options.clone()
+            };
+            let read = Store::open_limited(&self.path, options, self.limit, self.dirs)?;
+            let options = self.options.clone();
+            *self = Store { options, ..read };
+        }
+        self.last = None;
+        Ok(())
     }
 
     pub(crate) fn reload(&mut self) -> Result<Refreshed, Error> {

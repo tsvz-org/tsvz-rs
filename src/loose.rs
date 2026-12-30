@@ -1112,7 +1112,7 @@ impl WithoutPlan {
     /// bytes a rewrite would change); else what to keep.
     pub(crate) fn finish(&self) -> Option<Option<Kept>> {
         if !self.pins.one {
-            return None;
+            return self.pins.width_line.is_none().then_some(None);
         }
         if self.gone.is_empty() {
             return Some(None);
