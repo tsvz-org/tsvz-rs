@@ -874,8 +874,8 @@ fn drawn() -> f64 {
 /// Cut `file` to its first `stop` bytes, and behind them what programs that take no lock have appended behind `from`. What comes between the last look
 /// at the end and the cut is lost. Where a program opens the file for each row, as a shell does for each `>>`, nothing does: the file is cut while nobody
 /// else has it open, and who opens it then waits ([`lock::alone`], asked for at each look; not on a share). To be refused that is news of a program that is about to
-/// write: to cut at once then lost as many rows as without it. So the cut looks on for a [`SHORT`] while, and not for long: beside several `tsvz` that wait for
-/// the lock, which append nothing, a long wait lost more. Beside a program that keeps the file open (a logger, `done >> f`; or a shell held up right then) the cut
+/// write: to cut at once then lost as many rows as without it. So the cut looks on for a [`SHORT`] while, and not for long: the one that has the file open can be
+/// another `tsvz` that waits for the lock, or a reader, which appends nothing. Beside a program that keeps the file open (a logger, `done >> f`; or a shell held up right then) the cut
 /// comes in a pause of that program: once it has been still for a quarter to a half ([`drawn`]) of the shorter of its last two pauses where that is a [`SHORT`] one or
 /// more, else of the longest seen, or for long where none is known ([`LONG`]). (The shorter of two: of any two pauses in a row one is between the rows of a
 /// burst, where rows come in bursts. Where they come singly a part of the longest was over just as each next row was due once one pause had been twice as
@@ -911,7 +911,8 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         let (still, least) = match pause.div_f64(part) {
             _ if alone.is_some() => (Duration::ZERO, 0),
             // (else something has it open: a shell, most often, that is about to write its row and has closed it some 50 µs later, and the lease is had then; or another
-            // `tsvz` that waits for the lock, which appends nothing: longer beside those lost more rows, 25 of 30,460 beside a shell and four workers, where 0.2.15 lost none)
+            // `tsvz` that waits for the lock, which appends nothing. Beside a shell one worker lost no job of 62,400 with this wait or a long one, and 70 with none; with
+            // several workers the three were not told apart; a long one cost every `pop` beside a reader 3 ms)
             _ if beside == Beside::Nobody && came == 0 && local => SHORT,
             _ if beside == Beside::Nobody && came == 0 => (Duration::ZERO, 0),
             _ if near >= SHORT.0 && !there => (near.div_f64(part).min(long), SHORT.1),
@@ -2183,8 +2184,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn a_refused_lease_is_asked_for_again_after_a_short_wait() {
-        // Something has the file open, and appends nothing: another `tsvz` that waits for the lock. Waiting as long as where no pause is known lost more rows
-        // beside those, and cost every `pop` beside a `tail -f` 3 ms.
+        // Something has the file open, and appends nothing: another `tsvz` that waits for the lock, or a `tail -f`, beside which a long wait cost every `pop` 3 ms.
         parts::LEASES.with(|leases| leases.set(true));
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
