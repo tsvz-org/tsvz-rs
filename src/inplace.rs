@@ -607,17 +607,15 @@ fn twice(
         }
         synced(file)?;
     }
-    // Rows that have come by now are in the copy too. (Of a line whose end is still to come no piece goes into it: that could be a key that is there. But in a job
-    // list it does, and gets an end: there it is most often a whole job, of a program that writes the line end in front, and a kill would lose it.)
+    // Rows that have come by now are in the copy too. (Of a line whose end is still to come no piece goes into it: that could be a key that is there.)
     let mut came = behind(file, now.end)?;
     now.end += came.len() as u64;
     now.stays = now.end;
     new.bytes.extend_from_slice(&came);
     came.splice(..0, half);
-    let list = new.list;
     let whole = |came: &[u8]| match form.codec {
-        None if !list => memchr::memrchr(b'\n', came).map_or(0, |i| i + 1),
-        _ => came.len(),
+        Some(_) => came.len(),
+        None => memchr::memrchr(b'\n', came).map_or(0, |i| i + 1),
     };
     let mut late = came.split_off(whole(&came));
     first.add(&came);
@@ -628,14 +626,14 @@ fn twice(
     put?;
     let stop = new.bytes.len() as u64;
     let start = form.start(now.stays, stop);
-    if !came.is_empty() {
-        // Those that came just before the place are in the copy too, where that has the room. (Else their keys can read as before until the new content
-        // is there.)
-        late.append(&mut came);
-        first.add(&late[..whole(&late)]);
-        if start + first.bytes.len() as u64 > now.end {
-            first.bytes.truncate(copied);
-        }
+    // Those that came just before the place are in the copy too, where that has the room. (Else their keys can read as before until the new content
+    // is there.) And of a job list the last line without an end, with what has come of it since: it is most often a whole job, of a program that
+    // writes the line end in front, and a kill would lose it.
+    late.append(&mut came);
+    let upto = if new.list { late.len() } else { whole(&late) };
+    first.add(&late[..upto]);
+    if start + first.bytes.len() as u64 > now.end {
+        first.bytes.truncate(copied);
     }
     let copy = first.bytes;
     debug_assert!(start + copy.len() as u64 <= now.end);
@@ -1645,6 +1643,42 @@ pub(crate) mod tests {
                 n += 1;
             });
         }
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn a_killed_pop_keeps_a_job_that_is_written_in_two_writes_as_one() {
+        // One before the `pop` looks behind what it read, one between that look and the place of the copy: no piece of it is a job of its own there.
+        let jobs: Vec<String> = (0..2000).map(|i| format!("j{i}")).collect();
+        let begun = jobs.join("\n") + "\n";
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("jobs.tsv");
+        std::fs::write(&p, &begun).unwrap();
+        let file = p.clone();
+        crate::write::another_program(move |at| match at {
+            "tried" => appends(&file, b"la"),
+            "looked" => appends(&file, b"te\n"),
+            _ => {}
+        });
+        let made = recorded(|| {
+            let mut keys = |_| Ok(vec!["j0".to_string()]);
+            crate::maint::take_out(&p, &Options::default(), &mut false, &mut keys, &|_| ())
+                .unwrap();
+        });
+        crate::write::another_program(|_| ());
+        let rest = |one: &Made| matches!(one, Made::Wrote(_, b) if b == b"te\n");
+        let from = made.iter().position(rest).unwrap() + 1;
+        let state = begun + "late\n";
+        let all = jobs[1..].iter().cloned().chain(["late".to_string()]);
+        let all: std::collections::BTreeSet<String> = all.collect();
+        let (r, mut n) = (dir.path().join("r.tsv"), 0);
+        kills(state.as_bytes(), &made[from..], &mut |state| {
+            let mut got: std::collections::BTreeSet<String> =
+                read(&r, &r, &state).into_keys().collect();
+            got.remove("j0");
+            assert!(got == all, "kill {n}");
+            n += 1;
+        });
     }
 
     #[test]
