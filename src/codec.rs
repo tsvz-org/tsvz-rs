@@ -147,6 +147,8 @@ impl Decoder {
         out: &mut Vec<u8>,
         room: usize,
     ) -> io::Result<Option<(usize, bool)>> {
+        #[cfg(test)]
+        tests::STEPS.with(|steps| steps.set(steps.get() + 1));
         // Whether `out` has grown by `room`.
         let full = {
             let start = out.len();
@@ -859,6 +861,18 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    thread_local! {
+        /// How often a decoder in this thread was fed.
+        pub(super) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// How often `act` feeds a decoder: what a time says only on a machine that is not busy.
+    fn steps(act: impl FnOnce()) -> usize {
+        let before = STEPS.get();
+        act();
+        STEPS.get() - before
+    }
+
     /// [`super::decode_alone`], with memory for it.
     fn decode_alone(codec: Codec, data: &[u8]) -> Alone {
         super::decode_alone(codec, data).unwrap()
@@ -1477,15 +1491,12 @@ mod tests {
         // FNAME set, then 200 KB without its terminating zero: the header never completes.
         let mut data = b"\x1f\x8b\x08\x08\0\0\0\0\0\xff".to_vec();
         data.extend(std::iter::repeat_n(b'a', 200_000));
-        let started = std::time::Instant::now();
-        assert_eq!(member(Codec::Gzip, &data), Member::Short);
-        assert_eq!(decode_alone(Codec::Gzip, &data), Alone::Short(Vec::new()));
+        let steps = steps(|| {
+            assert_eq!(member(Codec::Gzip, &data), Member::Short);
+            assert_eq!(decode_alone(Codec::Gzip, &data), Alone::Short(Vec::new()));
+        });
+        assert_eq!(steps, 1 + data.len().div_ceil(1 << 16));
         assert_eq!(gzip_header_len(&data), None);
-        assert!(
-            started.elapsed().as_millis() < 500,
-            "took {:?}",
-            started.elapsed()
-        );
     }
 
     #[test]
@@ -1496,19 +1507,14 @@ mod tests {
                 .collect();
             let full = fixture(codec, &data);
             let cut = &full[..full.len() * 9 / 10];
-            let started = std::time::Instant::now();
-            let Alone::Short(out) = decode_alone(codec, cut) else {
-                panic!("{codec:?}: not short")
-            };
-            assert!(
-                data.starts_with(&out) && out.len() > data.len() / 2,
-                "{codec:?}"
-            );
-            assert!(
-                started.elapsed().as_secs() < 3,
-                "{codec:?}: took {:?}",
-                started.elapsed()
-            );
+            let steps = steps(|| {
+                let Alone::Short(out) = decode_alone(codec, cut) else {
+                    panic!("{codec:?}: not short")
+                };
+                let much = out.len() > data.len() / 2;
+                assert!(data.starts_with(&out) && much, "{codec:?}");
+            });
+            assert_eq!(steps, cut.len().div_ceil(1 << 16), "{codec:?}");
         }
     }
 
