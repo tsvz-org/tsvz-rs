@@ -194,8 +194,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
   A `pop`, `popitem` or `delete` in a list of one column is cut so too, and leaves what comes meanwhile, whole or not, behind what it writes (0.2.16): a block of `gzip -c >>` that comes
   in several pieces loses its jobs only where one of them comes in the instant of the cut. Beside a shell that adds jobs with `>>`
-  or `gzip -c >>` one worker lost none of 100,800 (0.2.15: 89). Two and four workers on the list beside `>>` lost 99 of 184,800 (0.2.15: 80), four beside
-  `gzip -c >>` 12 of 61,200 (0.2.15: 7): for several workers the rounds show no gain and no loss. Of a line that a shell writes in two pieces (bash's `printf "\nJOB"`: the line
+  or `gzip -c >>` one worker lost none of 100,800 (0.2.15: 89). Several workers hold the list open for each other, so that no shell can be kept waiting: beside one that adds jobs
+  1 to 10 ms apart, at random, four lost 23 of 60,481 (0.2.15: 42 of 61,265), beside one that adds a job every 6 ms 29 of 55,022 (0.2.15: 1 of 55,969), likely as the cut, which waits 2 to 4 ms
+  there, then comes just as the next job is due. `tsvz append` loses none. Of a line that a shell writes in two pieces (bash's `printf "\nJOB"`: the line
   end first) the first can go alone, and two jobs then stand on one line, seldom, as with 0.2.15 (proposed, not approved yet). In that instant (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
   a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. (This sentence too is
   proposed, not approved yet.)

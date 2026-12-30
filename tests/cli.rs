@@ -1781,37 +1781,35 @@ fn a_pop_that_cannot_print_puts_its_row_back() {
     }
 }
 
+/// Close `ours`, one end of a stream, until nobody has it any more: a child that another test starts has it too until it runs, and what a command writes into
+/// the other end meanwhile is taken: 381 of 2,200 `pop`s on a busy host printed their row so, and none of the 1,363 for which this end was closed.
+fn closed(ours: std::os::unix::net::UnixStream, mut theirs: &std::os::unix::net::UnixStream) {
+    use std::io::Read;
+    drop(ours);
+    let _ = theirs.read(&mut [0]); // (the end, or an error for what was left unread there: not before it is closed)
+}
+
 #[test]
 fn a_pop_into_a_closed_pipe_puts_its_row_back() {
     // `tsvz pop s.tsvz a | true`: a read of the store ends quietly there, as other Unix tools do;
     // a pop holds the row's only copy.
     use std::os::fd::OwnedFd;
     let d = store("a\t1\nb\t2\n");
-    'ops: for op in [&["pop", "s.tsvz", "a"][..], &["popitem", "s.tsvz"]] {
-        for _ in 0..20 {
-            let (theirs, ours) = std::os::unix::net::UnixStream::pair().unwrap();
-            drop(ours);
-            let out = tsvz()
-                .current_dir(d.path())
-                .args(["--format", "records"])
-                .args(op)
-                .stdout(OwnedFd::from(theirs))
-                .stderr(Stdio::piped())
-                .output()
-                .unwrap();
-            let err = String::from_utf8_lossy(&out.stderr);
-            // (A child that another test starts can hold the pipe's other end for a moment: then the
-            // row is printed there, and put back here for the next round.)
-            if out.status.code() == Some(0) {
-                records(d.path(), &["set", "s.tsvz", "a", "1"]);
-                continue;
-            }
-            assert_eq!(out.status.code(), Some(1), "{err}");
-            assert!(err.contains("it was put back"), "{err}");
-            assert_eq!(records(d.path(), &["get", "s.tsvz", "a"]).1, "a\t1\n");
-            continue 'ops;
-        }
-        panic!("{op:?}: the row was printed every time");
+    for op in [&["pop", "s.tsvz", "a"][..], &["popitem", "s.tsvz"]] {
+        let (theirs, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        closed(ours, &theirs);
+        let out = tsvz()
+            .current_dir(d.path())
+            .args(["--format", "records"])
+            .args(op)
+            .stdout(OwnedFd::from(theirs))
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{op:?}: {err}");
+        assert!(err.contains("it was put back"), "{err}");
+        assert_eq!(records(d.path(), &["get", "s.tsvz", "a"]).1, "a\t1\n");
     }
 }
 
@@ -1825,29 +1823,23 @@ fn a_pop_whose_warnings_go_into_the_same_closed_pipe_puts_its_row_back() {
     for content in [&b"x\xff\t1\na\t1\n"[..], b"x\xff\t1\na\t1\ncut"] {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("s.tsvz");
-        let put_back = (0..20).any(|_| {
-            fs::write(&p, content).unwrap();
-            let part = fs::OpenOptions::new().append(true).open(&p).unwrap();
-            let held = tsvz::lock::lock(&part).unwrap(); // the pop has read the store, and waits
-            let (theirs, mut ours) = std::os::unix::net::UnixStream::pair().unwrap();
-            let mut child = tsvz()
-                .current_dir(d.path())
-                .args(["--format", "records", "pop", "s.tsvz", "a"])
-                .stdin(Stdio::null())
-                .stdout(OwnedFd::from(theirs.try_clone().unwrap()))
-                .stderr(OwnedFd::from(theirs))
-                .spawn()
-                .unwrap();
-            assert!(ours.read(&mut [0; 4096]).unwrap() > 0, "no warning");
-            drop(ours);
-            drop(held);
-            let code = child.wait().unwrap().code();
-            let (_, now, _) = records(d.path(), &["get", "s.tsvz", "a"]);
-            // (printed: see the test above)
-            assert!(code == Some(0) || now == "a\t1\n", "{code:?} {now:?}");
-            code == Some(1)
-        });
-        assert!(put_back, "the row was printed every time");
+        fs::write(&p, content).unwrap();
+        let part = appends(&p);
+        let held = tsvz::lock::lock(&part).unwrap(); // the pop has read the store, and waits
+        let (theirs, mut ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut child = tsvz()
+            .current_dir(d.path())
+            .args(["--format", "records", "pop", "s.tsvz", "a"])
+            .stdin(Stdio::null())
+            .stdout(OwnedFd::from(theirs.try_clone().unwrap()))
+            .stderr(OwnedFd::from(theirs.try_clone().unwrap()))
+            .spawn()
+            .unwrap();
+        assert!(ours.read(&mut [0; 4096]).unwrap() > 0, "no warning");
+        closed(ours, &theirs);
+        drop(held);
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+        assert_eq!(records(d.path(), &["get", "s.tsvz", "a"]).1, "a\t1\n");
     }
 }
 
