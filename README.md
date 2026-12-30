@@ -171,7 +171,7 @@ as before. Restart a running `tsvz serve` after upgrading.
   that it adds and one more; and so, on a full disk or over a quota, is any store on btrfs, ZFS, bcachefs, a network mount (NFS, SMB, Lustre, GPFS, sshfs and others)
   or a Mac (on NFS already with less than one write block, often 1 MiB, free) ([docs/limitations.md](docs/limitations.md)). On btrfs and ZFS it needs that
   room twice, for the copy and for the content once more, and so does a `delete` or a `pop` in a file of one column, a job list, on a network mount of Linux: without
-  it the command exits 1 and the job stays in the list. On all of these the room is tried first, with a file beside the store
+  it the command exits 1 and the job stays in the list (the last job of a plain list goes without it). On all of these the room is tried first, with a file beside the store
   (`.tsvz-room-<number>`) that goes again before the store changes. A kill can leave it, with rows in it: the next rewrite of the same file removes it, or
   you do; once another file has been moved into the store's place (`mv`), remove it by hand (the number in its name is that of the file that was there).
   A write that fails before the cut is undone; on a share whose server writes each block anew (btrfs, ZFS), and nearly full, a `scrub` or a `clear` can

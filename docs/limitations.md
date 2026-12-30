@@ -333,10 +333,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   the old content without asking. With that room it can still fail half way on a mount with `sync`: the job can be out of the file (the message names
   it), and a line that nobody wrote can stand in it, with a long run of `#`. On NFS with the server on btrfs, a list of 1 MB, `pop`s that went through,
   were refused and failed so: none, 35 and 25 of 60 with room for 2.5 times the list; 7, 20 and 13 of 40 with 3 times; 34, 2 and 4 of 40 with 4 times
-  (0.2.14 with 2.5 times: 20 of 20 through). On other mounts none failed so, at 1.3 to 4 times.
+  (0.2.14 with 2.5 times: all through). On other mounts none failed so, at 1.3 to 4 times.
   bcachefs and a Mac, its network mounts too, are asked for the room once: bcachefs and those mounts were not run; on APFS with room for 1.2 to 3 times the
   store nothing was damaged.
-- The way out: make room (on a mount with `sync` 4 times the list was not always enough), take the last job (`tsvz popitem`, which needs none), or run `tsvz` on the server itself, where btrfs is asked for
+- The way out: make room (on a mount with `sync` 4 times the list was not always enough), take the last job (`tsvz popitem`, which in a plain list of different names needs none), or run `tsvz` on the server itself, where btrfs is asked for
   the room twice and no `pop` failed half way (1.3 to 2.5 times). After a failure put back the job that the message names (`tsvz append`), delete a line
   that nobody wrote by hand before the next `pop`, then `scrub`: a `scrub` keeps the line.
 - Why: a client cannot tell which servers write so, and to ask for room twice would refuse what goes through on the others. A made-up line in a job list
