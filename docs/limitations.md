@@ -290,10 +290,19 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a program without `O_APPEND` writes at a place of its own, which a rewrite of the file does not move.
 - Revisit when: somebody loses a job so.
 
+### A `scrub` of a store of several parts can be refused in a user namespace
+- Kind: known limitation (proposed, not approved yet)
+- What the operator sees: in a rootless container, or a service with `PrivateUsers=`, a `scrub` of a store of several parts exits 1 and writes nothing where a part's owner or group may have
+  no number there (`ls -n` shows 65534) and its group may do other than all others (0640, 0660).
+- The way out: scrub outside the namespace, or first take the parts before the newest from their group (`chmod g=o`).
+- Why: every user and group without a number there reads as one and the same, so that nothing says who may read the rows that would go into one part.
+- Revisit when: somebody needs that `scrub` inside such a namespace.
+
 ### A rewrite that is killed, or cut by a power failure, can in rare shapes leave a row too many or an old one
 - Kind: known limitation
 - What the operator sees: with room for the new content twice, a kill in a `scrub`, or in a `delete` or `pop` in a file of one column, leaves no
-  other row missing. In rare shapes a kill or a power cut can leave a row too many (a `.tsv.gz` job list whose last line has no end: `job1job1`), a
+  other row missing. But a killed `pop` of a compressed list beside `printf '\njob' | gzip -c >>` can lose the newest job (proposed, not approved
+  yet). In rare shapes a kill or a power cut can leave a row too many (a `.tsv.gz` job list whose last line has no end: `job1job1`), a
   deleted row again, an older value or a changed cell, and a power cut in a compressed part can lose a row. TSVZ.py since 5.31 does the same.
   And where more than 4 KiB of rows come from a program that takes no lock (`>>`) in the moment before the new content is first written, some 0.1 ms, a key that they
   set reads as before until the rewrite is done, and for good after a kill. A kill on a share can also leave zero bytes in a plain store (3 of 85 kills): reads
