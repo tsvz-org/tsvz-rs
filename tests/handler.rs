@@ -3228,6 +3228,35 @@ fn a_pop_that_is_interrupted_names_its_job_where_that_is_out_of_the_list() {
     assert_eq!((&*out, &*err, there), ("", "", false));
 }
 
+/// Nor does the first process of a container say so: the kernel drops a signal that it does not handle, and the job is given.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_pop_that_is_process_1_says_nothing_of_its_job_as_a_ctrl_c_does_not_end_it() {
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(
+        tools.path(),
+        "#include <signal.h>\n#include <unistd.h>\nint fsync(int fd) { static int n; if (++n == 1) kill(getpid(), SIGINT); return 0; }\n",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("jobs.tsv"), "job0\njob1\n").unwrap();
+    // (in a user namespace of its own, where a user who is not root can have a PID namespace too)
+    let as_first = |args: &[&str]| {
+        let mut first = Command::new("unshare");
+        first.args(["-U", "-r", "-p", "-f"]).args(args);
+        first
+            .current_dir(dir.path())
+            .env("LD_PRELOAD", &so)
+            .output()
+    };
+    if !as_first(&["true"]).is_ok_and(|done| done.status.success()) {
+        eprintln!("skipped: no user and PID namespaces here");
+        return;
+    }
+    let out = as_first(&[env!("CARGO_BIN_EXE_tsvz"), "popitem", "jobs.tsv", "first"]).unwrap();
+    let got = (out.status.code(), text(&out.stdout), text(&out.stderr));
+    assert_eq!(got, (Some(0), "job0\n".to_string(), String::new()));
+}
+
 /// An NFSv3 mount whose lock service does not run refuses each lock: the write fails, and says what ends that.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
@@ -3377,6 +3406,30 @@ fn a_command_that_waited_and_cannot_say_so_still_lets_the_lock_go() {
     }
     drop(held);
     assert!(ends_within(&mut waits, Duration::from_secs(60)));
+    assert_eq!(fs::read_to_string(&s).unwrap(), "a\t1\nb\t2\n");
+}
+
+/// Nor does it end a command whose standard error's reader has gone (`2>&1 | head`, an `ssh` that was cut off): the row is written.
+#[test]
+fn a_command_that_waited_and_has_nobody_to_say_so_to_still_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "a\t1\n");
+    let file = fs::File::options().read(true).write(true).open(&s).unwrap();
+    let held = tsvz::lock::lock(&file).unwrap();
+    let (unread, to) = full_pipe();
+    drop(unread);
+    let mut waits = tsvz()
+        .arg("set")
+        .arg(&s)
+        .args(["b", "2"])
+        .stderr(to)
+        .spawn()
+        .unwrap();
+    // (past the 5 s after which it says so)
+    std::thread::sleep(Duration::from_secs(7));
+    drop(held);
+    let done = waits.wait().unwrap();
+    assert!(done.success(), "{done}");
     assert_eq!(fs::read_to_string(&s).unwrap(), "a\t1\nb\t2\n");
 }
 

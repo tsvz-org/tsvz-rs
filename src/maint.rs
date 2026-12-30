@@ -415,7 +415,8 @@ fn ending(before: &libc::sigset_t) -> bool {
         })
     };
     let heard = |(signal, waits)| waits && lock::on_signal(signal) != libc::SIG_IGN;
-    ENDS.into_iter().zip(waits).any(heard)
+    // (the first process of a container is not ended by one that it does not handle)
+    std::process::id() != 1 && ENDS.into_iter().zip(waits).any(heard)
 }
 
 /// `act`, for whose length Ctrl-C, SIGTERM and SIGHUP wait: one that came ends the program after it. (`act` is told what was held back before.) A part that
