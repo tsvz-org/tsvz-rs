@@ -208,6 +208,8 @@ struct First {
     marks: Vec<(usize, Vec<u8>)>,
     /// Whether one of its lines is longer than a page, which a kill can cut short ([`twice`]).
     long: bool,
+    /// Of a compressed part: how long the member is that stands in front of all that.
+    lead: usize,
 }
 
 impl First {
@@ -320,10 +322,13 @@ impl New {
             blank,
             marks: Vec::new(),
             long: false,
+            lead: 0,
         };
         if let Some(codec) = form.codec {
             // (the old content's last line gets its end first: without one it is none where zero bytes stand behind it)
-            copy.bytes.splice(..0, codec::encode_member(codec, b"\n")?);
+            let member = codec::encode_member(codec, b"\n")?;
+            copy.lead = member.len();
+            copy.bytes.splice(..0, member);
             copy.blank = copy.bytes.len();
             copy.bytes.extend_from_slice(&self.first);
             return Ok(copy);
@@ -603,7 +608,14 @@ fn twice(
         }
         write_pieces(file, &pieces, &copy.bytes, marked, true)?;
     }
-    let look = Look::of(pieces.first().map_or(now.end, |piece| piece.1), &copy.bytes);
+    let front = pieces.first().map_or(now.end, |piece| piece.1);
+    // (on a share, rows of another host can stand where the copy would begin: what is this process's begins behind them)
+    let ours = if now.stays > front {
+        now.stays + copy.lead as u64
+    } else {
+        front
+    };
+    let look = Look::of(front, ours, &copy.bytes);
     drop(copy);
     let open = new.bytes.len() - form.whole(&new.bytes);
     if !came.is_empty() && open > 0 {
@@ -626,29 +638,32 @@ fn twice(
 }
 
 /// What the first copy is known by, to tell whether a program that writes at places of its own (`>`, or `cp` over the file) has written into it: such a one goes
-/// on where it was, at the old end, or past what earlier rewrites have taken off the file, and so anywhere in the copy. Where the copy begins, and the length and
-/// the sum of each of its pages.
+/// on where it was, at the old end, or past what earlier rewrites have taken off the file, and so anywhere in the copy. Where the copy begins, from where on it is
+/// as this process wrote it, and the length and the sum of each of its pages.
 struct Look {
     front: u64,
+    ours: u64,
     pages: Vec<(usize, u32)>,
 }
 
 impl Look {
-    fn of(front: u64, copy: &[u8]) -> Look {
+    fn of(front: u64, ours: u64, copy: &[u8]) -> Look {
         let pages = copy
             .chunks(PAGE)
             .map(|page| (page.len(), crc32fast::hash(page)));
         Look {
             front,
+            ours,
             pages: pages.collect(),
         }
     }
 
     /// Whether all of the copy that begins at `past` or behind it is as it was written. (What is in front of that the new content and the cut have written over.)
     fn stands(&self, file: &File, past: u64) -> io::Result<bool> {
+        meanwhile("looks");
         let mut at = self.front;
         for &(len, sum) in &self.pages {
-            if at >= past && crc32fast::hash(&bytes_at(file, at, len)?) != sum {
+            if at >= past.max(self.ours) && crc32fast::hash(&bytes_at(file, at, len)?) != sum {
                 return Ok(false);
             }
             at += len as u64;
@@ -662,7 +677,7 @@ impl Look {
         let mut at = self.front + self.pages.iter().map(|page| page.0 as u64).sum::<u64>();
         for &(len, sum) in self.pages.iter().rev() {
             at -= len as u64;
-            if at < past || crc32fast::hash(&bytes_at(file, at, len)?) != sum {
+            if at < past.max(self.ours) || crc32fast::hash(&bytes_at(file, at, len)?) != sum {
                 break;
             }
             write_at(file, &vec![blank; len], at)?;
@@ -940,6 +955,13 @@ fn cut(
         let ends = late || now - last >= still && (looks >= least || now - last >= LONGEST);
         if ends {
             settle(file, there); // (an append at work is seen then: the cut would wait for it, and take its row)
+            // (a program that writes at places of its own can have written into the copy: looked at before the end is looked at for the cut, so that what is
+            // appended while the copy is read is seen there)
+            if let Some(look) = look {
+                if !look.stands(file, written)? {
+                    return look.goes(file, written, form.blank());
+                }
+            }
         }
         meanwhile("cuts");
         // (a program on this host is seen without the server, for which its rows would have to be synced at each look)
@@ -952,8 +974,8 @@ fn cut(
             return Ok(()); // (another program has begun it anew: a cut would make it longer, with zero bytes)
         }
         let more = bytes_at(file, known, end.saturating_sub(known) as usize)?;
-        // (a program that writes at places of its own can have written into the copy: looked at before anything more is written over it, or cut off)
-        if ends || !more.is_empty() {
+        // (and before the first row is moved over the copy: what comes behind its end can be such a program's too)
+        if !more.is_empty() && came == 0 {
             if let Some(look) = look {
                 if !look.stands(file, written)? {
                     return look.goes(file, written, form.blank());
@@ -1810,6 +1832,28 @@ pub(crate) mod tests {
                 n += 1;
             });
         }
+    }
+
+    #[test]
+    fn a_row_appended_as_the_first_copy_is_looked_at_stays() {
+        // The copy is read whole before the cut: what `>>` appends meanwhile is not cut off.
+        // (a share, where the cut asks for the end once and no more)
+        parts::ON_NFS.with(|on| on.set(true));
+        let rows: String = (0..3000).map(|i| format!("k{i}\tv{i}\n")).collect();
+        let text = rows.clone() + &rows.replace("\tv", "\tw");
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        std::fs::write(&p, &text).unwrap();
+        let (file, mut once) = (p.clone(), true);
+        crate::write::another_program(move |at| {
+            if at == "looks" && std::mem::take(&mut once) {
+                appends(&file, b"zz\t1\n");
+            }
+        });
+        scrub(&p, &Options::default()).unwrap();
+        crate::write::another_program(|_| ());
+        assert!(std::fs::read_to_string(&p).unwrap().ends_with("zz\t1\n"));
+        parts::ON_NFS.with(|on| on.set(false));
     }
 
     #[test]

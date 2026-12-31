@@ -565,6 +565,7 @@ fn popitem_takes_a_last_line_without_its_end_from_a_list_that_nobody_else_has_op
     // (a child that another test starts has the file open until it runs: that is waited for)
     soon(leases(&p), "job3", || {
         fs::write(&p, "job1\njob2\njob3").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(60)); // (a job once the list has been still for 30 ms)
         records(d.path(), &["popitem", "jobs.tsv"]).1 == "job3\n"
     });
 }
