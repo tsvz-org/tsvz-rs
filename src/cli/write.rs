@@ -417,6 +417,7 @@ mod tests {
     use crate::name::Codec;
 
     /// A command line as `tsvz` reads it, for a test of its parts.
+    /// (A `Ctx` holds standard output, which another test's can have for seconds: a file that a wait is to find fresh is written once this is made.)
     fn command(argv: &[&str]) -> Ctx {
         let argv: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
         let Ok(Parsed::Run(args)) = args::parse(&argv) else {
@@ -455,11 +456,11 @@ mod tests {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join("s.tsvz.gz");
-            std::fs::write(&p, own).unwrap();
-            std::fs::write(dir.path().join("s.tsvz.1.gz"), part).unwrap();
             let mut argv = vec![op[0], p.to_str().unwrap()];
             argv.extend(&op[1..]);
             let mut ctx = command(&argv);
+            std::fs::write(&p, own).unwrap();
+            std::fs::write(dir.path().join("s.tsvz.1.gz"), part).unwrap();
             let begun = Instant::now();
             ready(&mut ctx).unwrap();
             assert!(begun.elapsed() >= inplace::LONGEST, "{argv:?}");
@@ -490,6 +491,7 @@ mod tests {
         {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join("s.tsvz.gz");
+            let mut ctx = command(&["set", p.to_str().unwrap(), "b", "2"]);
             std::fs::write(&p, &there).unwrap();
             let (file, mut slow) = (p.clone(), slow);
             crate::write::another_program(move |at| {
@@ -499,7 +501,6 @@ mod tests {
                     std::io::Write::write_all(&mut file, &comes.remove(0)).unwrap();
                 }
             });
-            let mut ctx = command(&["set", p.to_str().unwrap(), "b", "2"]);
             ready(&mut ctx).unwrap();
             crate::write::another_program(|_| ());
             assert_eq!(
@@ -517,6 +518,7 @@ mod tests {
         let took = || {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join("s.tsvz.gz");
+            let mut ctx = command(&["set", p.to_str().unwrap(), "b", "2"]);
             std::fs::write(&p, &block).unwrap();
             let (file, more, mut left) = (p.clone(), block.clone(), 50);
             crate::write::another_program(move |at| {
@@ -526,7 +528,6 @@ mod tests {
                     std::io::Write::write_all(&mut file, &more).unwrap();
                 }
             });
-            let mut ctx = command(&["set", p.to_str().unwrap(), "b", "2"]);
             let begun = Instant::now();
             ready(&mut ctx).unwrap();
             crate::write::another_program(|_| ());
@@ -544,6 +545,7 @@ mod tests {
         for op in ["scrub", "clear"] {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join("s.tsvz.gz");
+            let mut ctx = command(&[op, p.to_str().unwrap()]);
             std::fs::write(&p, [&whole[..], &next[..9]].concat()).unwrap();
             let (file, mut rest) = (p.clone(), Some(next[9..].to_vec()));
             crate::write::another_program(move |at| {
@@ -554,7 +556,7 @@ mod tests {
                     }
                 }
             });
-            ready(&mut command(&[op, p.to_str().unwrap()])).unwrap();
+            ready(&mut ctx).unwrap();
             crate::write::another_program(|_| ());
             assert_eq!(
                 std::fs::read(&p).unwrap(),
