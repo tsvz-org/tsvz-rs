@@ -8,7 +8,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "cli")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::escape;
 use crate::inplace::{self, Beside, Form, New};
@@ -2112,13 +2112,49 @@ fn list_end(file: &File, codec: Option<Codec>, again: bool) -> io::Result<Option
             }
         }
     }
-    let (size, line) = last_line(file)?;
-    // (None: another program cuts it, which the rewrite finds)
-    let open = line.filter(|line| *line < size);
-    // Somebody has it open: only where there is nothing to take in front of that line, or it reads as what is taken, it is a job as it stands (what comes next
-    // shows whether it goes on: inplace::goes_on).
-    let left = open.is_some() && (again || matches!(inplace::alone_or_not(file), Some(None)));
-    Ok(Some((open.filter(|_| left).unwrap_or(size), size)))
+    let start = Instant::now();
+    loop {
+        let (size, line) = last_line(file)?;
+        // (None: another program cuts it, which the rewrite finds)
+        let Some(open) = line.filter(|line| *line < size) else {
+            return Ok(Some((size, size)));
+        };
+        // Somebody has it open: only where there is nothing to take in front of that line, or it reads as what is taken, it is a job as it stands (what comes next
+        // shows whether it goes on: inplace::goes_on).
+        let left = again
+            || match inplace::alone_or_not(file) {
+                Some(None) => true,
+                None => parts::local(file),
+                // Nobody has it: it is a job once the file has been still for a moment, as a program can write one in two commands (`printf job >> list;
+                // echo "$n" >> list`). Where there is one in front of it, that is taken meanwhile.
+                Some(Some(alone)) => {
+                    drop(alone);
+                    let age = file.metadata()?.modified()?.elapsed().ok();
+                    match age.and_then(|age| JUST_WRITTEN.checked_sub(age)) {
+                        None => false,
+                        Some(_) if after_a_job(file, open)? => true,
+                        Some(wait) if start.elapsed() < inplace::LONGEST => {
+                            std::thread::sleep(wait);
+                            continue;
+                        }
+                        Some(_) => true,
+                    }
+                }
+            };
+        return Ok(Some((if left { open } else { size }, size)));
+    }
+}
+
+/// How long a job list has to have been still for its last line without an end to be a job (TSVZ.py's since 5.38).
+#[cfg(feature = "cli")]
+const JUST_WRITTEN: Duration = Duration::from_millis(30);
+
+/// Whether something but line ends stands in the 4 KiB in front of `at`.
+#[cfg(feature = "cli")]
+fn after_a_job(file: &File, at: u64) -> io::Result<bool> {
+    let from = at.saturating_sub(4096);
+    let front = inplace::bytes_at(file, from, (at - from) as usize)?;
+    Ok(front.iter().any(|&b| b != b'\n'))
 }
 
 /// Rewrite a loose file of one column without the lines of some keys (its `delete`, `pop` and
@@ -4172,6 +4208,41 @@ mod tests {
             );
             assert_eq!(files_of(dir.path()), before, "{middle}");
         }
+    }
+
+    #[cfg(all(feature = "cli", target_os = "linux"))]
+    #[test]
+    fn a_list_s_last_line_without_its_end_is_a_job_once_the_file_is_still() {
+        // A job that a program writes in two commands (`printf job >> list; echo "$n" >> list`) was given half, as nobody has the file open between the two.
+        parts::LEASES.with(|leases| leases.set(true));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("jobs.tsv");
+        let written = |text: &str| fs::write(&p, text).unwrap();
+        let end = || {
+            list_end(&File::open(&p).unwrap(), None, false)
+                .unwrap()
+                .unwrap()
+        };
+        // (just written: left where there is a job in front of it, waited for where there is none; this process can be held up for 30 ms, so once in ten)
+        assert!((0..10).any(|_| {
+            written("a\nb");
+            end() == (2, 3)
+        }));
+        assert!((0..10).any(|_| {
+            written("b");
+            let begun = Instant::now();
+            end() == (1, 1) && begun.elapsed() >= JUST_WRITTEN / 2
+        }));
+        written("a\nb");
+        std::thread::sleep(JUST_WRITTEN * 2);
+        assert_eq!(end(), (3, 3));
+        // Where no lease tells who has it (another user's file), it is left to its program where there is a job in front of it.
+        lock::NO_LEASES.set(true);
+        written("a\nb");
+        std::thread::sleep(JUST_WRITTEN * 2);
+        assert_eq!(end(), (2, 3));
+        lock::NO_LEASES.set(false);
+        parts::LEASES.with(|leases| leases.set(false));
     }
 
     #[test]
