@@ -10,7 +10,6 @@
 //!
 //! A power cut can leave any of the pages that were not synced: in rare shapes an old value, a deleted row or a line of two pieces (docs/limitations.md).
 
-use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, IoSlice, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
@@ -145,27 +144,36 @@ impl Form {
         says
     }
 
-    /// What the first copy has of `text`, from `at` on: of each key its last line, which counts. A kill can end the copy in front of that, and a line before it
-    /// (the key's deletion, which stands there for the order; its older row, as line 1 of a loose file stays; one that a row has come for since) would count then.
-    /// (In a file of one column a key alone is a row: all.)
-    fn copied(self, text: &[u8], at: usize) -> Cow<'_, [u8]> {
-        if self.count_line(text).1 {
-            return text[at..].into();
-        }
-        let (text, mut seen) = (&text[at..], HashSet::new());
-        let lines = text.split_inclusive(|&b| b == b'\n').rev();
-        let mut kept: Vec<&[u8]> = lines
-            .filter(|line| {
-                let end = memchr::memchr2(self.delimiter, b'\n', line).unwrap_or(line.len());
-                end == 0 || line[0] == b'#' || seen.insert(&line[..end])
-            })
-            .collect();
-        if kept.iter().map(|line| line.len()).sum::<usize>() == text.len() {
-            return text.into();
-        }
-        kept.reverse();
-        kept.concat().into()
+    /// The key of `line`, where it has one: it is no comment, and the key is not empty.
+    fn key(self, line: &[u8]) -> Option<&[u8]> {
+        let end = memchr::memchr2(self.delimiter, b'\n', line).unwrap_or(line.len());
+        (end > 0 && line[0] != b'#').then(|| &line[..end])
     }
+
+    /// Where each line of `lines` begins that a later one of its key follows.
+    fn superseded(self, lines: &[u8]) -> Vec<usize> {
+        let (mut older, mut seen, mut at) = (Vec::new(), HashSet::new(), lines.len());
+        for line in lines.split_inclusive(|&b| b == b'\n').rev() {
+            at -= line.len();
+            if self.key(line).is_some_and(|key| !seen.insert(key)) {
+                older.push(at);
+            }
+        }
+        older.reverse();
+        older
+    }
+}
+
+/// `lines` but for those that begin at `starts`.
+fn without(lines: &[u8], starts: &[usize]) -> Vec<u8> {
+    let (mut kept, mut at, mut starts) = (Vec::new(), 0, starts.iter().peekable());
+    for line in lines.split_inclusive(|&b| b == b'\n') {
+        if starts.next_if_eq(&&at).is_none() {
+            kept.extend_from_slice(line);
+        }
+        at += line.len();
+    }
+    kept
 }
 
 /// Where the line of `text` that `at` is in ends, its newline included.
@@ -186,15 +194,71 @@ pub(crate) struct New {
     /// Of a compressed loose file of several columns: how long the member of line 1 is. It goes over the old content first and is in no copy, where a program
     /// that is given it as the header (TSVZ.py) takes it for a row, for good after a kill.
     head: usize,
+    /// Of a compressed part: whether the first copy has to be written from its end on ([`twice`]), as it has a line that a later one of its key can follow:
+    /// a kill then leaves no older one without the newer (which would count, as a plain copy says by comments: [`First`]).
+    backwards: bool,
 }
 
-/// A first copy, and where in it a `#` stands until it is whole, with what is to go there ([`New::copy`]).
-type FirstCopy = (Vec<u8>, Vec<(usize, u8)>);
+/// A first copy ([`New::copy`]).
+struct First {
+    bytes: Vec<u8>,
+    /// Where what it says begins, behind what every reader passes over.
+    blank: usize,
+    /// Where it has a `#` until it is whole, and what goes there then.
+    marks: Vec<(usize, Vec<u8>)>,
+    /// Whether one of its lines is longer than a page, which a kill can cut short ([`twice`]).
+    long: bool,
+}
+
+impl First {
+    /// Put `text`, whole lines but for a last one, behind it: each page of it holds whole lines. A line that is longer than a page begins with a `#` there until the
+    /// copy is whole, and so does each of `older`, which a later one of its key follows: a kill can end the copy between the two, and the older one would count then
+    /// (the key's deletion, which stands there for the order; its older row, as line 1 of a loose file stays). `restore`: whether such a one is to be what it was
+    /// then, as a strict reader of a loose file needs it.
+    fn put(&mut self, text: &[u8], older: &[usize], restore: bool) {
+        let (mut at, mut older) = (0, older.iter().copied().peekable());
+        while at < text.len() {
+            let room = PAGE - (self.bytes.len() - self.blank) % PAGE;
+            let end = match memchr::memrchr(b'\n', &text[at..text.len().min(at + room)]) {
+                Some(i) => at + i + 1,
+                None if room < PAGE => at,
+                None => end_of_line(text, at),
+            };
+            let from = self.bytes.len();
+            self.bytes.extend_from_slice(&text[at..end]);
+            if end - at > PAGE {
+                self.long = true;
+                while older.next_if(|&line| line < end).is_some() {}
+                self.mark(from, true);
+            } else {
+                while let Some(line) = older.next_if(|&line| line < end) {
+                    self.mark(from + line - at, restore);
+                }
+            }
+            if end > at && self.bytes.last() != Some(&b'\n') {
+                self.bytes.push(b'\n');
+            }
+            let whole = (self.bytes.len() - self.blank).next_multiple_of(PAGE);
+            self.bytes.resize(self.blank + whole, b'\n');
+            at = end;
+        }
+    }
+
+    /// Make a comment of the line that begins at `at`: two `#`, as one can make a line that sets a rule of it, or one where it is a byte long.
+    fn mark(&mut self, at: usize, restore: bool) {
+        let short = self.bytes.get(at + 1).is_none_or(|b| *b == b'\n');
+        let was = &mut self.bytes[at..at + if short { 1 } else { 2 }];
+        if restore {
+            self.marks.push((at, was.to_vec()));
+        }
+        was.fill(b'#');
+    }
+}
 
 impl New {
     /// `content`, whole lines but for a loose file's last one; in a compressed part in members of `size` bytes.
     pub(crate) fn of(content: Vec<u8>, form: Form, size: usize) -> io::Result<New> {
-        let (mut bytes, mut first, mut head) = (content, Vec::new(), 0);
+        let (mut bytes, mut first, mut head, mut backwards) = (content, Vec::new(), 0, false);
         if let Some(codec) = form.codec {
             let (mut line, one) = form.count_line(&bytes);
             let mut held = codec::encode_members(codec, &bytes[..line], usize::MAX)?;
@@ -209,9 +273,17 @@ impl New {
                 row = end_of_line(&bytes, row);
             }
             first = codec::encode_member(codec, &form.says(&bytes, row))?;
-            match form.copied(&bytes, line) {
-                Cow::Owned(rows) => first.extend(codec::encode_members(codec, &rows, size)?),
-                Cow::Borrowed(_) => first.extend_from_slice(&rest),
+            let older = match form.count_line(&bytes).1 {
+                true => Vec::new(),
+                false => form.superseded(&bytes[line..]),
+            };
+            // (a store's copy does without those lines; a loose file's has them, as a strict reader needs them, and is written from its end on)
+            if form.strict && !older.is_empty() {
+                let kept = without(&bytes[line..], &older);
+                first.extend(codec::encode_members(codec, &kept, size)?);
+            } else {
+                first.extend_from_slice(&rest);
+                backwards = !older.is_empty();
             }
             held.extend(rest);
             bytes = held;
@@ -222,6 +294,7 @@ impl New {
             list: false,
             first,
             head,
+            backwards,
         })
     }
 
@@ -230,54 +303,53 @@ impl New {
         self.bytes.extend_from_slice(came);
         if self.form.codec.is_some() {
             self.first.extend_from_slice(came);
+            self.backwards |= !came.is_empty();
         }
     }
 
-    /// The first copy of all but the first `at` bytes, for a file that ends at `end`. First what every reader passes over: as far as the new content goes
-    /// past that, to the end of a page, and `spare`. A plain one goes on so behind the last line of a page that the next line has no room in. A last line without
-    /// its end is in it where nothing `came`: else that one can go on, and gives way to itself ([`lay`]). A line that is longer than
-    /// a page, which a kill can cut short, begins with a `#` there: where these are, and what is to go over them once the copy is whole.
-    fn copy(&self, at: usize, end: u64, spare: usize, came: bool) -> io::Result<FirstCopy> {
+    /// The first copy of all but the first `at` bytes, for a file that ends at `end`. First what every reader passes over ([`New::blank`]). A plain one goes on
+    /// so behind the last line of a page that the next line has no room in ([`First::put`]). A last line without its end is in it where nothing `came`: else that
+    /// one can go on, and gives way to itself ([`lay`]).
+    fn copy(&self, at: usize, end: u64, spare: usize, came: bool) -> io::Result<First> {
         let form = self.form;
-        let start = end.max(self.bytes.len() as u64 + 2); // (2: [`Form::tail`])
-        let blank = (start.next_multiple_of(PAGE as u64) - end) as usize + spare;
-        let mut copy = vec![form.blank(); blank];
+        let blank = self.blank(end, spare);
+        let mut copy = First {
+            bytes: vec![form.blank(); blank],
+            blank,
+            marks: Vec::new(),
+            long: false,
+        };
         if let Some(codec) = form.codec {
             // (the old content's last line gets its end first: without one it is none where zero bytes stand behind it)
-            copy.splice(..0, codec::encode_member(codec, b"\n")?);
-            copy.extend_from_slice(&self.first);
-            return Ok((copy, Vec::new()));
+            copy.bytes.splice(..0, codec::encode_member(codec, b"\n")?);
+            copy.blank = copy.bytes.len();
+            copy.bytes.extend_from_slice(&self.first);
+            return Ok(copy);
         }
         let whole = if came {
             form.lines(&self.bytes)
         } else {
             form.whole(&self.bytes)
         };
-        copy.extend_from_slice(&form.says(&self.bytes[..whole], at));
-        let text = form.copied(&self.bytes[..whole], at);
-        copy.reserve(text.len() + text.len() / 16);
-        let (mut at, mut long) = (0, Vec::new());
-        while at < text.len() {
-            let room = PAGE - (copy.len() - blank) % PAGE;
-            let end = match memchr::memrchr(b'\n', &text[at..text.len().min(at + room)]) {
-                Some(i) => at + i + 1,
-                None if room < PAGE => at,
-                None => end_of_line(&text, at),
-            };
-            let from = copy.len();
-            copy.extend_from_slice(&text[at..end]);
-            if end - at > PAGE {
-                long.push((from, std::mem::replace(&mut copy[from], b'#')));
-            }
-            if end > at && copy.last() != Some(&b'\n') {
-                copy.push(b'\n');
-            }
-            let whole = (copy.len() - blank).next_multiple_of(PAGE);
-            copy.resize(blank + whole, b'\n');
-            at = end;
-        }
-        Ok((copy, long))
+        let lines = &self.bytes[at..whole];
+        copy.bytes
+            .extend_from_slice(&form.says(&self.bytes[..whole], at));
+        copy.bytes.reserve(lines.len() + lines.len() / 16);
+        let older = match form.count_line(&self.bytes[..whole]).1 {
+            true => Vec::new(), // (in a file of one column each line is a row)
+            false => form.superseded(lines),
+        };
+        copy.put(lines, &older, !form.strict);
+        Ok(copy)
     }
+
+    /// How much every reader passes over in front of the first copy, for a file that ends at `end`: as far as the new content goes past that, to the end of a
+    /// page, and `spare`.
+    fn blank(&self, end: u64, spare: usize) -> usize {
+        let start = end.max(self.bytes.len() as u64 + 2); // (2: [`Form::tail`])
+        (start.next_multiple_of(PAGE as u64) - end) as usize + spare
+    }
+
 }
 
 /// Have `file`, which the caller holds locked and which holds `old`, hold `new`, and behind it what a program that takes no
@@ -415,11 +487,17 @@ fn twice(
     drop(old);
     let served = parts::served(file); // (asked for here: it takes longer than all that is between the last look and the copy)
     let spare = if served { SPARE } else { PAGE };
-    let (mut copy, mut long) = new.copy(at, now.end, spare, false)?;
+    let mut copy = new.copy(at, now.end, spare, false)?;
     // What goes over the old content can take new room too: a job list on a share asks for that as well.
     let twice = parts::asks_twice(file) || new.list && served;
     let again = if twice { &new.bytes[at..] } else { &[] };
-    room(file, path, now.end, &[&copy, &[form.blank(); PAGE]], again)?;
+    room(
+        file,
+        path,
+        now.end,
+        &[&copy.bytes, &[form.blank(); PAGE]],
+        again,
+    )?;
     meanwhile("tried");
     // Rows that have come by now are in the copy too.
     let mut came = behind(file, now.end)?;
@@ -430,7 +508,7 @@ fn twice(
         now.end += came.len() as u64;
         now.stays = now.end;
         new.add(&came);
-        (copy, long) = new.copy(at, now.end, spare, true)?;
+        copy = new.copy(at, now.end, spare, true)?;
     }
     meanwhile("looked");
     if line < now.end as usize {
@@ -439,23 +517,29 @@ fn twice(
     }
     meanwhile("places");
     came.clear();
-    // (a kill can end that write within a line of more than a page, and a row that a program appends next would be joined to it: line ends go there first)
-    let first = (!long.is_empty()).then(|| vec![b'\n'; copy.len()]);
-    let written = first.as_deref().unwrap_or(&copy);
+    // (a kill can end that write within a line of more than a page, and a row that a program appends next would be joined to it; and a compressed copy that
+    // has to be written from its end on needs its place: blanks go there first)
+    let back = new.backwards;
+    let place = (copy.long || back).then(|| {
+        let mut place = copy.bytes[..copy.blank].to_vec();
+        place.resize(copy.bytes.len(), form.blank());
+        place
+    });
+    let written = place.as_deref().unwrap_or(&copy.bytes);
     let put = append(file, now, form, written, &mut came, served, beside);
     new.add(&came);
     let pieces = put?;
-    if first.is_some() {
-        // (from the end of the blank lines at its front on: rows of another host can stand in those)
-        let skip = copy.iter().position(|b| *b != b'\n').unwrap_or(0);
-        write_pieces(file, &pieces, &copy, skip)?;
+    if place.is_some() {
+        // (from where the copy begins to say something on: rows of another host can stand in front of that)
+        write_pieces(file, &pieces, &copy.bytes, copy.blank, back)?;
     }
-    // (all marks go in one write, as each is a wait for the server on a `sync` mount)
-    if let Some(&(marked, _)) = long.first() {
-        for (at, byte) in long {
-            copy[at] = byte;
+    // (the marks go back from the end on, so that no line of a key is read without the ones behind it; in one write, as each is a wait for the server
+    // on a `sync` mount)
+    if let Some(marked) = copy.marks.iter().map(|mark| mark.0).min() {
+        for (at, was) in &copy.marks {
+            copy.bytes[*at..*at + was.len()].copy_from_slice(was);
         }
-        write_pieces(file, &pieces, &copy, marked)?;
+        write_pieces(file, &pieces, &copy.bytes, marked, true)?;
     }
     drop(copy);
     let open = new.bytes.len() - form.whole(&new.bytes);
@@ -942,13 +1026,28 @@ fn append(
     Ok(pieces)
 }
 
-/// Write `copy` from its byte `from` on over where [`append`] put it.
-fn write_pieces(file: &File, pieces: &[(usize, u64)], copy: &[u8], from: usize) -> io::Result<()> {
-    for (n, &(begins, at)) in pieces.iter().enumerate() {
+/// Write `copy` from its byte `from` on over where [`append`] put it; `back`: its last piece first ([`fill`]).
+fn write_pieces(
+    file: &File,
+    pieces: &[(usize, u64)],
+    copy: &[u8],
+    from: usize,
+    back: bool,
+) -> io::Result<()> {
+    let mut order: Vec<usize> = (0..pieces.len()).collect();
+    if back {
+        order.reverse();
+    }
+    for n in order {
+        let (begins, at) = pieces[n];
         let ends = pieces.get(n + 1).map_or(copy.len(), |next| next.0);
         let first = begins.max(from);
         if first < ends {
-            write_at(file, &copy[first..ends], at + (first - begins) as u64)?;
+            let (text, at) = (&copy[first..ends], at + (first - begins) as u64);
+            match back {
+                true => fill(file, at, text)?,
+                false => write_at(file, text, at)?,
+            }
         }
     }
     Ok(())
@@ -1457,6 +1556,63 @@ pub(crate) mod tests {
                 // (a member that a kill cut short can take the row behind it along)
                 let late = got.get("late").map(|row| row[0].as_str());
                 assert!(late.is_none_or(|late| late == "d1"), "{name}: kill {n}: {late:?}");
+                n += 1;
+            });
+        }
+    }
+
+    /// What a strict reader (TSVZ.py's library read) reads of a loose table of `cells` columns: a row of fewer is nothing to it, a key alone is a deletion.
+    fn strict_reads(codec: Option<crate::name::Codec>, bytes: &[u8], cells: usize) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let text = match codec {
+            None => bytes.to_vec(),
+            Some(codec) => codec::items(codec, bytes)
+                .unwrap()
+                .into_iter()
+                .filter_map(|item| match item {
+                    codec::Item::Data(data) => Some(data.into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .concat(),
+        };
+        let mut rows = BTreeMap::new();
+        for line in text.split(|&b| b == b'\n') {
+            let line = &line[line.iter().take_while(|&&b| b == 0).count()..];
+            let count = line.split(|&b| b == b'\t').count();
+            let key = line.split(|&b| b == b'\t').next().unwrap_or_default();
+            if key.is_empty() || line.starts_with(b"#") {
+                continue;
+            } else if count == 1 {
+                rows.remove(key);
+            } else if count == cells {
+                rows.insert(key.to_vec(), line.to_vec());
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn a_killed_scrub_of_a_table_keeps_the_rows_a_strict_reader_reads() {
+        // A narrower row is no row to a strict reader, so the wider one before it stays; and the first copy has it too, as a comment until it is whole (a plain one),
+        // or written from its end on (a compressed one), as a kill that ends it between the two would else make the older one count.
+        let mut text = "id\ta\tb\n".to_string();
+        text += &(0..600).map(|i| format!("job{i}\tqueued\t{i}\n")).collect::<String>();
+        text += &(0..600).step_by(3).map(|i| format!("job{i}\tdone\n")).collect::<String>();
+        text += &(1..600).step_by(9).map(|i| format!("job{i}\n")).collect::<String>();
+        for name in names("t.tsv") {
+            let codec = crate::name::split_codec(&name).1;
+            let dir = tempfile::tempdir().unwrap();
+            let (p, r) = (dir.path().join(&name), dir.path().join(format!("r{name}")));
+            let begun = held(&name, &text, false);
+            std::fs::write(&p, &begun).unwrap();
+            let (rows, strict) = (read(&p, &p, &begun), strict_reads(codec, &begun, 3));
+            let made = recorded(|| drop(scrub(&p, &Options::default()).unwrap()));
+            assert!(made.len() > 4, "{name}");
+            let mut n = 0;
+            kills(&begun, &made, &mut |state| {
+                assert!(read(&r, &r, &state) == rows, "{name}: kill {n}");
+                let got = strict_reads(codec, &state, 3);
+                assert!(got == strict, "{name}: kill {n}: {} rows of {}", got.len(), strict.len());
                 n += 1;
             });
         }
