@@ -39,14 +39,16 @@ pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
     if reads {
         ctx.records = Some(given(ctx)?);
     }
+    let rewrites = matches!(ctx.args.op.as_str(), "scrub" | "clear"); // (they write the store's own file anew, whatever parts stand beside it)
     let begun = Instant::now();
     let (mut size, mut since, mut told) = (None, begun, false);
     loop {
-        // (what cannot be looked at here fails as it is written to, which says so. The folder is listed for a compressed store, whose newest part can be a numbered
-        // one beside the store's own file, and for a store without that file: a plain one is not listed, which in a folder of 20,000 files would about double a `set`)
+        // (what cannot be looked at here fails as it is written to, which says so. A compressed store's folder is listed for an append, whose newest part can be a
+        // numbered one beside the store's own file, as it is for a store without that file: a plain one is not listed, which in a folder of 20,000 files would about
+        // double a `set`)
         let named = parts::unnumbered(&ctx.store).ok();
         let last = named
-            .filter(|part| part.codec.is_none() && part.path.is_file())
+            .filter(|part| (rewrites || part.codec.is_none()) && part.path.is_file())
             .or_else(|| parts::list(&ctx.store).ok()?.pop());
         let Some((path, codec)) = last.and_then(|part| Some((part.path, part.codec?))) else {
             return Ok(());
@@ -443,17 +445,25 @@ mod tests {
     }
 
     #[test]
-    fn an_append_waits_for_a_block_in_a_numbered_part_beside_the_store_s_own_file() {
-        // The own file was looked at, and the append went into the middle of the block in the newest part.
-        let dir = tempfile::tempdir().unwrap();
+    fn an_append_waits_for_a_block_in_a_numbered_part_and_a_scrub_for_one_in_the_own_file() {
+        // The own file was looked at for an append too, which went into the middle of the block in the newest part.
         let block = codec::encode_member(Codec::Gzip, b"a\t1\n").unwrap();
-        let p = dir.path().join("s.tsvz.gz");
-        std::fs::write(&p, &block).unwrap();
-        std::fs::write(dir.path().join("s.tsvz.1.gz"), &block[..block.len() / 2]).unwrap();
-        let mut ctx = command(&["set", p.to_str().unwrap(), "b", "2"]);
-        let begun = Instant::now();
-        ready(&mut ctx).unwrap();
-        assert!(begun.elapsed() >= inplace::LONGEST);
+        let half = &block[..block.len() / 2];
+        for (op, own, part) in [
+            (&["set", "b", "2"][..], &block[..], half),
+            (&["scrub"], half, &block[..]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz.gz");
+            std::fs::write(&p, own).unwrap();
+            std::fs::write(dir.path().join("s.tsvz.1.gz"), part).unwrap();
+            let mut argv = vec![op[0], p.to_str().unwrap()];
+            argv.extend(&op[1..]);
+            let mut ctx = command(&argv);
+            let begun = Instant::now();
+            ready(&mut ctx).unwrap();
+            assert!(begun.elapsed() >= inplace::LONGEST, "{argv:?}");
+        }
     }
 
     #[test]
