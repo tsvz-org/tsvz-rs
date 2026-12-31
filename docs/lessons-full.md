@@ -995,15 +995,19 @@ entries go last, in the same commit as the change:
 - Lesson: what a copy cannot hold must give way to itself: write the page it lies in first and whole.
 
 ## 2026-12-31 The first copy of a rewrite is written once, from the front on
-- Changed: a rewrite in place appends the new content behind the old one with one write, of each key its last line alone, and each page of it holds whole lines. It wrote empty lines there first, as a place, then the
-  content over them from its last page on. The half line of a program that is still writing is held in memory until the file is cut, where the file held it behind `##`. The first line of a compressed loose file is no longer
-  written on its own before the rest, and a program that writes at places of its own (`cp` over the file) is no longer looked for: that look changed nothing in any run.
+- Changed: a rewrite in place appends the new content behind the old one with one write, and each page of it holds whole lines. It wrote empty lines there first, as a place, then the
+  content over them from its last page on. The half line of a program that is still writing is held in memory until the file is cut, where the file held it behind `##`.
 - Why we had to change: three readings in a row found faults in the place and in what stood around it (a row that came just before it, another host's row, the rules said on each page), and each mend added a state to look after.
 - Original design was wrong because: it took a write that a kill can cut for a write that must not be cut, and so needed a place that says nothing under it. A write whose every beginning is right needs none.
 - What it costs: a row that comes in the instant between the last look and that write is not in the copy: a kill just then leaves its key as before.
 - Found as it was read again: a beginning has to be right for what others put behind it too. A kill within a row longer than a page left the file without a line end, and the next row of a `>>` was joined to it. Where such a row is,
   line ends are written there first and the copy over them, so that what a kill leaves of it is a comment with a line end behind it.
-- Lesson: before you guard a step against being cut, order what it writes so that each beginning of it is right by itself, and with what others put behind it.
+- What the first form left out, as it was read again: line 1 of a compressed table was no longer a member of its own (a killed `scrub` then brought deleted keys back for good), the member in front of the copy took the
+  rules off and set them again only later (a kill there lost `#_defaults_#`), a row that a strict reader needs was taken out of the copy for having a later one, and the look for a program that writes at places of its own
+  went, as it changed nothing in any run (the runs were of `cp`; beside `>` it lost two and a half times the rows that 0.2.16 lost).
+- Why the tests could not see it: the check of what a cut leaves let "long rows" and "no long rows" off, no test read as a strict reader reads, and the test of the look went with the look.
+- Lesson: before you guard a step against being cut, order what it writes so that each beginning of it is right by itself, and with what others put behind it. And before you take steps away, write down what each
+  one did and give each thing a test: a label that excuses a check hides what it excuses.
 
 ## 2026-12-31 Who appends waits for a block that is being written, before anything else
 - Changed: a command that appends to a compressed store waits, before it opens or locks the file or asks a server, until the last block there is whole or nothing has come for 1 s. A server does not wait.
