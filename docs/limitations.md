@@ -291,10 +291,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: the next version, 0.2.18: the cut hides each such piece in one place (built and tried on 0.2.17, in as many lines as there are now).
 - Noted: 2026-12-30.
 
-### A killed rewrite of a `.gz` file whose blocks end within a line can leave a piece of a row
+### A killed rewrite of a compressed file whose blocks end within a line can leave a piece of a row
 - Kind: deferred
 - What the operator sees: bgzip, pbzip2 and pzstd end a block anywhere, also within a line. A `scrub` of such a file, or a `delete` or `pop` in one of a single column, that is killed
-  while the new content goes over the old one, or before the file is cut, leaves one row too many: a piece of a row, as a row of its own (in a model of a store of 170 KB at nearly
+  while the new content goes over the old one, or before the file is cut, leaves one row too many: a piece of a row, as a row of its own (run with `.gz` alone: in a model of a store of 170 KB at nearly
   every place of a kill from there on). No row is missing, and the next `scrub` keeps the piece. 0.2.16 does the same. A file whose blocks hold whole lines, as `tsvz`, `gzip -c rows >>` and TSVZ.py
   write them, is not concerned.
 - The way out: after such a kill delete the piece by hand. Or have `tsvz` write such a file anew first, by a `scrub` that is not killed: from then on its blocks hold whole lines.
