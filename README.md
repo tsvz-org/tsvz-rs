@@ -154,9 +154,11 @@ commands while workers take jobs from it. The store format, handler protocol and
 
 - A `set`, `append`, `delete`, `setdefault`, `pop`, `popitem`, `scrub` or `clear` in a compressed store can wait: as long as somebody goes on writing blocks into
   it (it says so once after 5 s; killed meanwhile, it has written nothing), and 1 s behind a block that a killed program has just left. In a list of one column a
-  `pop`, `popitem` or `delete` does not.
-- On Linux, on a local disk, a last job without its line end is not a job for the 30 ms after it was written: a `popitem` right behind `printf 'a\nb' > jobs.tsv` gives `a`, not `b`, and
-  one for the only job of a list, or a `pop` of that last job, waits for the 30 ms to pass. A `pop` or `popitem` that is killed within these 30 ms can, seldom, lose that last job.
+  `pop`, `popitem` or `delete` does not. A command within 2 s of a large block also reads that block (4.6 s for 250 MB of text in `.bz2`).
+  A `set`, `append`, `delete`, `setdefault`, `pop` or `popitem` in a compressed store now lists its folder: some 2 ms more for each in a folder of 20,000 files.
+- On Linux, on a local disk, a last job without its line end is not a job for the 30 ms after the list was last written, by a `pop` or `popitem` too: a `popitem` right behind
+  `printf 'a\nb' > jobs.tsv` gives `a`, not `b`, a loop of them without a pause gives `b` last, and a job that `>>` adds meanwhile is joined to it. A `popitem` for the only job of a
+  list, or a `pop` of that last job, waits for the 30 ms to pass. A `pop` or `popitem` that is killed within these 30 ms can, seldom, lose that last job.
 - A `tsvz serve` that runs as a container's own `nobody` (user 65534), where the container has numbers for only some users, serves that user alone: others read and
   write the files themselves, with a message.
 
@@ -169,8 +171,8 @@ commands while workers take jobs from it. The store format, handler protocol and
   ([what is left](docs/limitations.md)): give your rows to `tsvz append` too (`... | tsvz append STORE -`).
 - **On Linux, on a local disk, a job that is written with two commands is hardly ever taken half any more** (`printf 'job ' >> jobs.tsv; date >> jobs.tsv`, where the shell starts a program
   between the two): of a list that the workers empty as fast as it is filled, one worker lost none of 1,005 such jobs and four 6 of 993 (0.2.16: 144 of 1,005 and 410 of 995, each given as
-  two). A last line without its end is a job once the list has been still for 30 ms; where another program has the list open, or in another user's list, where nothing tells that, it is left
-  while there is another job to take.
+  two); with 4 ms between the jobs none of 1,500 with one worker or four (0.2.16: 6 and 32). A last line without its end is a job once the list has been still for 30 ms; where
+  another program has the list open, or in another user's list, where nothing tells that, it is left while there is another job to take.
 - On a compressed list of many small blocks (one `gzip -c >>` for each job) a `popitem`, `pop` or `delete` takes no more processor time than with 0.2.15 again
   (0.2.16: about 40% more); and from a plain list whose last line has no end (`printf "\nJOB" >>`), while another program holds it open, a `popitem` takes 20 to
   40% less than with 0.2.16.

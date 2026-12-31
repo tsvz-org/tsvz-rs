@@ -214,7 +214,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   proposed, not approved yet). **On NFSv4.1 with CentOS 7 as the client several workers on one list can hang for minutes,** or end with `Bad file descriptor` or `Input/output error`
   (0.2.15 too): its kernel then fails to give back what the server had left to it (`nfs4_handle_delegation_recall_error` in its log). The way out: mount it as
   NFSv3 (none hung in five runs). `sysctl fs.leases-enable=0` on the server, before the share is mounted, ended it too (one run), but it takes the leases from every program of
-  that host: `tsvz` on its own disks then cuts a file as on a share (proposed, not approved yet). In the instant of the cut (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
+  that host: `tsvz` on its own disks then cuts a file as on a share; what a killed program left at the end stays there, and a last job without a line end is left while there is
+  another (proposed, not approved yet). In the instant of the cut (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
   a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. (This sentence too is
   proposed, not approved yet.)
 
@@ -331,6 +332,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   a line, and that line reads as another job. A job is lost, or one that nobody wrote is given, at many of the pops made while it writes. 0.2.15 and TSVZ.py 5.36 do it too.
 - The way out: write the list with `>>`, or under another name and `mv` it there.
 - Why: a program without `O_APPEND` writes at a place of its own, which a rewrite of the file does not move.
+- Revisit when: somebody loses a job so.
+
+### A `pop` or `popitem` makes a list's last job without a line end young again
+- Kind: known limitation (proposed, not approved yet)
+- What the operator sees: on Linux, on a local disk, such a job is left for 30 ms after the list was last written, and the rewrite of a `pop` or `popitem` is a write too. A loop of `popitem`s
+  without a pause takes it last (of `printf 'a\nb\nc' > jobs.tsv`: b, a, c; 0.2.16: c, b, a), a job that `>>` adds meanwhile is joined to it (`cd`), and a killed command of that loop can lose it.
+- The way out: end each line (`printf 'job\n'`, `echo`).
+- Why: the time of the file is all that says when its program last wrote. To tell a rewrite of its own apart, `tsvz` would have to keep state beside the list.
 - Revisit when: somebody loses a job so.
 
 ### Rows that `cp` or `>` writes into a file during its rewrite can be lost
