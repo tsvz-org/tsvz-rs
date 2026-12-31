@@ -20,8 +20,8 @@ fn writer(ctx: &Ctx) -> Result<Writer, Error> {
         .delimiter(ctx.args.delimiter))
 }
 
-/// Before anything of a command that appends is opened, locked or asked of a handler: read what a `set`, `append` or `delete` is given, and wait for a block that
-/// another program is just writing to the end of a compressed store (`gzip -c rows >> store`, in pieces), which an append between two of them would break, and all
+/// Before anything of a command that appends, or rewrites the store, is opened, locked or asked of a handler: read what a `set`, `append` or `delete` is given, and wait for a block that
+/// another program is just writing to the end of a compressed store (`gzip -c rows >> store`, in pieces), which an append or a rewrite between two of them would break, and all
 /// its rows with it. A Ctrl-C or a kill meanwhile leaves everything as it was, and a file that is put in this one's place is the one written to. (A handler never
 /// waits: it holds rows that it has taken, and others wait for it.)
 ///
@@ -33,7 +33,7 @@ pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
         "set" | "append" => (true, false),
         "delete" => (true, true),
         "pop" | "popitem" => (false, true),
-        "setdefault" => (false, false),
+        "setdefault" | "scrub" | "clear" => (false, false),
         _ => return Ok(()),
     };
     if reads {
@@ -463,6 +463,29 @@ mod tests {
             ready(&mut ctx).unwrap();
             crate::write::another_program(|_| ());
             assert_eq!(std::fs::read(&p).unwrap(), [&whole[..], &next].concat(), "{n}");
+        }
+    }
+    #[test]
+    fn a_scrub_and_a_clear_wait_for_a_block_that_is_being_written() {
+        // One between two pieces of a block lost the rest of the block's rows.
+        let block = |rows: &str| codec::encode_member(Codec::Gzip, rows.as_bytes()).unwrap();
+        let (whole, next) = (block("a\t1\n"), block(&"k\tv\n".repeat(9)));
+        for op in ["scrub", "clear"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz.gz");
+            std::fs::write(&p, [&whole[..], &next[..9]].concat()).unwrap();
+            let (file, mut rest) = (p.clone(), Some(next[9..].to_vec()));
+            crate::write::another_program(move |at| {
+                if at == "decoded" {
+                    if let Some(rest) = rest.take() {
+                        let mut file = File::options().append(true).open(&file).unwrap();
+                        std::io::Write::write_all(&mut file, &rest).unwrap();
+                    }
+                }
+            });
+            ready(&mut command(&[op, p.to_str().unwrap()])).unwrap();
+            crate::write::another_program(|_| ());
+            assert_eq!(std::fs::read(&p).unwrap(), [&whole[..], &next].concat(), "{op}");
         }
     }
 }
