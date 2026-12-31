@@ -192,6 +192,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   `scrub` exits 0, and the file stays longer, by about its own length, and once more with each `scrub` that is not cut either. What
   is left are lines that begin with `#_rewriting_#`, which every reader passes over. A compressed store has nothing that every reader
   passes over: it is cut all the same, and a row can be lost. Beside such a program others can wait up to 1 s longer for the lock.
+  A plain job list gets longer so too, by about the list and 12 KB with each `popitem first`, `pop` or `delete` that is not cut (on a network share most of them beside a program that
+  adds a job every 14 ms; in a model of one 300 jobs took 540 KB after 20 such calls, 0.2.15 15 MB, as it doubled the file), and is as short as its jobs again with the first that is. A `popitem` that is not cut leaves empty lines in the
+  place of its job, which go with a `scrub` alone.
 
   A `pop`, `popitem` or `delete` in a list of one column is cut so too, and leaves what comes meanwhile, whole or not, behind what it writes (0.2.16): a block of `gzip -c >>` that comes
   in several pieces loses its jobs only where one of them comes in the instant of the cut. Beside a shell that adds jobs with `>>`
