@@ -3578,7 +3578,11 @@ mod tests {
         // A program that writes with `>` goes on where it was: past what earlier cuts took off the file, and so anywhere in the first copy, not only in what stands
         // blank in front of it.
         use std::os::unix::fs::FileExt;
-        let text = |v: &str| (0..3000).map(|i| format!("k{i}\t{v}\n")).collect::<String>();
+        let text = |v: &str| {
+            (0..3000)
+                .map(|i| format!("k{i}\t{v}\n"))
+                .collect::<String>()
+        };
         let old = text("old") + &text("new");
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz");
@@ -3798,7 +3802,13 @@ mod tests {
             Some((5, 7))
         );
         fs::write(&p, "jo").unwrap();
-        let mut keys = |end| Ok(if end > 0 { vec!["jo".to_string()] } else { Vec::new() });
+        let mut keys = |end| {
+            Ok(if end > 0 {
+                vec!["jo".to_string()]
+            } else {
+                Vec::new()
+            })
+        };
         take_out(&p, &opts(), &mut false, &mut keys, &|_| ()).unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "");
         lock::NO_LEASES.set(false);

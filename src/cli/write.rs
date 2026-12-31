@@ -422,8 +422,10 @@ mod tests {
         // It takes a third longer in a folder of many files, for each command.
         let dir = tempfile::tempdir().unwrap();
         let block = codec::encode_member(Codec::Gzip, b"a\t1\n").unwrap();
-        for (store, part, listed) in [("s.tsvz.gz", "s.tsvz.gz", 0), ("t.tsvz.gz", "t.tsvz.1.gz", 1)]
-        {
+        for (store, part, listed) in [
+            ("s.tsvz.gz", "s.tsvz.gz", 0),
+            ("t.tsvz.gz", "t.tsvz.1.gz", 1),
+        ] {
             std::fs::write(dir.path().join(part), &block).unwrap();
             let store = dir.path().join(store);
             let mut ctx = command(&["set", store.to_str().unwrap(), "b", "2"]);
@@ -438,7 +440,11 @@ mod tests {
         // A look at a large block takes seconds, in which its program goes on: that is no pause of it. And a block that begins during such a look is one to wait for too.
         let block = |rows: &str| codec::encode_member(Codec::Gzip, rows.as_bytes()).unwrap();
         let (whole, next) = (block("a\t1\n"), block(&"k\tv\n".repeat(9)));
-        let pieces = |from: &[u8]| -> Vec<Vec<u8>> { from.chunks(from.len().div_ceil(3)).map(<[u8]>::to_vec).collect() };
+        let pieces = |from: &[u8]| -> Vec<Vec<u8>> {
+            from.chunks(from.len().div_ceil(3))
+                .map(<[u8]>::to_vec)
+                .collect()
+        };
         // (what is there at the first look; what comes during each look from then on; how long the first one takes)
         for (n, (there, mut comes, slow)) in [
             (
@@ -447,7 +453,10 @@ mod tests {
                 std::time::Duration::from_millis(1100),
             ),
             (whole.clone(), pieces(&next), std::time::Duration::ZERO),
-        ].into_iter().enumerate() {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join("s.tsvz.gz");
             std::fs::write(&p, &there).unwrap();
@@ -462,7 +471,11 @@ mod tests {
             let mut ctx = command(&["set", p.to_str().unwrap(), "b", "2"]);
             ready(&mut ctx).unwrap();
             crate::write::another_program(|_| ());
-            assert_eq!(std::fs::read(&p).unwrap(), [&whole[..], &next].concat(), "{n}");
+            assert_eq!(
+                std::fs::read(&p).unwrap(),
+                [&whole[..], &next].concat(),
+                "{n}"
+            );
         }
     }
     #[test]
@@ -485,7 +498,11 @@ mod tests {
             });
             ready(&mut command(&[op, p.to_str().unwrap()])).unwrap();
             crate::write::another_program(|_| ());
-            assert_eq!(std::fs::read(&p).unwrap(), [&whole[..], &next].concat(), "{op}");
+            assert_eq!(
+                std::fs::read(&p).unwrap(),
+                [&whole[..], &next].concat(),
+                "{op}"
+            );
         }
     }
 }

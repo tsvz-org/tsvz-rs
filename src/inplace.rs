@@ -512,7 +512,16 @@ impl Ends {
         let end = std::mem::replace(&mut self.end, self.stays);
         let whole = there
             && (end == self.stays
-                || cut(file, form, self.stays, Vec::new(), end, Beside::Nobody, None).is_ok());
+                || cut(
+                    file,
+                    form,
+                    self.stays,
+                    Vec::new(),
+                    end,
+                    Beside::Nobody,
+                    None,
+                )
+                .is_ok());
         // (a line that another program is within goes where it was, for that to go on with it)
         let half = self.half.take();
         whole && half.is_none_or(|(at, line)| write_at(file, &line, at).is_ok())
@@ -626,7 +635,9 @@ struct Look {
 
 impl Look {
     fn of(front: u64, copy: &[u8]) -> Look {
-        let pages = copy.chunks(PAGE).map(|page| (page.len(), crc32fast::hash(page)));
+        let pages = copy
+            .chunks(PAGE)
+            .map(|page| (page.len(), crc32fast::hash(page)));
         Look {
             front,
             pages: pages.collect(),
@@ -1642,10 +1653,23 @@ pub(crate) mod tests {
             kills(&begun, &made, &mut |state| {
                 let got = read(&r, &r, &state);
                 assert!(!got.contains_key("key100"), "{name}: kill {n}");
-                if let Some(codec) = crate::name::split_codec(&name).1.filter(|_| name.starts_with('t')) {
+                if let Some(codec) = crate::name::split_codec(&name)
+                    .1
+                    .filter(|_| name.starts_with('t'))
+                {
                     let text = codec::items(codec, &state).unwrap();
-                    let text: Vec<u8> = text.iter().filter_map(|item| match item { codec::Item::Data(data) => Some(&data[..]), _ => None }).collect::<Vec<_>>().concat();
-                    let headers = text.split_inclusive(|&b| b == b'\n').filter(|line| *line == b"id\ta\tb\n").count();
+                    let text: Vec<u8> = text
+                        .iter()
+                        .filter_map(|item| match item {
+                            codec::Item::Data(data) => Some(&data[..]),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .concat();
+                    let headers = text
+                        .split_inclusive(|&b| b == b'\n')
+                        .filter(|line| *line == b"id\ta\tb\n")
+                        .count();
                     assert_eq!(headers, 1, "{name}: kill {n}");
                 }
                 n += 1;
@@ -1670,14 +1694,21 @@ pub(crate) mod tests {
                 let got = read(&r, &r, &[&state[..], &late].concat());
                 // (a member that a kill cut short can take the row behind it along)
                 let late = got.get("late").map(|row| row[0].as_str());
-                assert!(late.is_none_or(|late| late == "d1"), "{name}: kill {n}: {late:?}");
+                assert!(
+                    late.is_none_or(|late| late == "d1"),
+                    "{name}: kill {n}: {late:?}"
+                );
                 n += 1;
             });
         }
     }
 
     /// What a strict reader (TSVZ.py's library read) reads of a loose table of `cells` columns: a row of fewer is nothing to it, a key alone is a deletion.
-    fn strict_reads(codec: Option<crate::name::Codec>, bytes: &[u8], cells: usize) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    fn strict_reads(
+        codec: Option<crate::name::Codec>,
+        bytes: &[u8],
+        cells: usize,
+    ) -> BTreeMap<Vec<u8>, Vec<u8>> {
         let text = match codec {
             None => bytes.to_vec(),
             Some(codec) => codec::items(codec, bytes)
@@ -1711,9 +1742,17 @@ pub(crate) mod tests {
         // A narrower row is no row to a strict reader, so the wider one before it stays; and the first copy has it too, as a comment until it is whole (a plain one),
         // or written from its end on (a compressed one), as a kill that ends it between the two would else make the older one count.
         let mut text = "id\ta\tb\n".to_string();
-        text += &(0..600).map(|i| format!("job{i}\tqueued\t{i}\n")).collect::<String>();
-        text += &(0..600).step_by(3).map(|i| format!("job{i}\tdone\n")).collect::<String>();
-        text += &(1..600).step_by(9).map(|i| format!("job{i}\n")).collect::<String>();
+        text += &(0..600)
+            .map(|i| format!("job{i}\tqueued\t{i}\n"))
+            .collect::<String>();
+        text += &(0..600)
+            .step_by(3)
+            .map(|i| format!("job{i}\tdone\n"))
+            .collect::<String>();
+        text += &(1..600)
+            .step_by(9)
+            .map(|i| format!("job{i}\n"))
+            .collect::<String>();
         for name in names("t.tsv") {
             let codec = crate::name::split_codec(&name).1;
             let dir = tempfile::tempdir().unwrap();
@@ -1727,7 +1766,12 @@ pub(crate) mod tests {
             kills(&begun, &made, &mut |state| {
                 assert!(read(&r, &r, &state) == rows, "{name}: kill {n}");
                 let got = strict_reads(codec, &state, 3);
-                assert!(got == strict, "{name}: kill {n}: {} rows of {}", got.len(), strict.len());
+                assert!(
+                    got == strict,
+                    "{name}: kill {n}: {} rows of {}",
+                    got.len(),
+                    strict.len()
+                );
                 n += 1;
             });
         }
@@ -1739,7 +1783,10 @@ pub(crate) mod tests {
         // 0.3 s for a million rows, and what came meanwhile read as old, after a kill for good.)
         let rows: String = (0..900).map(|i| format!("k{i}\tv{i}\n")).collect();
         let text = rows.clone() + &rows.replace("\tv", "\tw");
-        let came = format!("new\t1\nk3\tagain\nk5\nk7\t{}\nk3\tlast\n", "x".repeat(2 * PAGE));
+        let came = format!(
+            "new\t1\nk3\tagain\nk5\nk7\t{}\nk3\tlast\n",
+            "x".repeat(2 * PAGE)
+        );
         for (name, made_anew) in [("s.tsvz", 1), ("s.tsv", 1)] {
             let dir = tempfile::tempdir().unwrap();
             let (p, r) = (dir.path().join(name), dir.path().join(format!("r{name}")));
@@ -2843,7 +2890,8 @@ pub(crate) mod tests {
             let p = dir.path().join("s.tsvz");
             std::fs::write(&p, "a\t1\n".to_string() + &"\n".repeat(96)).unwrap();
             let form = strict("s.tsvz", "").form;
-            let made = recorded(|| cut(&opened(&p), form, 4, Vec::new(), 100, beside, None).unwrap());
+            let made =
+                recorded(|| cut(&opened(&p), form, 4, Vec::new(), 100, beside, None).unwrap());
             let first = Made::Wrote(0, b"a".to_vec());
             assert_eq!(made.contains(&first), writes, "{on_nfs}");
             assert_eq!(std::fs::read(&p).unwrap(), b"a\t1\n");
