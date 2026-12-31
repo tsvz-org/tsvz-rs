@@ -7,6 +7,7 @@
 //! 3.15), a classic POSIX lock, behind an in-process gate: the process loses that one when it
 //! closes any descriptor of the file (docs/limitations.md). Readers take no lock.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
@@ -21,6 +22,43 @@ pub struct Guard<'f> {
     /// The file (device and inode) of a classic POSIX lock, in the in-process gate; None for
     /// the open file description's own lock.
     classic: Option<(u64, u64)>,
+    /// (dropped last, once the lock is let go of)
+    _quiet: Quiet,
+}
+
+thread_local! {
+    /// How many [`Quiet`] there are in this thread, and what it is to say once there is none.
+    static QUIET: Cell<usize> = const { Cell::new(0) };
+    static LATER: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// While one is there [`say`] waits.
+pub(crate) struct Quiet;
+
+impl Quiet {
+    pub(crate) fn new() -> Quiet {
+        QUIET.set(QUIET.get() + 1);
+        Quiet
+    }
+}
+
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        QUIET.set(QUIET.get().saturating_sub(1));
+        if QUIET.get() == 0 {
+            LATER.take().into_iter().for_each(|say| say());
+        }
+    }
+}
+
+/// `say` something on standard error, once this thread holds no lock and no signal back: where nobody reads that the write can stand still, and others would
+/// wait for the lock as long.
+#[cfg(feature = "cli")]
+pub(crate) fn say(say: impl FnOnce() + 'static) {
+    match QUIET.get() {
+        0 => say(),
+        _ => LATER.with_borrow_mut(|later| later.push(Box::new(say))),
+    }
 }
 
 impl<'f> Guard<'f> {
@@ -64,6 +102,7 @@ pub fn lock(file: &File) -> io::Result<Guard<'_>> {
         Ok(true) => Ok(Guard {
             file,
             classic: None,
+            _quiet: Quiet::new(),
         }),
         Ok(false) => told_of_a_wait(|| lock_classic(file)),
         Err(e) => Err(e),
@@ -200,6 +239,7 @@ pub(crate) fn lock_classic(file: &File) -> io::Result<Guard<'_>> {
     let guard = Guard {
         file,
         classic: Some(id),
+        _quiet: Quiet::new(),
     };
     // Dropped on failure: the gate is opened again.
     fcntl(

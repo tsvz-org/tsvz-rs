@@ -426,6 +426,7 @@ fn ending(before: &libc::sigset_t) -> bool {
 /// is rewritten is as long as its content by then, its rows in their order. (A handler has them blocked all the time.) A
 /// thread that is started in it never takes one.
 pub(crate) fn uninterrupted<T>(act: impl FnOnce(&libc::sigset_t) -> T) -> T {
+    let _quiet = lock::Quiet::new(); // (what stands still as it is said has to end by a Ctrl-C)
     // SAFETY: the sets are initialized by sigemptyset and pthread_sigmask before use, and the mask is this
     // thread's own.
     let before = unsafe {

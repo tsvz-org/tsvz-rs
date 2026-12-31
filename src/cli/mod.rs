@@ -173,7 +173,8 @@ impl Ctx {
         let quiet = args.quiet;
         let warn: WarnFn = Arc::new(move |w: &Warning| {
             if !quiet {
-                diag!("tsvz: {}: {}", w.part.display(), w.message);
+                let said = format!("tsvz: {}: {}", w.part.display(), w.message);
+                lock::say(move || diag!("{said}"));
             }
         });
         if let Some(d) = args.delimiter {

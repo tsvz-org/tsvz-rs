@@ -3442,6 +3442,51 @@ fn a_command_that_waited_and_has_nobody_to_say_so_to_still_writes() {
     assert_eq!(fs::read_to_string(&s).unwrap(), "a\t1\nb\t2\n");
 }
 
+/// What a read under the lock warns of is said once the lock is gone: on a standard error that nobody reads that can stand still, and others waited as long.
+#[test]
+fn a_command_that_cannot_say_its_warnings_keeps_no_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("jobs.tsv");
+    // (a `delete` from a list of one column reads it under its lock, and warns of each line that is not UTF-8)
+    let odd: Vec<u8> = (0..50)
+        .flat_map(|i| [&b"x\xff"[..], format!("{i}\n").as_bytes()].concat())
+        .collect();
+    fs::write(&list, [b"job0\n", &odd[..]].concat()).unwrap();
+    let (_unread, to) = full_pipe();
+    let command = |args: &[&str]| {
+        let mut command = tsvz();
+        command.current_dir(dir.path()).args(args);
+        command
+    };
+    let mut first = command(&["delete", "jobs.tsv", "job0"])
+        .stderr(to)
+        .spawn()
+        .unwrap();
+    let begun = Instant::now();
+    while fs::read(&list).unwrap().starts_with(b"job0") && begun.elapsed() < Duration::from_secs(60)
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !fs::read(&list).unwrap().starts_with(b"job0"),
+        "the job is still there"
+    );
+    let mut second = command(&["append", "jobs.tsv", "job1"]).spawn().unwrap();
+    let went_on = ends_within(&mut second, Duration::from_secs(60));
+    // (it stands still at its own pipe alone, and all of its warnings are to come)
+    assert!(first.try_wait().unwrap().is_none());
+    first.kill().unwrap();
+    first.wait().unwrap();
+    assert!(went_on);
+    let said = text(
+        &command(&["delete", "jobs.tsv", "job1"])
+            .output()
+            .unwrap()
+            .stderr,
+    );
+    assert_eq!(said.lines().count(), 50, "{said}");
+}
+
 /// What a `popitem` that a signal ends says of its job, on a standard error that nobody reads, keeps no lock: other workers go on.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
