@@ -57,6 +57,7 @@ pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
         };
         let age = now.modified().ok().and_then(|at| at.elapsed().ok());
         let mut rests = age.is_some_and(|age| age >= 2 * inplace::LONGEST);
+        let mut again = false;
         if !rests && size != Some(now.len()) {
             size = Some(now.len());
             let cells = || first_count(&file, now.len(), Some(codec), ctx.format.delimiter, false);
@@ -64,8 +65,10 @@ pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
                 let end = codec::ends_within_line(codec, &file, now.len());
                 crate::write::meanwhile("decoded");
                 // (a whole member counts only if nothing has come since: another block can have begun while a large one was looked at)
-                !matches!(end, Ok(None))
-                    && file.metadata().is_ok_and(|after| after.len() == now.len())
+                let whole = !matches!(end, Ok(None));
+                let same = file.metadata().is_ok_and(|after| after.len() == now.len());
+                again = whole && !same;
+                whole && same
             };
             since = Instant::now(); // (from here on: the look at a large member takes longer than the second)
         }
@@ -84,7 +87,9 @@ pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
                 ),
             });
         }
-        std::thread::sleep(HOLD_STILL);
+        if !again {
+            std::thread::sleep(HOLD_STILL); // (else it is looked at anew at once: beside many who write whole blocks each look would take that long)
+        }
     }
 }
 
@@ -478,6 +483,33 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn an_append_beside_many_that_write_whole_blocks_looks_again_at_once() {
+        // Each block that came during a look cost it 10 ms: eight commands at once took twice as long.
+        let block = codec::encode_member(Codec::Gzip, b"a\t1\n").unwrap();
+        let took = || {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz.gz");
+            std::fs::write(&p, &block).unwrap();
+            let (file, more, mut left) = (p.clone(), block.clone(), 50);
+            crate::write::another_program(move |at| {
+                if at == "decoded" && left > 0 {
+                    left -= 1;
+                    let mut file = File::options().append(true).open(&file).unwrap();
+                    std::io::Write::write_all(&mut file, &more).unwrap();
+                }
+            });
+            let mut ctx = command(&["set", p.to_str().unwrap(), "b", "2"]);
+            let begun = Instant::now();
+            ready(&mut ctx).unwrap();
+            crate::write::another_program(|_| ());
+            begun.elapsed()
+        };
+        // (once in ten: a busy machine can hold this process up)
+        assert!((0..10).any(|_| took() < 25 * HOLD_STILL));
+    }
+
     #[test]
     fn a_scrub_and_a_clear_wait_for_a_block_that_is_being_written() {
         // One between two pieces of a block lost the rest of the block's rows.
