@@ -2121,8 +2121,10 @@ fn list_end(file: &File, codec: Option<Codec>, again: bool) -> io::Result<Option
         };
         // Somebody has it open: only where there is nothing to take in front of that line, or it reads as what is taken, it is a job as it stands (what comes next
         // shows whether it goes on: inplace::goes_on).
-        let left = again
-            || match inplace::alone_or_not(file) {
+        let left = if again {
+            true
+        } else {
+            match inplace::alone_or_not(file) {
                 Some(None) => true,
                 None => parts::local(file),
                 // Nobody has it: it is a job once the file has been still for a moment, as a program can write one in two commands (`printf job >> list;
@@ -2140,7 +2142,8 @@ fn list_end(file: &File, codec: Option<Codec>, again: bool) -> io::Result<Option
                         Some(_) => true,
                     }
                 }
-            };
+            }
+        };
         return Ok(Some((if left { open } else { size }, size)));
     }
 }
