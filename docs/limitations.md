@@ -257,14 +257,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   knows an even stream and cuts right behind a row there". The cut built anew, its other figures, the file left longer and what another host appends: the main
   session's calls of 2026-12-28 and 2026-12-29, not the user's words.
 
-### One long pause can make a `scrub` wait 1 s and leave the file longer
-- Kind: deferred
-- What the operator sees: beside a program that keeps the file open, pauses once and then appends without a break, a `scrub` can hold the lock for up to 1 s and leave the file longer (4 of 40); no row of a plain store is lost by it.
-- The way out: `tsvz append`, or `scrub` while that program is still.
-- Why: the longest pause seen sets how long the cut waits, and what comes after it may never pause that long again.
-- Revisit when: the next version.
-- Noted: 2026-12-29.
-
 ### A `scrub` or `clear` of a compressed file can lose a block that a program is just writing
 - Kind: deferred
 - What the operator sees: `gzip -c big >> s.tsvz.gz` writes a larger block in pieces, and a `scrub` or `clear` that comes between two of them takes the piece that is there for
@@ -273,16 +265,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - The way out: `... | tsvz append s.tsvz.gz -`, or stop the writer for the scrub.
 - Why: a member that is not all there looks like one that a killed program left. Whether somebody still has the file open tells them apart, but only on a disk of the machine's own.
 - Revisit when: the next version, which is to read a compressed file as far as it is whole, as a `pop` from a list does.
-- Noted: 2026-12-30.
-
-### Beside a program that appends in blocks a read can miss a row, or see one that nobody wrote, while a `scrub` cuts the file
-- Kind: deferred
-- What the operator sees: where a block that comes as a `scrub` or `clear` cuts the file ends within a line, the piece that is there of that line reads as a row, or as the deletion of a
-  key (`k1`, the beginning of `k12`), until the file is cut, some milliseconds: a `get` just then can exit 3 for a key that is there, and a kill just then leaves it so. Once the `scrub`
-  has ended every row is as it was written. 0.2.15 does the same, and could leave such a line for good.
-- The way out: write whole lines (`stdbuf -oL`, `tsvz append -`), or stop the writer for the scrub.
-- Why: a half line that stands there before the new content is written is hidden until the cut (`##`); one that comes while the file is cut is moved up with a line end behind it.
-- Revisit when: the next version: the cut hides each such piece in one place.
 - Noted: 2026-12-30.
 
 ### What a killed program left at the end of a file can stay there
@@ -299,6 +281,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation (proposed, not approved yet)
 - What the operator sees: a program that writes a list with `>` (`find ... > jobs.tsv &`) goes on where it was as each `pop`, `popitem` or `delete` rewrites the file: zero bytes stand within
   a line, and that line reads as another job. A job is lost, or one that nobody wrote is given, at many of the pops made while it writes. 0.2.15 and TSVZ.py 5.36 do it too.
+  So can rows be that a `cp` or `>` writes into any file in the milliseconds of its rewrite (1 to 3 of 40 copies made over a store beside a `scrub`, as in 0.2.15; proposed, not approved yet).
 - The way out: write the list with `>>`, or under another name and `mv` it there.
 - Why: a program without `O_APPEND` writes at a place of its own, which a rewrite of the file does not move.
 - Revisit when: somebody loses a job so.
@@ -321,8 +304,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   the file and not yet printed: a moment on a local disk, some 1 s on a network mount beside a program that appends (0.2.16: 187 of 200 kills on NFSv3; proposed, not approved yet). In rare shapes a kill
   or a power cut can leave a row too many (a `.tsv.gz` job list whose last line has no end: `job1job1`), a
   deleted row again, an older value or a changed cell, and a power cut in a compressed part can lose a row. TSVZ.py since 5.31 does the same.
-  And where more than 4 KiB of rows come from a program that takes no lock (`>>`) in the moment before the new content is first written, some 0.1 ms, a key that they
-  set reads as before until the rewrite is done, and for good after a kill. A kill on a share can also leave zero bytes in a plain store (3 of 85 kills): reads
+  And where a row comes from a program that takes no lock (`>>`) in the very instant before the new content is first written, its key reads as before until
+  the rewrite is done, and for good after a kill. A kill on a share can also leave zero bytes in a plain store (3 of 85 kills): reads
   warn of them until the next `scrub`; under `#_on_corruption_# stop` they end there, and a row written then is not shown and that `scrub` drops it: `scrub`
   before writing again. On a share that is mounted `sync` see the next entry too.
 - The way out: `scrub` again, and look at the rows that were written around that time. Add jobs with `tsvz append`.
@@ -345,17 +328,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: somebody finds such a line.
 - Approved: 2026-12-29, chief's decision C1789 (not the user's words; the user is told). The user did not ask for it. Undo: "page by page on `sync` mounts too, with
   those seconds under the lock".
-
-### After a killed `scrub` a large store can be slow to read for TSVZ.py until the next one
-- Kind: deferred
-- What the operator sees: a `scrub`, or a `delete` or `pop` in a file of one column, that is killed in the moment before its first copy is there (3 of 180 kills of a `scrub`
-  of 40 MB, drawn evenly over its time) leaves up to as many empty lines in the file as the new content has bytes. No row is wrong or missing, but TSVZ.py takes some
-  1.5 µs for each: a `get` took 26 s of processor time in place of some 3. A program that keeps the store open with TSVZ.py needs memory for them too, 0.9 GB for 8 MB. `tsvz` took 0.4 s
-  for 0.1, and 0.2.14 could leave such a store with rows missing.
-- The way out: `tsvz scrub` once.
-- Why: a kill can cut a line of any other kind in its middle, and it would then take the next row of a program that appends with `>>`.
-- Revisit when: TSVZ.py passes over a run of empty lines at once, planned for 5.35.
-- Noted: 2026-12-28, found by the last reading of 0.2.15.
 
 ### A `scrub` that finds a full NFS share only as it writes can leave the file longer
 - Kind: deferred
@@ -413,7 +385,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   that nobody wrote by hand before the next `pop`, then `scrub`: a `scrub` keeps the line.
 - Why: a client cannot tell which servers write so, and to ask for room twice would refuse what goes through on the others. A made-up line in a job list
   is worse than a refusal: it is a job that a later `pop` hands out and a program runs.
-- Revisit when: somebody loses a job so, or 0.2.16's synced filler ends the made-up lines.
+- Revisit when: somebody loses a job so.
 - Approved: the user, 2026-12-28: "Once on a share": "One text's room is enough on a share, as in 5.34; the damage on a btrfs or ZFS server (a job taken out
   though the command failed, made-up lines) is written down as a known limitation." Not the option that was recommended. That a `delete` or a `pop` of a
   job list asks for room twice: the user, 2026-12-29: "Job lists ask twice (Recommended)": "Only a file of one column (a job list) asks for the room twice: a `pop` or `delete` without that room

@@ -145,6 +145,16 @@ share a store: their file locks exclude each other. Where the specification leav
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
 
+## Upgrading to 0.2.17 from 0.2.16
+
+The store format, handler protocol and documented library API are as before. Restart a running `tsvz serve`.
+
+**What a script would notice:**
+
+- A killed `scrub`, `pop` or `delete` no longer leaves a long run of empty lines, which made TSVZ.py's next read slow, and fewer of such kills leave a row too
+  many or an old one.
+- Beside a program that appends in blocks, no read of a `.tsvz` store sees half of a line as a row while a `scrub` cuts the file.
+
 ## Upgrading to 0.2.16 from 0.2.15
 
 Upgrade if scripts take jobs from a list of one column (`tsvz popitem`, `pop`, `delete`) while others append to it with `>>` or `gzip -c >>`, or `scrub` stores

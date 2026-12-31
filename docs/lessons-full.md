@@ -993,3 +993,12 @@ entries go last, in the same commit as the change:
 - Why we had to change: in the copy, an unfinished line that did not fit took the whole lines before it out of it; and the wait made four workers beside `printf '\njob'` take a third of the jobs, on a Mac one worker too.
 - Original design was wrong because: it copied what can still grow, and no copy can follow that.
 - Lesson: what a copy cannot hold must give way to itself: write the page it lies in first and whole.
+
+## 2026-12-31 The first copy of a rewrite is written once, from the front on
+- Changed: a rewrite in place appends the new content behind the old one with one write, of each key its last line alone, and each page of it holds whole lines. It wrote empty lines there first, as a place, then the
+  content over them from its last page on. The half line of a program that is still writing is held in memory until the file is cut, where the file held it behind `##`. The first line of a compressed loose file is no longer
+  written on its own before the rest, and a program that writes at places of its own (`cp` over the file) is no longer looked for: that look changed nothing in any run.
+- Why we had to change: three readings in a row found faults in the place and in what stood around it (a row that came just before it, another host's row, the rules said on each page), and each mend added a state to look after.
+- Original design was wrong because: it took a write that a kill can cut for a write that must not be cut, and so needed a place that says nothing under it. A write whose every beginning is right needs none.
+- What it costs: a row that comes in the instant between the last look and that write is not in the copy: a kill just then leaves its key as before.
+- Lesson: before you guard a step against being cut, order what it writes so that each beginning of it is right by itself.
