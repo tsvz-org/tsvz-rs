@@ -203,7 +203,12 @@ impl New {
             }
             head = held.len();
             let rest = codec::encode_members(codec, &bytes[line..], size)?;
-            first = codec::encode_member(codec, &form.says(&bytes, 0))?;
+            // (with the rules that stand in front of the first row: a kill can end the copy within its first member, and what is appended then reads under them)
+            let mut row = form.count_line(&bytes).0;
+            while bytes.get(row).is_some_and(|b| b"#\r\n".contains(b)) {
+                row = end_of_line(&bytes, row);
+            }
+            first = codec::encode_member(codec, &form.says(&bytes, row))?;
             match form.copied(&bytes, line) {
                 Cow::Owned(rows) => first.extend(codec::encode_members(codec, &rows, size)?),
                 Cow::Borrowed(_) => first.extend_from_slice(&rest),
@@ -1429,6 +1434,29 @@ pub(crate) mod tests {
                     let headers = text.split_inclusive(|&b| b == b'\n').filter(|line| *line == b"id\ta\tb\n").count();
                     assert_eq!(headers, 1, "{name}: kill {n}");
                 }
+                n += 1;
+            });
+        }
+    }
+
+    #[test]
+    fn a_killed_scrub_of_a_compressed_store_keeps_the_rules() {
+        // The member in front of the first copy takes all rules off and sets them again: a kill that ends the copy there left a store without its defaults.
+        let rows = set_again(900, 900, "", "");
+        let first = "#_defaults_#\td1\td2\n#_fill_empty_with_default_#\ttrue\n";
+        for name in names("s.tsvz").into_iter().filter(|n| *n != "s.tsvz") {
+            let dir = tempfile::tempdir().unwrap();
+            let (p, r) = (dir.path().join(&name), dir.path().join(format!("r{name}")));
+            let mut begun = held(&name, &(first.to_string() + &rows), false);
+            begun.extend(held(&name, "key1\nkey2\n", true));
+            std::fs::write(&p, &begun).unwrap();
+            let made = recorded(|| drop(scrub(&p, &Options::default()).unwrap()));
+            let (late, mut n) = (held(&name, "late\t\tz\n", false), 0);
+            kills(&begun, &made, &mut |state| {
+                let got = read(&r, &r, &[&state[..], &late].concat());
+                // (a member that a kill cut short can take the row behind it along)
+                let late = got.get("late").map(|row| row[0].as_str());
+                assert!(late.is_none_or(|late| late == "d1"), "{name}: kill {n}: {late:?}");
                 n += 1;
             });
         }
