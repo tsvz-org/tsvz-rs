@@ -209,7 +209,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   proposed, not approved yet). **On NFSv4.1 with CentOS 7 as the client several workers on one list can hang for minutes,** or end with `Bad file descriptor` or `Input/output error`
   (0.2.15 too): its kernel then fails to give back what the server had left to it (`nfs4_handle_delegation_recall_error` in its log). The way out: mount it as
   NFSv3 (none hung in five runs). `sysctl fs.leases-enable=0` on the server, before the share is mounted, ended it too (one run), but it takes the leases from every program of
-  that host: `tsvz` on its own disks then cuts a file as on a share (proposed, not approved yet). In the instant of the cut (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
+  that host: `tsvz` then takes each file on its own disks as if somebody had it open: what a killed program left at the end stays there, and a last job without a line end is left
+  (proposed, not approved yet). In the instant of the cut (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
   a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. (This sentence too is
   proposed, not approved yet.)
 
