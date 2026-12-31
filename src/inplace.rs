@@ -644,6 +644,8 @@ struct Look {
     front: u64,
     ours: u64,
     pages: Vec<(usize, u32)>,
+    /// How many of them the next look reads: all at first, then one.
+    reads: std::cell::Cell<usize>,
 }
 
 impl Look {
@@ -655,16 +657,23 @@ impl Look {
             front,
             ours,
             pages: pages.collect(),
+            reads: std::cell::Cell::new(usize::MAX),
         }
     }
 
     /// Whether all of the copy that begins at `past` or behind it is as it was written. (What is in front of that the new content and the cut have written over.)
+    /// Asked again it reads the first page of that alone, which a program that goes on from the old end writes into first. No more, as the cut waits for a
+    /// pause right after: beside a program that appends a row each millisecond, a look at all of a copy of 13 MB each time left the file never cut.
     fn stands(&self, file: &File, past: u64) -> io::Result<bool> {
         meanwhile("looks");
+        let mut left = self.reads.replace(1);
         let mut at = self.front;
         for &(len, sum) in &self.pages {
-            if at >= past.max(self.ours) && crc32fast::hash(&bytes_at(file, at, len)?) != sum {
-                return Ok(false);
+            if at >= past.max(self.ours) && left > 0 {
+                if crc32fast::hash(&bytes_at(file, at, len)?) != sum {
+                    return Ok(false);
+                }
+                left -= 1;
             }
             at += len as u64;
         }
@@ -1832,6 +1841,22 @@ pub(crate) mod tests {
                 n += 1;
             });
         }
+    }
+
+    #[test]
+    fn a_look_asked_again_reads_one_page_of_the_copy() {
+        // (a look at all of a large copy each time takes longer than the pauses of a program that appends: the cut was never made beside one)
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        let copy = vec![b'a'; 3 * PAGE];
+        std::fs::write(&p, &copy).unwrap();
+        let file = File::options().read(true).write(true).open(&p).unwrap();
+        let look = Look::of(0, 0, &copy);
+        assert!(look.stands(&file, 0).unwrap());
+        write_at(&file, b"b", 2 * PAGE as u64).unwrap();
+        assert!(look.stands(&file, 0).unwrap());
+        write_at(&file, b"b", 0).unwrap();
+        assert!(!look.stands(&file, 0).unwrap());
     }
 
     #[test]

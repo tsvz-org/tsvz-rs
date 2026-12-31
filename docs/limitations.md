@@ -307,7 +307,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation (proposed, not approved yet)
 - What the operator sees: a program that writes a list with `>` (`find ... > jobs.tsv &`) goes on where it was as each `pop`, `popitem` or `delete` rewrites the file: zero bytes stand within
   a line, and that line reads as another job. A job is lost, or one that nobody wrote is given, at many of the pops made while it writes. 0.2.15 and TSVZ.py 5.36 do it too.
-  So can rows be that a `cp` or `>` writes into any file in the milliseconds of its rewrite (1 to 3 of 40 copies made over a store beside a `scrub`, as in 0.2.15; of 24,000 rows written with `>`, one each 0.5 ms beside `scrub`s, 1,167, 0.2.16 2,572; proposed, not approved yet).
+  So can rows be that a `cp` or `>` writes into any file in the milliseconds of its rewrite (1 to 3 of 40 copies made over a store beside a `scrub`, as in 0.2.15; of 18,000 rows written with `>`, one each 0.5 ms beside `scrub`s, 931, 0.2.16 1,793; proposed, not approved yet).
 - The way out: write the list with `>>`, or under another name and `mv` it there.
 - Why: a program without `O_APPEND` writes at a place of its own, which a rewrite of the file does not move.
 - Revisit when: somebody loses a job so.
