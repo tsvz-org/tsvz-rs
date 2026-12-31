@@ -183,8 +183,8 @@ that programs append to with `>>`. The store format, handler protocol and docume
   front: with nothing in front of it, where its beginning is the name of a job being taken, with two `>>`, in a compressed list with a pause over 10 ms, and,
   as in 0.2.15, with a pause of a millisecond on a share, a Mac or another user's file. A compressed list that a program goes on writing within a line for 1 s
   is refused, exit 1.
-- `popitem first`, `pop KEY` and `delete` in a list on a share beside a program that appends no longer double the file each time (0.2.15: 15 MB after 20 of them, from 300
-  jobs). It can still grow by up to about its own length with each, and the next one with nobody appending takes all of that out, also what 0.2.15 left.
+- `popitem first`, `pop KEY` and `delete` in a list on a share beside a program that appends no longer double the file each time, as they could (0.2.15: 15 MB after 20 of
+  them in a model of a share, from 300 jobs). It still grows with each (1 MB after 20 on NFSv3), and the next one with nobody appending takes all of that out, also what 0.2.15 left.
 - A killed `pop` in a list costs no other job than the one it takes ([rare shapes](docs/limitations.md) aside).
 - Beside a `gzip -c >>` that is writing a block, they keep it and take from in front of it (else exit 3); a `delete` of a job inside it
   exits 0 and leaves it: run it again once the writer is done. 0.2.15 lost the block's jobs.
