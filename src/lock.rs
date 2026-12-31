@@ -134,6 +134,10 @@ pub(crate) const LONG_WAIT: Duration = Duration::from_secs(5);
 /// Whether the lock on `file` was free, and is taken. Asked where [`WAITS`] is to be told, as the thread for that takes a quarter as long as a whole `set`; and on a disk
 /// of the host's own alone, where this cannot hang.
 fn at_once(file: &File) -> bool {
+    #[cfg(test)]
+    if CLASSIC.with(|c| c.get()) {
+        return false; // (a thread of a test that is to find no lock but a classic one, whoever has set [`WAITS`] in this process)
+    }
     #[cfg(target_os = "linux")]
     if WAITS.get().is_some() && crate::parts::on_own_disk(file) {
         let kind = libc::F_WRLCK as libc::c_int;
