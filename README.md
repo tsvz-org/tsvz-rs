@@ -152,23 +152,28 @@ documented library API are as before. Restart a running `tsvz serve`.
 
 **Worse than in 0.2.16:**
 
-- A `set`, `append`, `delete`, `setdefault`, `pop` or `popitem` in a compressed store can wait: as long as somebody goes on writing blocks into it (it says so
-  once after 5 s; killed meanwhile, it has written nothing), and 1 s behind a block that a killed program has just left. In a list of one column a `pop`,
-  `popitem` or `delete` does not.
+- A `set`, `append`, `delete`, `setdefault`, `pop`, `popitem`, `scrub` or `clear` in a compressed store can wait: as long as somebody goes on writing blocks into
+  it (it says so once after 5 s; killed meanwhile, it has written nothing), and 1 s behind a block that a killed program has just left. In a list of one column a
+  `pop`, `popitem` or `delete` does not.
+- A `popitem` waits up to 30 ms for the only job of a list that has no line end yet (see below).
 - A `tsvz serve` that runs as a container's own `nobody` (user 65534), where the container has numbers for only some users, serves that user alone: others read and
   write the files themselves, with a message.
 
 **What a script would notice:**
 
-- **Such a command no longer breaks a block that is just being written:** it waits until the block is whole, or nothing has come for 1 s. Up to 0.2.16 it wrote
-  between two pieces of it, and all the block's rows were lost. A `tsvz serve` does not wait for a client of its own, nor does a program that uses the library
-  ([what is left](docs/limitations.md)): give your rows to `tsvz append` too (`... | tsvz append STORE -`).
-- A killed `scrub`, `pop` or `delete` no longer leaves a long run of empty lines, which made TSVZ.py's next read slow, and fewer of such kills leave a row too
-  many or an old one.
-- Beside a program that appends in blocks, no read of a `.tsvz` store sees half of a line as a row while a `scrub` cuts the file.
-- On a compressed list of many small blocks (one `gzip -c >>` for each job) a `popitem`, `pop` or `delete` takes no more
-  processor time than with 0.2.15 again (0.2.16: about 40% more), and on a plain list whose last line has no end (`printf "\nJOB" >>`) a `popitem` 20 to 40% less.
-- A command whose warnings nobody reads (`2>&1 | less`) no longer keeps others from writing: it says them once its lock is gone, a `pop` or `popitem` once its row is printed.
+- **A block that is just being written is no longer broken** by one of these commands: it waits until the block is whole, or nothing has come for 1 s. Up to
+  0.2.16 it wrote between two pieces of it, and the block's rows were lost. A `tsvz` command waits also where a `tsvz serve` has the store; a program that uses the
+  library does not ([what is left](docs/limitations.md)): give your rows to `tsvz append` too (`... | tsvz append STORE -`).
+- On a local disk a job that is written with two commands (`printf job >> list; echo "$n" >> list`) is no longer taken half: a last line without its end is a job
+  once the list has been still for 30 ms, and in another user's list, where nothing tells who has it open, it is left while there is another job to take.
+- A killed `scrub`, `pop` or `delete` of a store of one part no longer leaves a long run of empty lines, which made TSVZ.py's next read slow, and fewer of such
+  kills leave a row too many or an old one.
+- Beside a program that appends in blocks, a line that begins while a `scrub` cuts a `.tsvz` file is no longer read as a row before it is whole.
+- On a compressed list of many small blocks (one `gzip -c >>` for each job) a `popitem`, `pop` or `delete` takes no more processor time than with 0.2.15 again
+  (0.2.16: about 40% more); and from a plain list whose last line has no end (`printf "\nJOB" >>`), while another program holds it open, a `popitem` takes 20 to
+  40% less than with 0.2.16.
+- A command whose warnings nobody reads (`2>&1 | less`) no longer keeps others from writing: it says them once its lock is gone, a `pop` or `popitem` once its row
+  is printed.
 
 ## Upgrading to 0.2.16 from 0.2.15
 

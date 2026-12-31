@@ -201,9 +201,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   or `gzip -c >>` one worker lost none of 30,400. Several workers hold the list open for each other, so that no shell can be kept waiting: beside one that adds a job every 6 ms
   four lost 5 of 76,000 (0.2.15: 7 of 76,000). `tsvz append` loses none. Of a line that a shell writes in two pieces (bash's `printf "\nJOB"`: the line
   end first) the first can go alone, and two jobs then stand on one line, seldom: with four workers 1 pair in 76,000 such jobs (0.2.15: 1 as well; 7 in 60,000 on another
-  machine; proposed, not approved yet). On a share, a Mac or another user's file, where nothing tells whether a program is within the last line, that line is a job as it
+  machine; proposed, not approved yet). On a share or a Mac, where nothing tells whether a program is within the last line, that line is a job as it
   stands, as in 0.2.15: beside a program that writes each line in two halves, 1 ms apart, one worker lost 195 of 6,720 jobs so (0.2.15: 282 of 5,420), four 2,727 of 17,901
-  (2,662 of 17,641; proposed, not approved yet). There a `pop`, `popitem` or `delete` also goes on where 0.2.15 gave up (exit 1), as a job had come meanwhile. On NFS
+  (2,662 of 17,641; proposed, not approved yet). On a disk of the machine's own, from 0.2.17 on, such a line is a job once the file has been still for 30 ms where nobody has it
+  open (a job that a script writes with two commands, `printf job >> jobs.tsv; echo "$n" >> jobs.tsv`, can be taken half only where more than that passes between them), and in
+  another user's file, where that cannot be told, it is left while there is another job to take. There a `pop`, `popitem` or `delete` also goes on where 0.2.15 gave up (exit 1), as a job had come meanwhile. On NFS
   (v3 and v4.1, CentOS 7, the shell on the same client, `echo JOB >>` and `printf "\nJOB" >>`, one worker and four) 10 of 3,684 jobs were lost, six of them as three joined pairs
   (0.2.15: 12 of 3,701, two pairs, and 6,402 calls refused); in another user's list beside `printf "\nJOB" >>` four workers lost 8 of 13,321 (0.2.15: 2 of 13,276, 54 calls refused;
   proposed, not approved yet). **On NFSv4.1 with CentOS 7 as the client several workers on one list can hang for minutes,** or end with `Bad file descriptor` or `Input/output error`
@@ -213,9 +215,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. (This sentence too is
   proposed, not approved yet.)
 
-  The rows of a compressed block that such a program is writing in pieces (`gzip -c rows >> store`) are lost to an append of `tsvz` that comes between two of them: from 0.2.17 on
-  only where a `tsvz serve` or a program that uses the library makes it, where the block begins in the very moment of the append, where its program pauses for more than 1 s, or
-  on a share whose clock is 2 s behind (proposed, not approved yet).
+  The rows of a compressed block that such a program is writing in pieces (`gzip -c rows >> store`) are lost to an append, a `scrub` or a `clear` that comes between two of them:
+  from 0.2.17 on only where a `tsvz serve` or a program that uses the library appends, where the block begins while the command is already at work (a `popitem` first reads the whole
+  store), where its program pauses for more than 1 s, or on a share whose clock is 2 s behind (proposed, not approved yet).
 
   0.2.16, on CentOS 7 beside a shell loop that appends without a pause: none of 1,000 `scrub`s lost a row and none left the file longer (0.2.15: 1 of 200, and on a quiet machine others waited 1 s), and beside
   `gzip -c >>` for each row, some 1,400 a second, none of 1,200 (0.2.15: 7 of 1,200).
@@ -260,15 +262,36 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   knows an even stream and cuts right behind a row there". The cut built anew, its other figures, the file left longer and what another host appends: the main
   session's calls of 2026-12-28 and 2026-12-29, not the user's words.
 
-### A `scrub` or `clear` of a compressed file can lose a block that a program is just writing
+### A `scrub` or `clear` of a compressed file can lose a block that begins while it is at work
 - Kind: deferred
-- What the operator sees: `gzip -c big >> s.tsvz.gz` writes a larger block in pieces, and a `scrub` or `clear` that comes between two of them takes the piece that is there for
-  damage: exit 0, a `.damaged-` copy, and the rows of the rest of the block are gone (beside blocks of 400 rows in three pieces, 1 ms apart, 1,945 of 1,120,000 rows in 1,015 `scrub`s;
-  0.2.15 1,567 in 982; TSVZ.py 5.36 none in 158). A `pop`, `popitem` or `delete` in a list of one column keeps such a block (0.2.16).
+- What the operator sees: a `scrub` or `clear` waits for a block that a program is just writing (0.2.17), but a block that begins while it is at work can be cut in two: exit 0, and the
+  rows of that block are gone (beside blocks of 400 rows in three pieces, 1 ms apart, 5 to 30 ms between the blocks, 1,316 of 3,000,000 rows in 3,025 `scrub`s; without the wait 5,821
+  in 3,097; TSVZ.py 5.36 none in 158). A `pop`, `popitem` or `delete` in a list of one column keeps such a block (0.2.16).
 - The way out: `... | tsvz append s.tsvz.gz -`, or stop the writer for the scrub.
 - Why: a member that is not all there looks like one that a killed program left. Whether somebody still has the file open tells them apart, but only on a disk of the machine's own.
 - Revisit when: the next version, which is to read a compressed file as far as it is whole, as a `pop` from a list does.
 - Noted: 2026-12-30.
+
+### Beside a program that appends in blocks a read can miss a row, or see one that nobody wrote, while a `scrub` rewrites the file
+- Kind: deferred
+- What the operator sees: what comes of a line that was begun before a `scrub` or `clear` began, in a block of a program that takes no lock, reads as a line of its own until the file
+  is cut, some milliseconds: as a row, or as the deletion of a key (`k1`, the beginning of `k12`). A `get` just then can exit 3 for a key that is there, and a kill just then leaves
+  it so. Once the `scrub` has ended every row is as it was written. 0.2.15 and 0.2.16 do the same; a line that begins while the file is cut is no longer read before it is whole.
+- The way out: write whole lines (`stdbuf -oL`, `tsvz append -`), or stop the writer for the scrub.
+- Why: a half line that stands there before the new content is written is taken off until the cut; what comes of it later is read where it lands.
+- Revisit when: the next version.
+- Noted: 2026-12-31.
+
+### After a killed `scrub` a store of several parts can be slow to read for TSVZ.py until the next one
+- Kind: deferred
+- What the operator sees: a `scrub` of a store of several parts that is killed in the moment before the first copy is there leaves as many empty lines in the part as the new content
+  has bytes (100,000 rows: 4.7 MB of them, half of what 0.2.16 leaves). No row is wrong or missing, but TSVZ.py takes some 1.5 µs for each (7.7 s where the part with the rows takes
+  0.3 s). A store of one part is left with none.
+- The way out: `tsvz scrub` once.
+- Why: where the new content is longer than the part, as where it takes the rows of the parts before it, the first copy begins behind where that will end, and blank lines fill what is
+  between.
+- Revisit when: TSVZ.py passes over a run of empty lines at once.
+- Noted: 2026-12-31.
 
 ### What a killed program left at the end of a file can stay there
 - Kind: known limitation (proposed, not approved yet)
@@ -284,7 +307,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation (proposed, not approved yet)
 - What the operator sees: a program that writes a list with `>` (`find ... > jobs.tsv &`) goes on where it was as each `pop`, `popitem` or `delete` rewrites the file: zero bytes stand within
   a line, and that line reads as another job. A job is lost, or one that nobody wrote is given, at many of the pops made while it writes. 0.2.15 and TSVZ.py 5.36 do it too.
-  So can rows be that a `cp` or `>` writes into any file in the milliseconds of its rewrite (1 to 3 of 40 copies made over a store beside a `scrub`, as in 0.2.15; proposed, not approved yet).
+  So can rows be that a `cp` or `>` writes into any file in the milliseconds of its rewrite (1 to 3 of 40 copies made over a store beside a `scrub`, as in 0.2.15; of 24,000 rows written with `>`, one each 0.5 ms beside `scrub`s, 1,167, 0.2.16 2,572; proposed, not approved yet).
 - The way out: write the list with `>>`, or under another name and `mv` it there.
 - Why: a program without `O_APPEND` writes at a place of its own, which a rewrite of the file does not move.
 - Revisit when: somebody loses a job so.
