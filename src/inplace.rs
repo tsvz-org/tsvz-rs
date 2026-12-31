@@ -558,8 +558,11 @@ impl Ends {
         let end = std::mem::replace(&mut self.end, self.stays);
         let whole = there
             && (end == self.stays || cut(file, form, self.stays, end, Beside::Nobody).is_ok());
-        // (a line that another program is within goes where it was, for that to go on with it)
-        let half = self.half.take();
+        // (a line that another program is within goes where it was, for that to go on with it; not where the file has been begun anew since)
+        let blank = |(at, line): &(u64, Vec<u8>)| {
+            bytes_at(file, *at, line.len()).is_ok_and(|now| now == vec![b'\n'; line.len()])
+        };
+        let half = self.half.take().filter(blank);
         whole && half.is_none_or(|(at, line)| write_at(file, &line, at).is_ok())
     }
 }
@@ -2138,6 +2141,26 @@ pub(crate) mod tests {
         at_once(&opened(&p), &mut new, &mut now).unwrap();
         crate::write::another_program(|_| ());
         assert_eq!(std::fs::read(&p).unwrap(), b"a\t2\nc\t4\nb\t3\nd\t5\n");
+    }
+
+    #[test]
+    fn a_line_that_was_blanked_for_the_copy_is_not_put_into_a_file_that_was_begun_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        std::fs::write(&p, set_again(300, 900, "", "") + "half\tva").unwrap();
+        let other = p.clone();
+        crate::write::another_program(move |at| {
+            if at == "looked" {
+                std::fs::write(&other, "x\t1\n").unwrap();
+            }
+        });
+        let done = scrub(&p, &Options::default());
+        crate::write::another_program(|_| ());
+        assert!(done.is_err());
+        let left = std::fs::read(&p).unwrap();
+        assert!(left.starts_with(b"x\t1\n"));
+        let rest = left[4..].iter().find(|b| **b != b'\n');
+        assert_eq!(rest, None, "{} bytes", left.len());
     }
 
     #[test]
