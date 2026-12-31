@@ -4238,24 +4238,27 @@ mod tests {
             written("a\nb");
             end() == (2, 3)
         }));
-        // (the only job, whose program ends it after 10 ms, while another worker has the list open)
-        assert!((0..10).any(|_| {
-            written("b");
-            let (_other, mut given) = (File::open(&p).unwrap(), None);
-            let mut rest = File::options().append(true).open(&p).unwrap();
-            let rest = std::thread::spawn(move || {
-                std::thread::sleep(JUST_WRITTEN / 3);
-                std::io::Write::write_all(&mut rest, b"7\n").unwrap();
-            });
-            let mut keys = |end| {
-                let text = fs::read_to_string(&p).unwrap();
-                given = text[..end as usize].lines().last().map(str::to_string);
-                Ok(given.clone().into_iter().collect())
-            };
-            take_out(&p, &opts(), &mut false, &mut keys, &|_| ()).unwrap();
-            rest.join().unwrap();
-            given.as_deref() == Some("b7") && fs::read(&p).unwrap().is_empty()
-        }));
+        // (the only job, whose program ends it after 10 ms, while another worker has the list open; a comment in front of it is no job)
+        for front in ["", "# jobs\n"] {
+            assert!((0..10).any(|_| {
+                written(&(front.to_string() + "b"));
+                let (_other, mut given) = (File::open(&p).unwrap(), None);
+                let mut rest = File::options().append(true).open(&p).unwrap();
+                let rest = std::thread::spawn(move || {
+                    std::thread::sleep(JUST_WRITTEN / 3);
+                    std::io::Write::write_all(&mut rest, b"7\n").unwrap();
+                });
+                let mut keys = |end| {
+                    let text = fs::read_to_string(&p).unwrap();
+                    let jobs = text[..end as usize].lines().filter(|l| !l.starts_with('#'));
+                    given = jobs.last().map(str::to_string);
+                    Ok(given.clone().into_iter().collect())
+                };
+                take_out(&p, &opts(), &mut false, &mut keys, &|_| ()).unwrap();
+                rest.join().unwrap();
+                given.as_deref() == Some("b7") && fs::read_to_string(&p).unwrap() == front
+            }));
+        }
         written("a\nb");
         std::thread::sleep(JUST_WRITTEN * 2);
         assert_eq!(end(), (3, 3));
