@@ -3574,6 +3574,28 @@ mod tests {
     }
 
     #[test]
+    fn a_row_written_far_into_the_first_copy_at_a_place_of_its_own_stays() {
+        // A program that writes with `>` goes on where it was: past what earlier cuts took off the file, and so anywhere in the first copy, not only in what stands
+        // blank in front of it.
+        use std::os::unix::fs::FileExt;
+        let text = |v: &str| (0..3000).map(|i| format!("k{i}\t{v}\n")).collect::<String>();
+        let old = text("old") + &text("new");
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, &old).unwrap();
+        let (at, file) = (old.len() as u64 + 20 * 1024, p.clone());
+        let goes_on = move || {
+            let file = OpenOptions::new().write(true).open(file).unwrap();
+            file.write_all_at(b"\nzz\tlate\n", at).unwrap();
+        };
+        at_step("copied", Box::new(goes_on));
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        let left = rows(&p);
+        assert!(left.iter().any(|row| row[0] == "zz"), "the row is gone");
+        assert_eq!(left.len(), 3001);
+    }
+
+    #[test]
     fn a_part_renamed_away_while_its_lock_is_waited_for_is_not_rewritten() {
         // Another scrub's rotation renames the part (to `.rotated`) between the rewrite's open and
         // its lock: written into, it would change nothing the store reads, and the scrub or clear

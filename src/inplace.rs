@@ -437,11 +437,12 @@ pub(crate) fn over(
         half: None,
     };
     let known = new.bytes.len();
+    let mut look = None;
     if at < new.bytes.len() {
         // (what changes is in one page: it goes in whole; zero bytes behind a member are damage but to gzip)
         let whole = page && matches!(form.codec, None | Some(Codec::Gzip));
         let mut done = match whole {
-            true => at_once(file, &mut new, &mut now).map(|()| true),
+            true => at_once(file, &mut new, &mut now).map(|()| None),
             false => twice(file, path, old, &mut new, &mut now, beside),
         };
         if let Err(e) = &done {
@@ -454,7 +455,7 @@ pub(crate) fn over(
             };
             // (what stands there has the rows that came since the read, as the new content has)
             if !whole && alone && !*touched && no_room(e) && fits() {
-                done = at_once(file, &mut new, &mut now).map(|()| true);
+                done = at_once(file, &mut new, &mut now).map(|()| None);
                 *touched = done.is_err() && !now.back(file, form);
             }
         }
@@ -463,17 +464,14 @@ pub(crate) fn over(
                 format!("{e}; putting the old content back failed too: the part can be damaged");
             done = Err(io::Error::new(e.kind(), why));
         }
-        if !done? {
-            // (a program that writes at places of its own is at work: its rows stay as it wrote them)
-            *touched = true;
-            return Ok(());
-        }
+        look = done?;
     }
     *touched = true;
     meanwhile("written");
     let beside = beside.or(new.bytes.len() > known);
     let open = new.bytes.split_off(form.lines(&new.bytes));
-    cut(file, form, new.bytes.len() as u64, open, now.end, beside)?;
+    let stop = new.bytes.len() as u64;
+    cut(file, form, stop, open, now.end, beside, look.as_ref())?;
     synced(file)
 }
 
@@ -514,7 +512,7 @@ impl Ends {
         let end = std::mem::replace(&mut self.end, self.stays);
         let whole = there
             && (end == self.stays
-                || cut(file, form, self.stays, Vec::new(), end, Beside::Nobody).is_ok());
+                || cut(file, form, self.stays, Vec::new(), end, Beside::Nobody, None).is_ok());
         // (a line that another program is within goes where it was, for that to go on with it)
         let half = self.half.take();
         whole && half.is_none_or(|(at, line)| write_at(file, &line, at).is_ok())
@@ -530,7 +528,7 @@ fn twice(
     new: &mut New,
     now: &mut Ends,
     beside: Beside,
-) -> io::Result<bool> {
+) -> io::Result<Option<Look>> {
     let (form, at) = (new.form, now.at as usize);
     // (where the file's last line begins, if that is no row yet)
     let mut line = form.whole(&old);
@@ -596,18 +594,7 @@ fn twice(
         }
         write_pieces(file, &pieces, &copy.bytes, marked, true)?;
     }
-    // A program that writes at places of its own (`>`, or `cp` over the file) goes on where it was, at the old end: into what stands blank in front of the
-    // copy. What that was, and each page of the copy, are kept to tell.
-    let front = pieces.first().map_or(now.end, |piece| piece.1);
-    let past = new.bytes.len() + form.tail(&new.bytes).len();
-    let mark = now.stays.max(past as u64);
-    let from = copy.bytes.len().min(mark.saturating_sub(front) as usize);
-    let there = copy.bytes[from..copy.bytes.len().min(from.max(copy.blank) + PAGE)].to_vec();
-    let sums: Vec<(usize, u32)> = copy
-        .bytes
-        .chunks(PAGE)
-        .map(|page| (page.len(), crc32fast::hash(page)))
-        .collect();
+    let look = Look::of(pieces.first().map_or(now.end, |piece| piece.1), &copy.bytes);
     drop(copy);
     let open = new.bytes.len() - form.whole(&new.bytes);
     if !came.is_empty() && open > 0 {
@@ -626,19 +613,51 @@ fn twice(
     }
     lay(file, form, text, open.len(), at.max(head))?;
     synced(file)?;
-    if bytes_at(file, mark, there.len())? == there {
-        return Ok(true);
-    }
-    // Then nothing is cut, and the copy goes, from its end on, as far as it is still there: its rows are older than those that this program writes.
-    for (n, (len, sum)) in sums.into_iter().enumerate().rev() {
-        let at = front + (n * PAGE) as u64;
-        if at < mark || crc32fast::hash(&bytes_at(file, at, len)?) != sum {
-            break;
+    Ok(Some(look))
+}
+
+/// What the first copy is known by, to tell whether a program that writes at places of its own (`>`, or `cp` over the file) has written into it: such a one goes
+/// on where it was, at the old end, or past what earlier rewrites have taken off the file, and so anywhere in the copy. Where the copy begins, and the length and
+/// the sum of each of its pages.
+struct Look {
+    front: u64,
+    pages: Vec<(usize, u32)>,
+}
+
+impl Look {
+    fn of(front: u64, copy: &[u8]) -> Look {
+        let pages = copy.chunks(PAGE).map(|page| (page.len(), crc32fast::hash(page)));
+        Look {
+            front,
+            pages: pages.collect(),
         }
-        write_at(file, &vec![form.blank(); len], at)?;
     }
-    synced(file)?;
-    Ok(false)
+
+    /// Whether all of the copy that begins at `past` or behind it is as it was written. (What is in front of that the new content and the cut have written over.)
+    fn stands(&self, file: &File, past: u64) -> io::Result<bool> {
+        let mut at = self.front;
+        for &(len, sum) in &self.pages {
+            if at >= past && crc32fast::hash(&bytes_at(file, at, len)?) != sum {
+                return Ok(false);
+            }
+            at += len as u64;
+        }
+        Ok(true)
+    }
+
+    /// Where it does not stand nothing is cut, and the copy goes, from its end on, as far as it is still there: its rows are older than those that this program
+    /// writes.
+    fn goes(&self, file: &File, past: u64, blank: u8) -> io::Result<()> {
+        let mut at = self.front + self.pages.iter().map(|page| page.0 as u64).sum::<u64>();
+        for &(len, sum) in self.pages.iter().rev() {
+            at -= len as u64;
+            if at < past || crc32fast::hash(&bytes_at(file, at, len)?) != sum {
+                break;
+            }
+            write_at(file, &vec![blank; len], at)?;
+        }
+        synced(file)
+    }
 }
 
 /// Write `text` from `at` on over what `file` holds there: what hides it first, up to the page in which the text ends, then that page, then the text in front
@@ -857,6 +876,7 @@ fn cut(
     mut open: Vec<u8>,
     from: u64,
     beside: Beside,
+    look: Option<&Look>,
 ) -> io::Result<()> {
     let (there, nfs) = (parts::served(file), parts::on_nfs(file));
     // (no longer where another program has cut it)
@@ -868,6 +888,8 @@ fn cut(
         };
     }
     let (left, start, part) = ((from - ends) as usize, Instant::now(), drawn());
+    // (as far as this process has written in front of the first copy: the tail behind the new content, and what the cut moves up)
+    let mut written = ends + 2;
     let long = LONG.0.mul_f64(part);
     // When the last row was moved up, which one on this host waits for where a server has to sync it; when the last look that found none was; the longest
     // time between those two; how many looks have found none since that row; how many bytes came in all.
@@ -919,6 +941,14 @@ fn cut(
             return Ok(()); // (another program has begun it anew: a cut would make it longer, with zero bytes)
         }
         let more = bytes_at(file, known, end.saturating_sub(known) as usize)?;
+        // (a program that writes at places of its own can have written into the copy: looked at before anything more is written over it, or cut off)
+        if ends || !more.is_empty() {
+            if let Some(look) = look {
+                if !look.stands(file, written)? {
+                    return look.goes(file, written, form.blank());
+                }
+            }
+        }
         if more.is_empty() {
             if ends {
                 meanwhile("sure");
@@ -944,6 +974,7 @@ fn cut(
             true => text.extend_from_slice(tail),
             false => text.resize(most, b'\n'),
         }
+        written = written.max(stop + text.len() as u64);
         write_at(file, &text, stop)?;
         open.drain(..whole);
         stop += whole as u64;
@@ -2419,6 +2450,7 @@ pub(crate) mod tests {
             Vec::new(),
             100,
             beside,
+            None,
         )
         .unwrap();
         crate::write::another_program(|_| ());
@@ -2550,7 +2582,7 @@ pub(crate) mod tests {
                 delimiter: b'\t',
             };
             let start = Instant::now();
-            cut(&file, form, 2, Vec::new(), 98, Beside::Some).unwrap();
+            cut(&file, form, 2, Vec::new(), 98, Beside::Some, None).unwrap();
             start.elapsed()
         };
         DRAWN.with(|d| d.set(Some(4.0)));
@@ -2616,6 +2648,7 @@ pub(crate) mod tests {
                     Vec::new(),
                     100,
                     Beside::Nobody,
+                    None,
                 )
                 .unwrap();
                 looks.get()
@@ -2653,6 +2686,7 @@ pub(crate) mod tests {
                     Vec::new(),
                     100,
                     Beside::Nobody,
+                    None,
                 )
                 .unwrap()
             }),
@@ -2722,7 +2756,7 @@ pub(crate) mod tests {
             }
         });
         let form = strict("s.tsvz", "").form;
-        cut(&opened(&p), form, 4, Vec::new(), 100, Beside::Nobody).unwrap();
+        cut(&opened(&p), form, 4, Vec::new(), 100, Beside::Nobody, None).unwrap();
         crate::write::another_program(|_| ());
         assert!(shell.borrow().is_none(), "cut while it was open");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\t1\nw\n");
@@ -2781,7 +2815,7 @@ pub(crate) mod tests {
                 }
             });
             let form = strict("s.tsvz", "").form;
-            cut(&opened(&p), form, 4, Vec::new(), 100, Beside::Nobody).unwrap();
+            cut(&opened(&p), form, 4, Vec::new(), 100, Beside::Nobody, None).unwrap();
             crate::write::another_program(|_| ());
             assert_eq!(std::fs::read_to_string(&p).unwrap(), "b\n", "{step}");
         }
@@ -2809,7 +2843,7 @@ pub(crate) mod tests {
             let p = dir.path().join("s.tsvz");
             std::fs::write(&p, "a\t1\n".to_string() + &"\n".repeat(96)).unwrap();
             let form = strict("s.tsvz", "").form;
-            let made = recorded(|| cut(&opened(&p), form, 4, Vec::new(), 100, beside).unwrap());
+            let made = recorded(|| cut(&opened(&p), form, 4, Vec::new(), 100, beside, None).unwrap());
             let first = Made::Wrote(0, b"a".to_vec());
             assert_eq!(made.contains(&first), writes, "{on_nfs}");
             assert_eq!(std::fs::read(&p).unwrap(), b"a\t1\n");
@@ -2855,6 +2889,7 @@ pub(crate) mod tests {
                 Vec::new(),
                 begun.len() as u64,
                 Beside::Some,
+                None,
             )
             .unwrap();
             crate::write::another_program(|_| ());
@@ -2911,7 +2946,7 @@ pub(crate) mod tests {
                 }
             });
             let form = strict("s.tsvz", "").form;
-            cut(&opened(&p), form, 4, Vec::new(), 100, Beside::Nobody).unwrap();
+            cut(&opened(&p), form, 4, Vec::new(), 100, Beside::Nobody, None).unwrap();
             crate::write::another_program(|_| ());
             let left = std::fs::read_to_string(&p).unwrap();
             let rows = "w\t1\n".repeat(23) + last;
@@ -3028,6 +3063,7 @@ pub(crate) mod tests {
                 Vec::new(),
                 new.len() as u64 + 96,
                 Beside::Nobody,
+                None,
             )
             .unwrap();
             crate::write::another_program(|_| ());
