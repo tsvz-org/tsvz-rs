@@ -1,21 +1,81 @@
 //! The writing operations: set, append, delete (with bulk input), pop, popitem, setdefault
 //! (§20.2, §20.3), through `ops`.
 
+use std::fs::File;
 use std::io::{BufWriter, Read};
 use std::path::Path;
+use std::time::Instant;
 
 use crate::cli::output::Printer;
 use crate::cli::{Ctx, NoSigpipe};
 use crate::escape::is_marker_key;
-use crate::maint;
 use crate::ops::{self, Out, Plan};
-use crate::write::{Record, Writer, encode_record};
-use crate::{Error, Scope, Store};
+use crate::store::first_count;
+use crate::write::{HOLD_STILL, Record, Writer, encode_record};
+use crate::{Error, Scope, Store, Warning, codec, inplace, lock, maint, parts};
 
 fn writer(ctx: &Ctx) -> Result<Writer, Error> {
     Ok(Writer::open(&ctx.store)?
         .warnings(Some(ctx.warn.clone()))
         .delimiter(ctx.args.delimiter))
+}
+
+/// Before anything of a command that appends is opened, locked or asked of a handler: read what a `set`, `append` or `delete` is given, and wait for a block that
+/// another program is just writing to the end of a compressed store (`gzip -c rows >> store`, in pieces), which an append between two of them would break, and all
+/// its rows with it. A Ctrl-C or a kill meanwhile leaves everything as it was, and a file that is put in this one's place is the one written to. (A handler never
+/// waits: it holds rows that it has taken, and others wait for it.)
+///
+/// The last member has to be whole, or the file at rest: a killed program left that. At rest is one that nothing has come to for [`inplace::LONGEST`], or, by its time,
+/// for twice that, as this can be a second old as it is set. Not waited for where lines are taken out of a file of one column: such a block stays where it is
+/// ([`maint::take_out`]).
+pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
+    let (reads, takes) = match ctx.args.op.as_str() {
+        "set" | "append" => (true, false),
+        "delete" => (true, true),
+        "pop" | "popitem" => (false, true),
+        "setdefault" => (false, false),
+        _ => return Ok(()),
+    };
+    if reads {
+        ctx.records = Some(given(ctx)?);
+    }
+    let begun = Instant::now();
+    let (mut size, mut since, mut told) = (None, begun, false);
+    loop {
+        // (what cannot be looked at here fails as it is written to, which says so)
+        let last = parts::list(&ctx.store).ok().and_then(|mut all| all.pop());
+        let Some((path, codec)) = last.and_then(|part| Some((part.path, part.codec?))) else {
+            return Ok(());
+        };
+        let file = File::open(&path).and_then(|file| Ok((file.metadata()?, file)));
+        let Ok((now, file)) = file else {
+            return Ok(());
+        };
+        let age = now.modified().ok().and_then(|at| at.elapsed().ok());
+        let mut rests = age.is_some_and(|age| age >= 2 * inplace::LONGEST);
+        if !rests && size != Some(now.len()) {
+            (size, since) = (Some(now.len()), Instant::now());
+            let cells = || first_count(&file, now.len(), Some(codec), ctx.format.delimiter, false);
+            rests = takes && !ctx.format.strict && matches!(cells(), Ok(None | Some(1)))
+                || !matches!(codec::ends_within_line(codec, &file, now.len()), Ok(None));
+        }
+        if rests || since.elapsed() >= inplace::LONGEST {
+            return Ok(());
+        }
+        if !told && begun.elapsed() >= lock::LONG_WAIT {
+            told = true;
+            NoSigpipe::for_good(); // (else this would end the write that waits, where standard error's reader has gone)
+            let seconds = lock::LONG_WAIT.as_secs();
+            (ctx.warn)(&Warning {
+                part: path,
+                offset: None,
+                message: format!(
+                    "waiting for the end of a compressed block for {seconds} s now, and still waiting: a program that takes no lock is writing it"
+                ),
+            });
+        }
+        std::thread::sleep(HOLD_STILL);
+    }
 }
 
 /// `set` and `append` (§20.2): one record, or the records on standard input for `-`.
@@ -87,8 +147,7 @@ pub(crate) fn delete(ctx: &mut Ctx) -> Result<i32, Error> {
 }
 
 /// The records a `set`, `append` or `delete` is given (§20.2): its arguments, or for `-` standard
-/// input, read as records in the store's variant (§20.3.1), once: a routed command has read it before it asked for the
-/// handler.
+/// input, read as records in the store's variant (§20.3.1), once: [`ready`] has read it.
 pub(crate) fn given(ctx: &mut Ctx) -> Result<Vec<Record>, Error> {
     if let Some(records) = ctx.records.take() {
         return Ok(records);

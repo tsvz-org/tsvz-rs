@@ -2910,3 +2910,82 @@ fn a_scrub_says_once_that_a_line_is_damaged() {
         assert_eq!(err.matches("holds zero bytes").count(), 1, "{err}");
     }
 }
+
+/// `gzip -c rows >> store` in many pieces, and a command that appends between two of them: it broke the block, and all of its rows were gone.
+#[test]
+fn an_append_waits_for_a_compressed_block_that_is_being_written() {
+    use std::io::Write;
+    let packed =
+        |text: &str| tsvz::codec::encode_member(tsvz::name::Codec::Gzip, text.as_bytes()).unwrap();
+    let rows: String = (0..400).map(|i| format!("k{i}\t{}\n", i * 7919)).collect();
+    let (begun, block) = (packed("a\t1\nb\t2\n"), packed(&rows));
+    for (name, store) in [
+        ("s.tsvz.gz", "s.tsvz.gz"),
+        ("s.tsv.gz", "s.tsv.gz"),
+        ("s.tsvz.7.gz", "s.tsvz"),
+    ] {
+        for (args, left) in [
+            (&["set", store, "new", "9"][..], 403),
+            (&["append", store, "-"], 403),
+            (&["setdefault", store, "new", "9"], 403),
+            (&["delete", store, "a"], 401),
+            (&["pop", store, "a"], 401),
+            (&["popitem", store], 401),
+        ] {
+            // (once in ten: a busy machine can hold this process up for 1 s, after which a block counts as left)
+            let whole = || {
+                let d = tempfile::tempdir().unwrap();
+                let p = d.path().join(name);
+                let mut pieces = block.chunks(block.len() / 20);
+                fs::write(&p, [&begun, pieces.next().unwrap()].concat()).unwrap();
+                let mut child = tsvz()
+                    .current_dir(d.path())
+                    .args(args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let _ = child.stdin.take().unwrap().write_all(b"new\t9\n");
+                let mut file = appends(&p);
+                for piece in pieces {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    file.write_all(piece).unwrap();
+                }
+                assert!(child.wait().unwrap().success(), "{args:?}");
+                records(d.path(), &["len", store]) == (0, format!("{left}\n"), String::new())
+            };
+            assert!((0..10).any(|_| whole()), "{args:?}");
+        }
+    }
+}
+
+/// What a killed program left is not waited for longer than it takes to tell; and nothing is, where the file has been still for some time, where such a block stays
+/// where it is (a list of one column), or by a command that appends nothing.
+#[test]
+fn an_append_behind_a_block_that_nobody_ends_is_made_within_moments() {
+    use std::time::{Duration, Instant, SystemTime};
+    let block = tsvz::codec::encode_member(tsvz::name::Codec::Gzip, b"job1\njob2\njob3\n");
+    let cut = &block.unwrap()[..20];
+    let second = Duration::from_secs(1);
+    for (name, op, age, waits) in [
+        ("s.tsvz.gz", &["set", "a", "1"][..], 0, true),
+        ("s.tsvz.gz", &["set", "a", "1"], 5, false),
+        ("s.tsv.gz", &["popitem"], 0, false),
+        ("s.tsvz.gz", &["len"], 0, false),
+    ] {
+        let took = || {
+            let d = tempfile::tempdir().unwrap();
+            let p = d.path().join(name);
+            fs::write(&p, cut).unwrap();
+            let then = SystemTime::now() - Duration::from_secs(age);
+            appends(&p).set_modified(then).unwrap();
+            let begun = Instant::now();
+            run_in(d.path(), &[&op[..1], &[name], &op[1..]].concat(), b"");
+            begun.elapsed()
+        };
+        match waits {
+            true => assert!(took() >= second, "{op:?}: no wait"),
+            false => assert!((0..10).any(|_| took() < second), "{op:?} {age}: a wait"),
+        }
+    }
+}

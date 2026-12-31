@@ -214,6 +214,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. (This sentence too is
   proposed, not approved yet.)
 
+  The rows of a compressed block that such a program is writing in pieces (`gzip -c rows >> store`) are lost to an append of `tsvz` that comes between two of them: from 0.2.17 on
+  only where a `tsvz serve` or a program that uses the library makes it, where the block begins in the very moment of the append, where its program pauses for more than 1 s, or
+  on a share whose clock is 2 s behind (proposed, not approved yet).
+
   0.2.16, on CentOS 7 beside a shell loop that appends without a pause: none of 1,000 `scrub`s lost a row and none left the file longer (0.2.15: 1 of 200, and on a quiet machine others waited 1 s), and beside
   `gzip -c >>` for each row, some 1,400 a second, none of 1,200 (0.2.15: 7 of 1,200).
 

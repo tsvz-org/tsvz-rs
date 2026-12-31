@@ -52,14 +52,6 @@ pub(crate) fn route(ctx: &mut Ctx) -> Option<Result<i32, Error>> {
         return None;
     }
     let writes = matches!(op.as_str(), "set" | "append" | "delete");
-    if writes {
-        // Before the handler is asked for: a slow producer would hold a connection all along, and what a handler
-        // that stops meanwhile was never sent would fail with it.
-        match write::given(ctx) {
-            Ok(records) => ctx.records = Some(records),
-            Err(e) => return Some(Err(e)),
-        }
-    }
     let info = match pointer::lookup(&ctx.store) {
         Ok(Some(info)) => info,
         Ok(None) => return None,

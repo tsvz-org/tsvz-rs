@@ -147,10 +147,20 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 
 ## Upgrading to 0.2.17 from 0.2.16
 
-The store format, handler protocol and documented library API are as before. Restart a running `tsvz serve`.
+Upgrade if programs add rows to a compressed store with `gzip -c rows >> store` while `tsvz` commands write to it. The store format, handler protocol and
+documented library API are as before. Restart a running `tsvz serve`.
+
+**Worse than in 0.2.16:**
+
+- A `set`, `append`, `delete`, `setdefault`, `pop` or `popitem` in a compressed store can wait: as long as somebody goes on writing blocks into it (it says so
+  once after 5 s; killed meanwhile, it has written nothing), and 1 s behind a block that a killed program has just left. In a list of one column a `pop`,
+  `popitem` or `delete` does not.
 
 **What a script would notice:**
 
+- **Such a command no longer breaks a block that is just being written:** it waits until the block is whole, or nothing has come for 1 s. Up to 0.2.16 it wrote
+  between two pieces of it, and all the block's rows were lost. A `tsvz serve` does not wait for a client of its own, nor does a program that uses the library
+  ([what is left](docs/limitations.md)): give your rows to `tsvz append` too (`... | tsvz append STORE -`).
 - A killed `scrub`, `pop` or `delete` no longer leaves a long run of empty lines, which made TSVZ.py's next read slow, and fewer of such kills leave a row too
   many or an old one.
 - Beside a program that appends in blocks, no read of a `.tsvz` store sees half of a line as a row while a `scrub` cuts the file.

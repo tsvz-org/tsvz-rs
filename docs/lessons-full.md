@@ -1002,3 +1002,10 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: it took a write that a kill can cut for a write that must not be cut, and so needed a place that says nothing under it. A write whose every beginning is right needs none.
 - What it costs: a row that comes in the instant between the last look and that write is not in the copy: a kill just then leaves its key as before.
 - Lesson: before you guard a step against being cut, order what it writes so that each beginning of it is right by itself.
+
+## 2026-12-31 Who appends waits for a block that is being written, before anything else
+- Changed: a command that appends to a compressed store waits, before it opens or locks the file or asks a server, until the last block there is whole or nothing has come for 1 s. A server does not wait.
+- Why we had to change: `gzip -c rows >> store` writes a large block in pieces, and an append between two of them broke it: all of its rows were gone, exit 0.
+- Original design was wrong because: it took what stands at the end of the file for finished. For a line that has no end it already looked twice; a block has a beginning and an end as a line has.
+- Why there and not under the lock: TSVZ.py's first form waited where the rows were already taken, and a kill or a file put in this one's place meanwhile lost them. A wait that holds nothing needs no guard.
+- Lesson: wait before you hold, open or promise anything; who already holds others' work does not wait.
