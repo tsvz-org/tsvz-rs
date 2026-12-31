@@ -441,7 +441,7 @@ pub(crate) fn over(
         // (what changes is in one page: it goes in whole; zero bytes behind a member are damage but to gzip)
         let whole = page && matches!(form.codec, None | Some(Codec::Gzip));
         let mut done = match whole {
-            true => at_once(file, &mut new, &mut now),
+            true => at_once(file, &mut new, &mut now).map(|()| true),
             false => twice(file, path, old, &mut new, &mut now, beside),
         };
         if let Err(e) = &done {
@@ -454,7 +454,7 @@ pub(crate) fn over(
             };
             // (what stands there has the rows that came since the read, as the new content has)
             if !whole && alone && !*touched && no_room(e) && fits() {
-                done = at_once(file, &mut new, &mut now);
+                done = at_once(file, &mut new, &mut now).map(|()| true);
                 *touched = done.is_err() && !now.back(file, form);
             }
         }
@@ -463,7 +463,11 @@ pub(crate) fn over(
                 format!("{e}; putting the old content back failed too: the part can be damaged");
             done = Err(io::Error::new(e.kind(), why));
         }
-        done?;
+        if !done? {
+            // (a program that writes at places of its own is at work: its rows stay as it wrote them)
+            *touched = true;
+            return Ok(());
+        }
     }
     *touched = true;
     meanwhile("written");
@@ -526,7 +530,7 @@ fn twice(
     new: &mut New,
     now: &mut Ends,
     beside: Beside,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let (form, at) = (new.form, now.at as usize);
     // (where the file's last line begins, if that is no row yet)
     let mut line = form.whole(&old);
@@ -592,6 +596,18 @@ fn twice(
         }
         write_pieces(file, &pieces, &copy.bytes, marked, true)?;
     }
+    // A program that writes at places of its own (`>`, or `cp` over the file) goes on where it was, at the old end: into what stands blank in front of the
+    // copy. What that was, and each page of the copy, are kept to tell.
+    let front = pieces.first().map_or(now.end, |piece| piece.1);
+    let past = new.bytes.len() + form.tail(&new.bytes).len();
+    let mark = now.stays.max(past as u64);
+    let from = copy.bytes.len().min(mark.saturating_sub(front) as usize);
+    let there = copy.bytes[from..copy.bytes.len().min(from.max(copy.blank) + PAGE)].to_vec();
+    let sums: Vec<(usize, u32)> = copy
+        .bytes
+        .chunks(PAGE)
+        .map(|page| (page.len(), crc32fast::hash(page)))
+        .collect();
     drop(copy);
     let open = new.bytes.len() - form.whole(&new.bytes);
     if !came.is_empty() && open > 0 {
@@ -609,7 +625,20 @@ fn twice(
         synced(file)?;
     }
     lay(file, form, text, open.len(), at.max(head))?;
-    synced(file)
+    synced(file)?;
+    if bytes_at(file, mark, there.len())? == there {
+        return Ok(true);
+    }
+    // Then nothing is cut, and the copy goes, from its end on, as far as it is still there: its rows are older than those that this program writes.
+    for (n, (len, sum)) in sums.into_iter().enumerate().rev() {
+        let at = front + (n * PAGE) as u64;
+        if at < mark || crc32fast::hash(&bytes_at(file, at, len)?) != sum {
+            break;
+        }
+        write_at(file, &vec![form.blank(); len], at)?;
+    }
+    synced(file)?;
+    Ok(false)
 }
 
 /// Write `text` from `at` on over what `file` holds there: what hides it first, up to the page in which the text ends, then that page, then the text in front
