@@ -3747,6 +3747,7 @@ mod tests {
             (false, "jo", &[7], "job1\n"),
         ] {
             fs::write(&p, "job1\njo").unwrap();
+            std::thread::sleep(JUST_WRITTEN * 2); // (one that nobody has open is a job once it is still)
             let _open = open.then(|| File::open(&p).unwrap());
             let mut seen = Vec::new();
             let mut keys = |end| {
@@ -3762,18 +3763,22 @@ mod tests {
 
     #[test]
     #[cfg(all(feature = "cli", target_os = "linux"))]
-    fn a_last_line_is_a_job_at_once_where_the_system_gives_no_lease() {
-        // (`fs.leases-enable=0`) The refusal was taken for a program that has the list open, and the job left for good.
+    fn where_the_system_gives_no_lease_a_last_line_is_left_only_while_there_is_another_job() {
+        // (`fs.leases-enable=0`, or another user's file: TSVZ.py's rule since 5.38) The refusal was once taken for a program that has the list open, and the job was
+        // left for good.
         crate::parts::LEASES.with(|leases| leases.set(true));
+        lock::NO_LEASES.set(true);
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsv");
         fs::write(&p, "job1\njo").unwrap();
-        let file = File::open(&p).unwrap();
-        let _other = File::open(&p).unwrap();
-        for (none, end) in [(false, 5), (true, 7)] {
-            lock::NO_LEASES.set(none);
-            assert_eq!(list_end(&file, None, false).unwrap(), Some((end, 7)));
-        }
+        assert_eq!(
+            list_end(&File::open(&p).unwrap(), None, false).unwrap(),
+            Some((5, 7))
+        );
+        fs::write(&p, "jo").unwrap();
+        let mut keys = |end| Ok(if end > 0 { vec!["jo".to_string()] } else { Vec::new() });
+        take_out(&p, &opts(), &mut false, &mut keys, &|_| ()).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "");
         lock::NO_LEASES.set(false);
         crate::parts::LEASES.with(|leases| leases.set(false));
     }
