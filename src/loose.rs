@@ -1109,10 +1109,9 @@ impl WithoutPlan {
         }
     }
 
-    /// Whether the first line of `text`, which stands behind all that the read gave, is one of the keys too.
-    pub(crate) fn takes(&self, text: &[u8]) -> bool {
-        let raw = text.split_inclusive(|&b| b == b'\n').next();
-        let (line, terminated) = text_of(raw.unwrap_or_default());
+    /// Whether the line `raw` is one of the keys.
+    pub(crate) fn takes(&self, raw: &[u8]) -> bool {
+        let (line, terminated) = text_of(raw);
         let (kind, key) = kind(parse(&line, self.d, terminated), true);
         kind == Kind::Row && self.keys.contains(&*key)
     }

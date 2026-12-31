@@ -1585,11 +1585,14 @@ impl Store {
     /// again.
     #[cfg(feature = "cli")]
     pub(crate) fn refresh_upto(&mut self, end: u64) -> Result<(), Error> {
-        // (one that was let go of is opened again: what was read of it is compared then, not read and replayed anew)
-        if self.last.is_none() {
-            self.last = self.parts.last().and_then(|p| File::open(&p.path).ok());
+        // (what was read behind `end` no refresh gives back)
+        if self.last_look().is_some_and(|at| at.size <= end) {
+            // (one that was let go of is opened again: what was read of it is compared then, not read and replayed anew)
+            if self.last.is_none() {
+                self.last = self.parts.last().and_then(|p| File::open(&p.path).ok());
+            }
+            self.refresh()?;
         }
-        self.refresh()?;
         // (a read goes on to the end of a part that grows meanwhile, but its look says the size from before that: it is asked for once more)
         let now = self.parts.last().map(|p| std::fs::metadata(&p.path));
         let grown = !matches!(now, Some(Ok(now)) if now.len() == end);
@@ -3137,6 +3140,27 @@ mod tests {
             assert!(fs::metadata(&p).unwrap().len() > end);
             assert_eq!(rows(&s), [v(&["job1"]), v(&["job3"])], "{name}");
         }
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn a_refresh_up_to_an_end_in_front_of_what_was_read_reads_the_list_once() {
+        // It read all of it first, and then again as far as it was to go: a `popitem` from a long list whose last line has no end took half as long again.
+        fn counts(reads: std::rc::Rc<std::cell::Cell<usize>>) {
+            STAMPED.set(Some(Box::new(move || {
+                reads.set(reads.get() + 1);
+                counts(reads);
+            })));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(dir.path(), "jobs.tsv", b"job1\njo");
+        let mut s = Store::open(&p, Options::default()).unwrap();
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        s.let_go();
+        counts(reads.clone());
+        s.refresh_upto(5).unwrap();
+        STAMPED.set(None);
+        assert_eq!((reads.get(), rows(&s)), (1, vec![v(&["job1"])]));
     }
 
     #[test]

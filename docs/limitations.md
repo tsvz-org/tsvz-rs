@@ -187,7 +187,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   (without room for a copy: between that look and the write of a longer content), or, where a busy machine stops the
   `scrub` just there for some milliseconds, all that came then. The cut waits for a pause: until no row has come for a quarter to a
   half of the longest pause seen so far, or of the shorter of the last two where rows come singly (0.2.16; 4 ms at most), or for 2 to 4 ms where no such pause is known (0.2 to 0.4 ms in a
-  plain loose file that a lease was refused of, as a shell writes within that). **Where none comes within
+  plain loose file that is not on a network mount, as a shell writes within that). **Where none comes within
   1 s** (a program without a pause, and even rows from some 10,000 a second on) a plain store is not cut and no row is lost: the
   `scrub` exits 0, and the file stays longer, by about its own length, and once more with each `scrub` that is not cut either. What
   is left are lines that begin with `#_rewriting_#`, which every reader passes over. A compressed store has nothing that every reader
@@ -198,7 +198,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   or `gzip -c >>` one worker lost none of 30,400. Several workers hold the list open for each other, so that no shell can be kept waiting: beside one that adds a job every 6 ms
   four lost 5 of 76,000 (0.2.15: 7 of 76,000). `tsvz append` loses none. Of a line that a shell writes in two pieces (bash's `printf "\nJOB"`: the line
   end first) the first can go alone, and two jobs then stand on one line, seldom: with four workers 1 pair in 76,000 such jobs (0.2.15: 1 as well; 7 in 60,000 on another
-  machine; proposed, not approved yet). In that instant (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
+  machine; proposed, not approved yet). On a share, a Mac or another user's file, where nothing tells whether a program is within the last line, that line is a job as it
+  stands, as in 0.2.15: beside a program that writes each line in two halves, 1 ms apart, one worker lost 195 of 6,720 jobs so (0.2.15: 282 of 5,420), four 2,727 of 17,901
+  (2,662 of 17,641; proposed, not approved yet). There a `pop`, `popitem` or `delete` also goes on where 0.2.15 gave up (exit 1), as a job had come meanwhile, so
+  that more of them meet the instant of the cut. Beside `printf "\nJOB" >>`: on NFSv4.1, the shell on the same client, one worker lost 2 of 488 jobs, as one joined pair
+  (0.2.15: none of 565, 576 calls refused), on NFSv3 none of 601; in another user's list four workers lost 8 of 13,321 (0.2.15: 2 of 13,276, 54 calls refused; proposed,
+  not approved yet). In the instant of the cut (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
   a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. (This sentence too is
   proposed, not approved yet.)
 

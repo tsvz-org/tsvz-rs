@@ -934,8 +934,9 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
             _ if near >= SHORT.0 && !there => (near.div_f64(part).min(long), SHORT.1),
             // (and never longer than where none is known: others wait for the lock)
             some if some >= SHORT.0 => (some.min(long), SHORT.1),
-            // (of a loose file that the lease was refused of: a shell that has it open writes within that; a `gzip` that begins needs longer)
-            _ if local && form.codec.is_none() && !form.strict => (SHORT.0.mul_f64(part), SHORT.1),
+            // (of a plain loose file that no server keeps: a shell that has it open writes within that; a `gzip` that begins needs longer. Of another user's list one
+            // worker lost 9 of 15,019 jobs beside `printf '\njob'` with the longer wait, none of 16,401 with this one)
+            _ if !there && form.codec.is_none() && !form.strict => (SHORT.0.mul_f64(part), SHORT.1),
             _ => (long, LONG.1),
         };
         // (and no longer than others may wait, where a look asks a slow server)
@@ -1108,13 +1109,13 @@ fn append(
 }
 
 /// What `file` holds from `at` on, what other hosts have appended too ([`lock::end`]).
-pub(crate) fn behind(file: &File, at: u64) -> io::Result<Vec<u8>> {
+fn behind(file: &File, at: u64) -> io::Result<Vec<u8>> {
     let more = lock::end(file, parts::on_nfs(file))?.saturating_sub(at);
     bytes_at(file, at, more as usize)
 }
 
 /// The `len` bytes of `file` at `at`, or as many as there are.
-fn bytes_at(file: &File, at: u64, len: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn bytes_at(file: &File, at: u64, len: usize) -> io::Result<Vec<u8>> {
     let mut bytes = vec![0; len];
     let mut n = 0;
     while n < len {
@@ -1624,14 +1625,14 @@ pub(crate) mod tests {
         let jobs: Vec<String> = (0..2000).map(|i| format!("j{i}")).collect();
         for name in names("jobs.tsv") {
             let plain = name == "jobs.tsv";
-            let first = if plain { ("sized", 2) } else { ("held", 1) };
-            for (step, comes, jobs) in [
-                (first.0, first.1, &jobs[..]),
+            let steps = [
+                ("sized", 1, &jobs[..]), // (of a plain list alone)
                 ("looked", 1, &jobs),
                 ("places", 1, &jobs),
                 ("cuts", 2, &jobs),
                 ("cuts", 2, &jobs[..300]),
-            ] {
+            ];
+            for (step, comes, jobs) in steps.into_iter().skip(usize::from(!plain)) {
                 let dir = tempfile::tempdir().unwrap();
                 let p = dir.path().join(&name);
                 // (the last two of them came so too, each in a member of its own: 26 bytes are left of the small .gz list then, and one that comes has 27)
@@ -2236,14 +2237,15 @@ pub(crate) mod tests {
                 cut_beside("cuts", "w\t1\n", Beside::Some, slow) == (1, true)
                     && looked.get() > 15 + SHORT.1 as usize
             }));
-            // A pause of 100 ms is not waited for in part: never longer than where none is known.
+            // A pause of 400 ms is not waited for in part, 100 ms at the least: never longer than where none is known, 4 ms at the most. (On a busy machine
+            // these take as long as it keeps this process from its processor, 20 ms and more for each time: a limit of 10 ms failed in ten tries of ten.)
             assert!(once_in_ten(|| {
                 let held = std::rc::Rc::new(std::cell::Cell::new(Duration::MAX));
                 let (since, mut last) = (held.clone(), None::<Instant>);
                 let comes = move |look| {
                     since.set(last.map_or(Duration::MAX, |last| last.elapsed()));
                     if look == 2 {
-                        std::thread::sleep(Duration::from_millis(100));
+                        std::thread::sleep(Duration::from_millis(400));
                     }
                     let row = look == 1 || look == 4; // (a look between them finds the pause)
                     if row {
@@ -2252,7 +2254,7 @@ pub(crate) mod tests {
                     row
                 };
                 cut_beside("cuts", "w\t1\n", Beside::Some, comes) == (2, true)
-                    && held.get() < LONG.0 * 10
+                    && held.get() < LONG.0 * 80
             }));
             // Two at a time, as two `echo >>` of a script: not between the two, though the first came after a pause.
             assert!(once_in_ten(|| {
@@ -2294,17 +2296,17 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn a_loose_files_cut_waits_a_tenth_as_long_where_the_lease_is_refused() {
-        // (A shell that appends to a plain list has it open for microseconds. Where no lease is asked for, as on a share, the long wait stays.)
+    fn a_loose_files_cut_waits_a_tenth_as_long_as_a_stores() {
+        // (A shell that appends to a plain list has it open for microseconds. So too where no lease is had, as of another user's file.)
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsv");
-        let took = |leases: bool| {
+        let took = |leases: bool, strict: bool| {
             std::fs::write(&p, "a\n".to_string() + &"\n".repeat(96)).unwrap();
             let (_open, file) = (File::open(&p).unwrap(), opened(&p));
             parts::LEASES.with(|l| l.set(leases));
             let form = Form {
                 codec: None,
-                strict: false,
+                strict,
                 delimiter: b'\t',
             };
             let start = Instant::now();
@@ -2314,8 +2316,9 @@ pub(crate) mod tests {
         DRAWN.with(|d| d.set(Some(4.0)));
         parts::LEASES.with(|leases| leases.set(true));
         if parts::local(&tempfile::tempfile().unwrap()) {
-            assert!(once_in_ten(|| took(true) < LONG.0 * 2));
-            assert!(took(false) >= LONG.0 * 2);
+            assert!(once_in_ten(|| took(true, false) < LONG.0 * 2));
+            assert!(once_in_ten(|| took(false, false) < LONG.0 * 2));
+            assert!(took(true, true) >= LONG.0 * 2);
         }
         parts::LEASES.with(|leases| leases.set(false));
         DRAWN.with(|d| d.set(None));
@@ -2388,6 +2391,7 @@ pub(crate) mod tests {
     fn a_shell_that_appends_as_the_file_is_cut_waits_until_it_is() {
         // (Its row came between the last look and the cut, and was gone. Nothing of this process has the file open but the rewrite: a store that was read for
         // it would keep the lease away.)
+        let _alone = lock::forking();
         let dir = tempfile::tempdir().unwrap();
         parts::LEASES.with(|leases| leases.set(true));
         let free = |p: &Path| parts::local(&opened(p)) && lock::alone(&opened(p)).is_some();

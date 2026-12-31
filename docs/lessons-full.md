@@ -946,13 +946,13 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-30 A `pop` from a job list reads as far as the list was whole as it looked
 - Changed: a `pop`, `popitem` or `delete` in a file of one column fixes, once it has the lock, how far the list goes: to the end of its last whole member where it is compressed, else to the end of its
-  last line (one without an end counts where nobody else has the file open, no line stands in front of it, or its key is taken anyway; where no lease tells that, where it is still for 10 ms). The job is chosen, and the file planned and written, by that. What comes behind it stays there, whole or not.
+  last line (one without an end counts where nobody else has the file open, no line stands in front of it, or its key is taken anyway; and always where no lease tells that). The job is chosen, and the file planned and written, by that. What comes behind it stays there, whole or not.
 - Why we had to change: `gzip -c >> jobs.tsv.gz` writes a larger block in pieces, and a `popitem` that came between two of them took the piece out as damage: its jobs were gone (2,089 of 153,600 in 20 s). And each row that `>>`
   appended while a `popitem` read had it begin again, three times at the most, then exit 1: beside a loop without a pause 94 of 95 were refused.
 - Original design was wrong because: it asked whether the file had changed since the read, and took any change for one that spoils it. A row that is only added spoils nothing; and what stands half written at the end is no damage while its
   writer is there.
 - What it costs: what a killed writer left at the end of a compressed list stays until a member stands behind it, or a `scrub`, where something else has the file open or that cannot be told (a share, a Mac, another
-  user's file). Where nobody has it open its writer is gone, and it is damage as before: left there too, `popitem` answered 3 for ever while `keys` showed jobs of it. A text that ends within a line is waited for, 1 s at most, unless what comes begins with a line end, which ends that line.
+  user's file). Where nobody has it open its writer is gone, and it is damage as before: left there too, `popitem` answered 3 for ever while `keys` showed jobs of it. A text that ends within a line is waited for where something else has the file open, 1 s at most, unless what comes begins with a line end, which ends that line.
   (TSVZ.py 5.36 leaves a half block in every case, and its reads leave those jobs out too.)
 - Lesson: a file that others go on adding to has no end of its own: set one at the first look, before what is still being written, and let every later step go by it.
 
@@ -989,7 +989,7 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-30 What is not in the copy gives way to itself
 - Changed: the last line of a job list that has no end is out of the first copy; the new content goes over the old one with the page in which it ends written first, whole, so that the line is in the file at every moment. And
-  a `popitem` no longer waits 10 ms for such a line where a lease tells whether anything else has the list open.
-- Why we had to change: in the copy, an unfinished line that did not fit took the whole lines before it out of it; and the wait made four workers beside `printf '\njob'` take a third of the jobs.
+  a `popitem` no longer waits 10 ms for such a line: it is left to its program where a lease tells that something else has the list open, and is a job at once where none tells.
+- Why we had to change: in the copy, an unfinished line that did not fit took the whole lines before it out of it; and the wait made four workers beside `printf '\njob'` take a third of the jobs, on a Mac one worker too.
 - Original design was wrong because: it copied what can still grow, and no copy can follow that.
 - Lesson: what a copy cannot hold must give way to itself: write the page it lies in first and whole.
