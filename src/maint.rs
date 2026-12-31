@@ -525,7 +525,10 @@ fn copy_damaged(path: &Path, part: &std::fs::Metadata, bytes: &[u8]) -> Result<P
             Err(e) => return Err(Error::io(&target, e)),
         }
     };
-    match_owner(&copy, part);
+    // (not where the owner may be one who has no number here)
+    if !numberless(std::os::unix::fs::MetadataExt::uid(part), "u") {
+        match_owner(&copy, part);
+    }
     let copied = copy
         .write_all(bytes)
         .and_then(|()| sync(&copy, File::sync_all));
@@ -1289,18 +1292,21 @@ fn opening(
 }
 
 /// Whether nothing says who may read the file with `meta`: it lets its group do something else than all others, and its owner or its group may be one
-/// without a number in the user namespace of this process. Each of those reads as one and the same number.
+/// without a number here ([`numberless`]).
 fn nameless(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
+    (meta.mode() >> 3 ^ meta.mode()) & 0o7 != 0
+        && (numberless(meta.uid(), "u") || numberless(meta.gid(), "g"))
+}
+
+/// Whether the owner (`kind` `u`) or the group (`g`) of a file that reads as `id` may be one without a number in the user namespace of this process: each of
+/// those reads as one and the same number, 65534 unless somebody has set another. (So it is taken to be where /proc/sys is not shown, as to a service with
+/// `ProcSubset=pid`.)
+fn numberless(id: u32, kind: &str) -> bool {
     let read = |path: String, or: &str| std::fs::read_to_string(path).unwrap_or(or.into());
-    let stands_for_all = |id: u32, kind: &str| {
-        // (65534 unless somebody has set another: so it is taken to be where /proc/sys is not shown, as to a service with `ProcSubset=pid`)
-        read(format!("/proc/sys/kernel/overflow{kind}id"), "65534").trim() == id.to_string()
-            && !all_numbered(&read(format!("/proc/self/{kind}id_map"), ""))
-    };
     cfg!(target_os = "linux")
-        && (meta.mode() >> 3 ^ meta.mode()) & 0o7 != 0
-        && (stands_for_all(meta.uid(), "u") || stands_for_all(meta.gid(), "g"))
+        && read(format!("/proc/sys/kernel/overflow{kind}id"), "65534").trim() == id.to_string()
+        && !all_numbered(&read(format!("/proc/self/{kind}id_map"), ""))
 }
 
 /// Whether every user (or group) has a number in the user namespace that `map` describes (`/proc/self/uid_map`: each line ends with how many numbers it

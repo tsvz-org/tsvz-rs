@@ -2989,3 +2989,53 @@ fn an_append_behind_a_block_that_nobody_ends_is_made_within_moments() {
         }
     }
 }
+
+/// The owner of a part may have no number in the user namespace of who scrubs it: the copy of its damaged bytes is left as it was made then.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_of_a_damaged_part_whose_owner_may_have_no_number_here_stays_as_it_was_made() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    for (owner, copys) in [(1, 0), (65534, 65534)] {
+        let d = store("a\t1\n\0b\t2\n");
+        let p = d.path().join("s.tsvz");
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o666)).unwrap();
+        if std::os::unix::fs::chown(&p, Some(owner), None).is_err() {
+            eprintln!("skipped: only root can give a file away");
+            return;
+        }
+        // (the first of them in a namespace that has numbers for this user and for 65534, as which all others read there)
+        let inside = owner == 1;
+        let run = "echo in; read go; exec \"$0\" scrub s.tsvz";
+        let mut scrub = Command::new(if inside { "unshare" } else { "sh" });
+        scrub.args(&["-U", "sh", "-c", run][if inside { 0 } else { 2 }..]);
+        let mut scrub = scrub
+            .arg(env!("CARGO_BIN_EXE_tsvz"))
+            .current_dir(d.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let mut said = BufReader::new(scrub.stdout.take().unwrap());
+        said.read_line(&mut line).unwrap();
+        let maps = ["uid_map", "gid_map"].map(|map| format!("/proc/{}/{map}", scrub.id()));
+        let mapped = maps
+            .iter()
+            .all(|map| fs::write(map, "0 0 1\n65534 65534 1\n").is_ok());
+        if inside && !(line == "in\n" && mapped) {
+            eprintln!("skipped: no user namespaces here");
+            let _ = scrub.kill();
+            scrub.wait().unwrap();
+            continue;
+        }
+        scrub.stdin.take().unwrap().write_all(b"\n").unwrap();
+        assert!(scrub.wait().unwrap().success());
+        let names = fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().path());
+        let copy = names
+            .into_iter()
+            .find(|p| p.to_string_lossy().contains(".damaged-"))
+            .expect("a copy");
+        assert_eq!(fs::metadata(&copy).unwrap().uid(), copys, "{owner}");
+    }
+}
