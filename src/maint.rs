@@ -352,11 +352,14 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
     let old = match held_now(path, file, took, new.list)? {
         Some(now) if now.appended.is_empty() || how.keep => {
             // (and the line that the read ended within, whose end is still to come: it is no row yet. Where nobody else has the file open a program that is
-            // gone left it: it goes; and so do zero bytes at the end, which a crash leaves and no program writes: with a row behind them they are damage)
+            // gone left it: it goes; and so do zero bytes at the end, which a crash leaves and no program writes: with a row behind them they are damage.
+            // Where a zero byte is the delimiter they are the end of a cell, but in a line that begins with one: it has no key)
             let read = &now.bytes[..took.stamp.size as usize];
             let whole = new.form.whole(read);
+            let cells = new.form.delimiter == 0 && read.get(whole).is_some_and(|b| *b != 0);
+            let zeros = read.ends_with(b"\0") && !cells;
             let left = || parts::local(file) && lock::alone(file).is_some();
-            let from = if how.keep && whole < read.len() && !read.ends_with(b"\0") && !left() {
+            let from = if how.keep && whole < read.len() && !zeros && !left() {
                 whole
             } else {
                 read.len()
@@ -3333,6 +3336,20 @@ mod tests {
                     let last = read.iter().find(|row| row[0] == "k1").unwrap();
                     assert_eq!(last[1], "the value of its last row", "{what}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_half_line_that_ends_behind_a_zero_byte_stays_where_that_is_the_delimiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.nsvz");
+        let kept = "#_version_#\x001\na\x002\n";
+        for (half, stays) in [("k\0", "k\0"), ("k\0v\0", "k\0v\0"), ("\0\0\0", "")] {
+            for (act, rows) in [(scrub as fn(&Path, &Options) -> _, kept), (clear, "")] {
+                fs::write(&p, format!("a\x001\na\x002\n{half}")).unwrap();
+                assert_eq!(act(&p, &opts()).unwrap(), Outcome::Written);
+                assert_eq!(fs::read_to_string(&p).unwrap(), format!("{rows}{stays}"));
             }
         }
     }
