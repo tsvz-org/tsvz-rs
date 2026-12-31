@@ -3487,6 +3487,58 @@ fn a_command_that_cannot_say_its_warnings_keeps_no_lock() {
     assert_eq!(said.lines().count(), 50, "{said}");
 }
 
+/// Nor does it keep the row of a `pop`, which is out of the file by then: that is printed first, also where a handler took it.
+#[test]
+fn a_pop_that_cannot_say_its_warnings_prints_its_row_first() {
+    for (name, rows, odd, row, after) in [
+        (
+            "jobs.tsv",
+            "job0\njob1\n",
+            &b"x\xff\n"[..],
+            "job0\n",
+            &b"job1\nx\xff\n"[..],
+        ),
+        (
+            "s.tsvz",
+            "job0\t1\njob1\t2\n",
+            b"x\xff\t1\n",
+            "job0\t1\n",
+            b"job0\t1\njob1\t2\nx\xff\t1\njob0\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, out) = (dir.path().join(name), dir.path().join("out"));
+        fs::write(&p, rows).unwrap();
+        let _served = (name == "s.tsvz").then(|| Served::start(&p, &[]));
+        let mut more = fs::File::options().append(true).open(&p).unwrap();
+        more.write_all(odd).unwrap();
+        drop(more);
+        let (_unread, to) = full_pipe();
+        let mut pop = tsvz()
+            .current_dir(dir.path())
+            .args(["--format", "records", "popitem", name, "first"])
+            .stdout(fs::File::create(&out).unwrap())
+            .stderr(to)
+            .spawn()
+            .unwrap();
+        let begun = Instant::now();
+        let printed = || fs::read_to_string(&out).unwrap() == row;
+        while !printed() && begun.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(printed(), "{name}: the job is not printed");
+        // (it stands still at its own pipe)
+        assert!(pop.try_wait().unwrap().is_none(), "{name}");
+        pop.kill().unwrap();
+        pop.wait().unwrap();
+        // (a handler can write a moment after its answer)
+        while fs::read(&p).unwrap() != after && begun.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fs::read(&p).unwrap(), after, "{name}");
+    }
+}
+
 /// What a `popitem` that a signal ends says of its job, on a standard error that nobody reads, keeps no lock: other workers go on.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]

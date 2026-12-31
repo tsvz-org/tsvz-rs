@@ -322,6 +322,7 @@ pub(crate) fn put_back(ctx: &Ctx, fields: &[String]) -> Result<String, String> {
 /// `pop` (§20.2): delete KEY's row, then print it; 3 when it is missing.
 pub(crate) fn pop(ctx: &mut Ctx) -> Result<i32, Error> {
     NoSigpipe::for_good();
+    let _quiet = lock::Quiet::new(); // (what it warns of comes behind the row, which is out of the file by then: where nobody reads that it can stand still)
     let requested = ctx.args.args[0].clone();
     let scope = Scope::Keys(vec![requested.clone()]);
     // (the store is let go of once the row is printed: until then a kill loses it)
@@ -332,6 +333,7 @@ pub(crate) fn pop(ctx: &mut Ctx) -> Result<i32, Error> {
 /// `popitem [first|last]` (§20.2).
 pub(crate) fn popitem(ctx: &mut Ctx) -> Result<i32, Error> {
     NoSigpipe::for_good();
+    let _quiet = lock::Quiet::new(); // (as in [`pop`])
     let first = ctx.args.args.first().map(String::as_str) == Some("first");
     let (done, _store) = settle(ctx, Scope::All, false, &|store| ops::popitem(store, first))?;
     answer(ctx, done)

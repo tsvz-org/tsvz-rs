@@ -12,7 +12,7 @@ use crate::handler::protocol::{
 use crate::handler::server::STOP_WAIT;
 use crate::handler::{Client, pointer};
 use crate::ops::{self, Out, protocol_record};
-use crate::{Error, Warning};
+use crate::{Error, Warning, lock};
 
 /// What a command line forwards. `verify` and `parts` read the files themselves and gain nothing
 /// from a handler (TSVZ.py routes them the same way); `serve` and `stop` are not forwarded.
@@ -155,6 +155,7 @@ fn deliver(
     response: &Response,
 ) -> Result<i32, Error> {
     NoSigpipe::for_good();
+    let _quiet = lock::Quiet::new(); // (as in [`write::pop`])
     let printed = write::print_taken(ctx, |ctx| print(ctx, response));
     if printed.is_ok() {
         return printed;
@@ -201,7 +202,8 @@ fn say(ctx: &Ctx, response: &Response) {
     for text in &response.diagnostics {
         let error = text.strip_prefix(ERROR);
         if error.is_some() || !ctx.args.quiet {
-            diag!("tsvz: {}", error.unwrap_or(text));
+            let said = format!("tsvz: {}", error.unwrap_or(text));
+            lock::say(move || diag!("{said}"));
         }
     }
 }

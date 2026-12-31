@@ -57,7 +57,13 @@ impl Drop for Quiet {
 pub(crate) fn say(say: impl FnOnce() + 'static) {
     match QUIET.get() {
         0 => say(),
-        _ => LATER.with_borrow_mut(|later| later.push(Box::new(say))),
+        // (the first 65,535 and the last, some 10 MB: a file in another encoding can warn at each of its lines, and nobody reads more)
+        _ => LATER.with_borrow_mut(|later| {
+            if later.len() == 1 << 16 {
+                later.pop();
+            }
+            later.push(Box::new(say));
+        }),
     }
 }
 
