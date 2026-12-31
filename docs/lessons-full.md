@@ -946,7 +946,7 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-30 A `pop` from a job list reads as far as the list was whole as it looked
 - Changed: a `pop`, `popitem` or `delete` in a file of one column fixes, once it has the lock, how far the list goes: to the end of its last whole member where it is compressed, else to the end of its
-  last line (one without an end counts where it is still for 10 ms). The job is chosen, and the file planned and written, by that. What comes behind it stays there, whole or not.
+  last line (one without an end counts where nobody else has the file open, or no line stands in front of it; where no lease tells that, where it is still for 10 ms). The job is chosen, and the file planned and written, by that. What comes behind it stays there, whole or not.
 - Why we had to change: `gzip -c >> jobs.tsv.gz` writes a larger block in pieces, and a `popitem` that came between two of them took the piece out as damage: its jobs were gone (2,089 of 153,600 in 20 s). And each row that `>>`
   appended while a `popitem` read had it begin again, three times at the most, then exit 1: beside a loop without a pause 94 of 95 were refused.
 - Original design was wrong because: it asked whether the file had changed since the read, and took any change for one that spoils it. A row that is only added spoils nothing; and what stands half written at the end is no damage while its
@@ -958,11 +958,11 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-30 Who opens a file waits until it is cut
 - Changed: on Linux, on a disk of the host's own, a rewrite cuts the file under a lease (fcntl(2), F_SETLEASE), as TSVZ.py 5.36 does: it is given only while nothing else has the file open, and who opens it waits until it is given
-  back. Where it is refused, the cut waits as beside a program of which no pause is known (2 to 4 ms), and asks again at each look; not for another user's file (but by root), of which no lease is had. Beside a program that keeps the file open it goes by the shorter of the last two pauses where rows come singly.
+  back. Where it is refused, the cut waits as beside a program of which no pause is known (2 to 4 ms; 0.2 to 0.4 ms in a plain loose file, which shells alone append to), and asks again at each look; not for another user's file (but by root), of which no lease is had. Beside a program that keeps the file open it goes by the shorter of the last two pauses where rows come singly.
 - Why we had to change: the cut looked for a moment in which the program happened not to write. Beside `gzip -c >>` for each row 7 of 1,200 scrubs lost one on CentOS 7.
 - Original design was wrong because: it never asked whether the program can be kept from writing. And as first built here, a refusal was passed over and the file cut at once, just as the shell that had it open was
   about to write: beside a shell that appends with `>>` one worker with `popitem` lost 70 jobs of 62,400 (0.2.15: 60), beside `gzip -c >>` 10 of 38,400 (29); with 2 to 4 ms none. A wait of 0.1 ms was enough beside `>>`, but
-  not beside `gzip -c >>` (13 of 38,400), which has the file open while it starts. It costs every `pop` beside a reader those 2 to 4 ms; with several workers on one list the three forms were not told apart.
+  not beside `gzip -c >>` (13 of 38,400), which has the file open while it starts. It cost every `pop` beside a reader those 2 to 4 ms, and several workers on one list lost more with it where a job came every 6 ms or so (29 of 55,022, 0.2.15 1 of 55,969): a plain list's cut waits 0.2 to 0.4 ms.
 - Lesson: before a moment is hidden from programs that you cannot ask, see whether the system can close it to them; and where it answers that somebody is in there just now, that is the worst moment of all: wait, as long as the slowest
   program that has just opened the file can take to write (measure it: a `gzip` that begins needs more than a shell), and ask again.
 
@@ -986,3 +986,10 @@ entries go last, in the same commit as the change:
 - What it costs: what a killed program did leave stays as well where that cannot be told (a share, a Mac, another user's file, a store that something else has open),
   until an append of `tsvz` or TSVZ.py cuts it off.
 - Lesson: what may still be going on is not yours to clear away: put it back where its writer goes on with it, and out of sight until it can be nothing else than what it is.
+
+## 2026-12-30 What is not in the copy gives way to itself
+- Changed: the last line of a job list that has no end is out of the first copy; the new content goes over the old one with the page in which it ends written first, whole, so that the line is in the file at every moment. And
+  a `popitem` no longer waits 10 ms for such a line where a lease tells whether anything else has the list open.
+- Why we had to change: in the copy, an unfinished line that did not fit took the whole lines before it out of it; and the wait made four workers beside `printf '\njob'` take a third of the jobs.
+- Original design was wrong because: it copied what can still grow, and no copy can follow that.
+- Lesson: what a copy cannot hold must give way to itself: write the page it lies in first and whole.

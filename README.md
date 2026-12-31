@@ -153,36 +153,40 @@ that programs append to with `>>`. The store format, handler protocol and docume
 
 **Worse than in 0.2.15:**
 
-- Several workers on one list lose more of the jobs that a shell's `>>` adds where one comes every 6 ms or so (29 of 55,022, with 0.2.15 1 of 55,969), not where
-  they come at random; on a `.gz` list that `printf "\nJOB" | gzip -c >>` fills with some 200 a second 9 of 11,264 (0.2.15: 1 of 14,009, as it refused most
-  `popitem`s there). And they take fewer a second (down to half on a busy host). `tsvz append` loses none (`... | tsvz append jobs.tsv -` for many).
-- Half a line that a killed program left stays through a `scrub` or `clear` where something else has the store open, or that cannot be told (a share, a Mac,
-  another user's file). Reads warn of it. The next `>>` row joins it: that row is lost and the half line's key gets a wrong value. `tsvz set` or `append` still
-  cuts it off.
-- A `popitem`, `pop` or `delete` in a list, and a `scrub` or `clear`, take some milliseconds longer while something else has the file open (`tail -f`, a
-  logger, another worker).
-- After bash's `printf "\nJOB" >>`, which leaves the last line open, each `popitem`, `pop` or `delete` waits 10 ms: all workers together take under 100 jobs a
-  second, and a list that fills faster grows. Use `echo JOB >>` or `tsvz append`.
+- Half a line that a killed program left stays through a `scrub`, or a `clear` of a store of one part, where something else has the store open, or that cannot
+  be told (a share, a Mac, another user's file). Reads warn of it. The next `>>` row joins it: that row is lost and the half line's key gets a wrong value.
+  `tsvz set` or `append` still cuts it off.
+- A `popitem`, `pop` or `delete` in a list, and a `scrub` or `clear`, take longer while something else has the file open (`tail -f`, a logger, another worker):
+  under 1 ms on a plain list, some milliseconds on a compressed one or a store. So several workers on one list take fewer jobs a second: with four, up to a
+  quarter fewer on a plain list, about a third as many on a compressed one.
+- After bash's `printf "\nJOB" >>`, which leaves the last line open, each `popitem`, `pop` or `delete` waits 10 ms on a share, a Mac or another user's file,
+  and so it does after `printf "\nJOB" | gzip -c >>` where something else has the list open: all workers together then take under 100 jobs a second, and a
+  list that fills faster grows. Write the line end last (`echo JOB >>`; the first one behind a line that is still open joins it), or use `tsvz append`.
 - A block that a killed writer left at the end of a compressed list, held open elsewhere or where that cannot be told: reads show its jobs, `popitem` and `pop`
   exit 3 for them and `delete` exits 0 leaving them, until another program appends or a `scrub` runs.
 - In the instant of a cut, a program that opens the store without waiting (`tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`:
   run it again.
-- In a user namespace (a rootless container, `PrivateUsers=`), a `scrub` of a store of several parts exits 1, writing nothing, where a part's owner or group
-  may have no number there (`ls -n`: 65534) and its group may do other than all others (0640, 0660). Scrub outside it, or first take the parts before the
+- In a user namespace (a rootless container, `PrivateUsers=`), a `scrub` of a store of three parts or more exits 1, writing nothing, where a part's owner or
+  group may have no number there (`ls -n`: 65534) and its group may do other than all others (0640, 0660). Scrub outside it, or first take the parts before the
   newest from their group (`chmod g=o`).
 
 **What a script would notice:**
 
-- A `popitem`, `pop` or `delete` in a list ends beside a program that goes on appending, and gives each job once (0.2.15 gave up after three tries, exit 1).
-  A last line without its end is waited for 10 ms, then is a job. In a compressed list a text that ends within a line (`bgzip`, `pbzip2`, `pzstd`) is waited
-  for while the file changes and what comes does not begin with a line end, and one that goes on so for 1 s is refused, exit 1; a program that pauses over
-  10 ms within a line can still have the front of a job taken.
+- A `popitem`, `pop` or `delete` in a list ends beside a program that goes on appending, and gives no job twice (0.2.15 gave up after three tries, exit 1).
+- A `popitem` gives the last whole job; a last line whose end is still to come is given only when nobody else has the list open or nothing is in front of it.
+  On a share, a Mac or another user's file it is waited for 10 ms, then is a job. In a compressed list a text that ends within a line (`bgzip`, `pbzip2`,
+  `pzstd`) is waited for while the file changes and what comes does not begin with a line end, and one that goes on so for 1 s is refused, exit 1. A program
+  within a line can still have the front of its job taken: where nothing is in front of it, or where it pauses over 10 ms.
+- A `pop` that is killed costs the job it takes and no other: what other programs have added stays in the list at every moment, also a last line whose end is
+  still to come. [Rare shapes](docs/limitations.md): a job just being added in several writes, one at the end of a 4 KiB page, and some compressed lists, where
+  two jobs can also be left joined.
 - Beside a `gzip -c >>` that is writing a block, they keep the block and take from what is in front of it, exit 3 where nothing is; a `delete` of a job inside
-  it exits 0 without deleting it (run it again). 0.2.15 lost the block's jobs, exit 0. Where nobody else has the list open (Linux, your file, a local disk) the
-  piece is damage, as before, and its whole lines are jobs.
+  it exits 0 without deleting it (run it again once the writer is done). 0.2.15 lost the block's jobs, exit 0. Where nobody else has the list open (Linux, your
+  file, a local disk) the piece is damage, as before, and its whole lines are jobs.
 - On Linux, a local disk and your own file, a shell's `>>` now waits while a `popitem`, `pop`, `delete`, `scrub` or `clear` cuts the file: one worker lost none
-  of 100,800 jobs added so (0.2.15: 89). A row [can still be lost](docs/limitations.md) where something else has the store open then (a logger,
-  `done >> store`, `tail -f`, `tsvz serve`, another worker), where an embedding program handles SIGURG, and on a share or a Mac.
+  of 30,400 jobs added so. A row [can still be lost](docs/limitations.md) where something else has the store open then (a logger,
+  `done >> store`, `tail -f`, `tsvz serve`, another worker), where an embedding program handles SIGURG, and on a share or a Mac. `tsvz append` loses none
+  (`... | tsvz append jobs.tsv -` for many).
 - Never write a list that workers take from with `>` (each `pop` can break a job): use `>>`, or `mv` another file there.
 - A `scrub`, or a `clear` of a store of one part, keeps the half line of a program that appends in blocks, as most do into a file; where nobody else has the
   file open it goes, as before (so a row written with two `>>` can be lost). A kill or failed write midway can still cost that line, or leave its beginning as a

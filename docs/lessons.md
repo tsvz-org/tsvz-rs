@@ -78,3 +78,4 @@ Claude Code read returns, measured 2026-11-15), ask the user.
 - **2026-12-30 Who opens a file waits until it is cut**: before a moment is hidden from programs that you cannot ask, see whether the system can close it to them; and where it answers that somebody is in there just now, that is the worst moment of all: wait, as long as a program that has just opened it can take to write (measure it), and ask again.
 - **2026-12-30 A wait for a lock says that it waits**: an error names what ends it, and a wait that can have no end says so while it lasts.
 - **2026-12-30 A scrub keeps the line that a program is within**: what may still be going on is not yours to clear away: put it back where its writer goes on with it, and out of sight until it can be nothing else than what it is.
+- **2026-12-30 What is not in the copy gives way to itself**: what a copy cannot hold (a line that can still grow) must give way to itself: write the page it lies in first and whole.

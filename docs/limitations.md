@@ -186,7 +186,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   library handles SIGURG itself, and on a Mac: a row that comes between the last look at the end of the file and the cut, some 1 to 3 µs on a local disk
   (without room for a copy: between that look and the write of a longer content), or, where a busy machine stops the
   `scrub` just there for some milliseconds, all that came then. The cut waits for a pause: until no row has come for a quarter to a
-  half of the longest pause seen so far, or of the shorter of the last two where rows come singly (0.2.16; 4 ms at most), or for 2 to 4 ms where no such pause is known. **Where none comes within
+  half of the longest pause seen so far, or of the shorter of the last two where rows come singly (0.2.16; 4 ms at most), or for 2 to 4 ms where no such pause is known (0.2 to 0.4 ms in a
+  plain loose file that a lease was refused of, as a shell writes within that). **Where none comes within
   1 s** (a program without a pause, and even rows from some 10,000 a second on) a plain store is not cut and no row is lost: the
   `scrub` exits 0, and the file stays longer, by about its own length, and once more with each `scrub` that is not cut either. What
   is left are lines that begin with `#_rewriting_#`, which every reader passes over. A compressed store has nothing that every reader
@@ -194,10 +195,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
   A `pop`, `popitem` or `delete` in a list of one column is cut so too, and leaves what comes meanwhile, whole or not, behind what it writes (0.2.16): a block of `gzip -c >>` that comes
   in several pieces loses its jobs only where one of them comes in the instant of the cut. Beside a shell that adds jobs with `>>`
-  or `gzip -c >>` one worker lost none of 100,800 (0.2.15: 89). Several workers hold the list open for each other, so that no shell can be kept waiting: beside one that adds jobs
-  1 to 10 ms apart, at random, four lost 23 of 60,481 (0.2.15: 42 of 61,265), beside one that adds a job every 6 ms 29 of 55,022 (0.2.15: 1 of 55,969), likely as the cut, which waits 2 to 4 ms
-  there, then comes just as the next job is due. `tsvz append` loses none. Of a line that a shell writes in two pieces (bash's `printf "\nJOB"`: the line
-  end first) the first can go alone, and two jobs then stand on one line, seldom, as with 0.2.15 (proposed, not approved yet). In that instant (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
+  or `gzip -c >>` one worker lost none of 30,400. Several workers hold the list open for each other, so that no shell can be kept waiting: beside one that adds a job every 6 ms
+  four lost 5 of 76,000 (0.2.15: 7 of 76,000). `tsvz append` loses none. Of a line that a shell writes in two pieces (bash's `printf "\nJOB"`: the line
+  end first) the first can go alone, and two jobs then stand on one line, seldom: with four workers 1 pair in 76,000 such jobs (0.2.15: 1 as well; 7 in 60,000 on another
+  machine; proposed, not approved yet). In that instant (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
   a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. (This sentence too is
   proposed, not approved yet.)
 
@@ -301,16 +302,20 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A rewrite that is killed, or cut by a power failure, can in rare shapes leave a row too many or an old one
 - Kind: known limitation
 - What the operator sees: with room for the new content twice, a kill in a `scrub`, or in a `delete` or `pop` in a file of one column, leaves no
-  other row missing. But a killed `pop` of a compressed list beside `printf '\njob' | gzip -c >>` can lose the newest job (proposed, not approved
-  yet). In rare shapes a kill or a power cut can leave a row too many (a `.tsv.gz` job list whose last line has no end: `job1job1`), a
+  other row missing, but for a job that another program is just adding (proposed, not approved yet): one written in two writes that part within its
+  name (`find`, awk or Python through a buffer, a block of `gzip -c >>`) is lost, and its pieces are jobs; seldom, one that lies across the end of a
+  page of 4 KiB, or ends right at one, is lost or cut (in a model at 4 of 21,457 places of a kill; 0.2.15 at 74 of 22,027), and in a compressed list
+  that such a program writes line end first the job in front of the one being added can be lost with it (0.2.15 too). In rare shapes a kill
+  or a power cut can leave a row too many (a `.tsv.gz` job list whose last line has no end: `job1job1`), a
   deleted row again, an older value or a changed cell, and a power cut in a compressed part can lose a row. TSVZ.py since 5.31 does the same.
   And where more than 4 KiB of rows come from a program that takes no lock (`>>`) in the moment before the new content is first written, some 0.1 ms, a key that they
   set reads as before until the rewrite is done, and for good after a kill. A kill on a share can also leave zero bytes in a plain store (3 of 85 kills): reads
   warn of them until the next `scrub`; under `#_on_corruption_# stop` they end there, and a row written then is not shown and that `scrub` drops it: `scrub`
   before writing again. On a share that is mounted `sync` see the next entry too.
-- The way out: `scrub` again, and look at the rows that were written around that time.
-- Why: a kill ends a write between two pages, and a disk that loses its power may keep any of the pages that were not synced.
-- Revisit when: somebody meets it.
+- The way out: `scrub` again, and look at the rows that were written around that time. Add jobs with `tsvz append`.
+- Why: a kill ends a write between two pages, nobody can tell where a writer goes on, and a disk that loses its power may keep any of the pages that
+  were not synced.
+- Revisit when: somebody meets it, or loses a job so.
 - Approved: chief's decision C1640, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "look for a rewrite that leaves none of these".
   The sentence on more than 4 KiB of rows: chief's decision C1730, 2026-12-28, not the user's words. The sentence on zero bytes on a share: the main session's
   call of 2026-12-28, not the user's words.
