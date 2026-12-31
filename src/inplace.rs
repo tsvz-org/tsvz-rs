@@ -238,8 +238,8 @@ impl New {
             let content = std::mem::take(&mut new.bytes);
             let mut head = form.count_line(&content).0;
             new.bytes = codec::encode_members(codec, &content[..head], usize::MAX)?;
-            if new.bytes.len() > PAGE {
-                (head, new.bytes) = (0, Vec::new()); // (a kill could cut it in two)
+            if new.bytes.len() > PAGE || !content[..head].ends_with(b"\n") {
+                (head, new.bytes) = (0, Vec::new()); // (a kill could cut it in two; a line without an end counts only where what stands behind it can be read)
             }
             new.head = new.bytes.len();
             let rest = codec::encode_members(codec, &content[head..], size)?;
@@ -1682,6 +1682,29 @@ pub(crate) mod tests {
                     n += 1;
                 });
             }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn a_killed_pop_keeps_the_last_job_of_a_list_whose_last_line_has_no_end() {
+        // It stood in the first copy as an empty line alone, and what was left of the old list behind it took it along.
+        let gone = format!("j0{}", "x".repeat(500));
+        for name in names("jobs.tsv") {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(&name);
+            let begun = held(&name, &format!("{gone}\nj1"), false);
+            std::fs::write(&p, &begun).unwrap();
+            let made = recorded(|| {
+                let mut keys = |_| Ok(vec![gone.clone()]);
+                crate::maint::take_out(&p, &Options::default(), &mut false, &mut keys, &|_| ())
+                    .unwrap();
+            });
+            let (r, mut n) = (dir.path().join(format!("r{name}")), 0);
+            kills(&begun, &made, &mut |state| {
+                assert!(read(&r, &r, &state).contains_key("j1"), "{name}: kill {n}");
+                n += 1;
+            });
         }
     }
 
