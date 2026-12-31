@@ -275,7 +275,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### What a killed program left at the end of a file can stay there
 - Kind: known limitation (proposed, not approved yet)
-- What the operator sees: half a line in a store stays through a `scrub` or `clear`, reads warn of it, and the row that the next `>>` appends is joined to it: it is lost, and the half
+- What the operator sees: half a line in a store stays through a `scrub`, or a `clear` of a store of one part, reads warn of it, and the row that the next `>>` appends is joined to it: it is lost, and the half
   line's key gets a wrong value. Of a block that is cut short in a compressed list of one column no job is given: `popitem` and `pop` exit 3 for them and `delete` exits 0 and leaves
   them, while reads show them, until another program has appended, or a `scrub`. Both only where something else has the file open, or where that cannot be told (a share, a Mac, another
   user's file).
@@ -303,8 +303,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: with room for the new content twice, a kill in a `scrub`, or in a `delete` or `pop` in a file of one column, leaves no
   other row missing, but for a job that another program is just adding (proposed, not approved yet): one written in two writes that part within its
-  name (`find`, awk or Python through a buffer, a block of `gzip -c >>`) is lost, and its pieces are jobs; seldom, one that lies across the end of a
-  page of 4 KiB, or ends right at one, is lost or cut (in a model at 4 of 21,457 places of a kill; 0.2.15 at 74 of 22,027), and in a compressed list
+  name (`find`, awk or Python through a buffer, a block of `gzip -c >>`) is lost, and its pieces are jobs; seldom, one at the end or the
+  start of a 4 KiB page of the file is lost or cut (in a model at 4 of 21,457 places of a kill; 0.2.15 at 74 of 22,027), and in a compressed list
   that such a program writes line end first the job in front of the one being added can be lost with it (0.2.15 too). In rare shapes a kill
   or a power cut can leave a row too many (a `.tsv.gz` job list whose last line has no end: `job1job1`), a
   deleted row again, an older value or a changed cell, and a power cut in a compressed part can lose a row. TSVZ.py since 5.31 does the same.

@@ -158,7 +158,10 @@ that programs append to with `>>`. The store format, handler protocol and docume
   `tsvz set` or `append` still cuts it off.
 - A `popitem`, `pop` or `delete` in a list, and a `scrub` or `clear`, take longer while something else has the file open (`tail -f`, a logger, another worker):
   under 1 ms on a plain list, some milliseconds on a compressed one or a store. So several workers on one list take fewer jobs a second: with four, up to a
-  quarter fewer on a plain list, about a third as many on a compressed one.
+  quarter fewer on a plain list, about a third as many on a compressed one. On a compressed list of many small blocks (one `gzip -c >>` for each job) a
+  `popitem`, `pop` or `delete` takes about half as long again, also when nothing else has it open.
+- On a compressed list that something else holds open one worker can lose more of the jobs that `gzip -c >>` adds at an even pace: 13 of 10,000, 0.2.15 none;
+  `tsvz append` loses none.
 - After bash's `printf "\nJOB" >>`, which leaves the last line open, each `popitem`, `pop` or `delete` waits 10 ms on a share, a Mac or another user's file,
   and so it does after `printf "\nJOB" | gzip -c >>` where something else has the list open: all workers together then take under 100 jobs a second, and a
   list that fills faster grows. Write the line end last (`echo JOB >>`; the first one behind a line that is still open joins it), or use `tsvz append`.
@@ -173,33 +176,22 @@ that programs append to with `>>`. The store format, handler protocol and docume
 **What a script would notice:**
 
 - A `popitem`, `pop` or `delete` in a list ends beside a program that goes on appending, and gives no job twice (0.2.15 gave up after three tries, exit 1).
-- A `popitem` gives the last whole job; a last line whose end is still to come is given only when nobody else has the list open or nothing is in front of it.
-  On a share, a Mac or another user's file it is waited for 10 ms, then is a job. In a compressed list a text that ends within a line (`bgzip`, `pbzip2`,
-  `pzstd`) is waited for while the file changes and what comes does not begin with a line end, and one that goes on so for 1 s is refused, exit 1. A program
-  within a line can still have the front of its job taken: where nothing is in front of it, or where it pauses over 10 ms.
-- A `pop` that is killed costs the job it takes and no other: what other programs have added stays in the list at every moment, also a last line whose end is
-  still to come. [Rare shapes](docs/limitations.md): a job just being added in several writes, one at the end of a 4 KiB page, and some compressed lists, where
-  two jobs can also be left joined.
-- Beside a `gzip -c >>` that is writing a block, they keep the block and take from what is in front of it, exit 3 where nothing is; a `delete` of a job inside
-  it exits 0 without deleting it (run it again once the writer is done). 0.2.15 lost the block's jobs, exit 0. Where nobody else has the list open (Linux, your
-  file, a local disk) the piece is damage, as before, and its whole lines are jobs.
-- On Linux, a local disk and your own file, a shell's `>>` now waits while a `popitem`, `pop`, `delete`, `scrub` or `clear` cuts the file: one worker lost none
-  of 30,400 jobs added so. A row [can still be lost](docs/limitations.md) where something else has the store open then (a logger,
-  `done >> store`, `tail -f`, `tsvz serve`, another worker), where an embedding program handles SIGURG, and on a share or a Mac. `tsvz append` loses none
-  (`... | tsvz append jobs.tsv -` for many).
-- Never write a list that workers take from with `>` (each `pop` can break a job): use `>>`, or `mv` another file there.
-- A `scrub`, or a `clear` of a store of one part, keeps the half line of a program that appends in blocks, as most do into a file; where nobody else has the
-  file open it goes, as before (so a row written with two `>>` can be lost). A kill or failed write midway can still cost that line, or leave its beginning as a
-  row. Stop the program first for `set`, `append`, a `clear` of a loose file or of several parts, and a `scrub` or `clear` of a
-  [compressed store](docs/limitations.md): they still break the line or lose the block.
-- A Ctrl-C, SIGTERM or SIGHUP while a `pop` or `popitem` takes its job from a list prints `interrupted (job7 was not given, but can be out of the file)`: put it
-  back with `tsvz append` if the list lost it.
-- A `scrub`, `pop` or `delete` refused for want of room says how much it takes, and changes nothing; a failed `pop` or `popitem` says where its job is
-  (`job1 was not given, and is in the file`).
-- A write that waits 5 s for a lock says so once on standard error and goes on waiting: another program holds it, or NFS's lock service does not answer, which
-  has no end. `-q` drops the message; under `ulimit -v` there is none.
-- On NFS without a lock service (`No locks available`) a write fails as before, and says what ends that: `systemctl start rpc-statd`, or mount with
-  `nolock` where one host alone writes.
+- A `popitem` gives the last whole job ([a line with no end yet](docs/silent-choices.md)). A job being written can still lose its front: with nothing in front
+  of it, where its beginning reads as a job being taken, with two `>>`, or with a pause over 10 ms. A compressed list that a program goes
+  on writing within a line for 1 s is refused, exit 1.
+- A killed `pop` in a list costs only the job it takes ([rare shapes](docs/limitations.md) aside).
+- Beside a `gzip -c >>` that is writing a block, they keep it and take from in front of it (else exit 3); a `delete` of a job inside it
+  exits 0 and leaves it: run it again once the writer is done. 0.2.15 lost the block's jobs.
+- A shell's `>>` now waits while a rewrite cuts the file, where nothing else has the store open (Linux, local disk, your file);
+  [else a row can still be lost](docs/limitations.md), but not by `tsvz append`.
+- Never write a list that workers take from with `>`: each `pop` can break a job ([limitations](docs/limitations.md)).
+- A `scrub`, or a `clear` of a store of one part, keeps an appending program's half line while it has the file open; a kill or failed write midway can still
+  cost that line, or leave a piece of it as a row. Stop the program first for every other write to the store, a `clear` of a loose file or of several parts,
+  and a `scrub` or `clear` of a [compressed store](docs/limitations.md): they still break the line or lose the block.
+- A Ctrl-C, SIGTERM or SIGHUP during a list's `pop` or `popitem` names the job, which can be out of the file.
+- A `scrub`, `pop` or `delete` refused for want of room changes nothing and says how much it takes; a failed `pop` or `popitem` says where its job is.
+- A write that waits 5 s for a lock says so once (not with `-q` or under `ulimit -v`) and goes on waiting; on NFS without a lock service a failed write says
+  what ends that.
 
 ## Upgrading to 0.2.15 from 0.2.14
 

@@ -695,8 +695,8 @@ fn twice(
 
 /// Write `text` from `at` on over what `file` holds there: what hides it first, up to the page in which the text ends, then that page, then the text in front
 /// of it. That page takes the place of the old one at once: so the last line of what others have appended, which has no end yet and is in no copy, is there at
-/// any time (it is a whole job where a program writes the line end in front, `printf "\njob" >> list`), but where it goes on from the page before. The line
-/// that sets a loose file's column count is there from the first page on.
+/// any time (it is a whole job where a program writes the line end in front, `printf "\njob" >> list`), but for one at the end or the start of a page, which a
+/// kill can lose. The line that sets a loose file's column count is there from the first page on.
 fn lay(file: &File, form: Form, text: &[u8], at: usize) -> io::Result<()> {
     let tail = form.tail(text);
     let end = text.len() + tail.len();
