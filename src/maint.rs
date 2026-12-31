@@ -2166,9 +2166,17 @@ pub(crate) fn take_out(
         let held = lock_to_read(&file, store)?;
         let (io, start) = (|e| Error::io(store, e), Instant::now());
         let (mut end, open, names) = loop {
-            let Some((end, open)) = list_end(&file, codec, at > 0).map_err(io)? else {
+            let Some((mut end, open)) = list_end(&file, codec, at > 0).map_err(io)? else {
                 return Err(kept_changing(store));
             };
+            // A line of several cells counts at once where nobody is known to hold the file, as up to 0.2.16: left as the first line it would set that many columns,
+            // and each later job of one cell be a deletion (loose::WithoutPlan puts a line in front of one that counts).
+            if open > end && at == 0 {
+                let line = inplace::bytes_at(&file, end, (open - end).min(4096) as usize);
+                if line.map_err(io)?.contains(&d) && !matches!(inplace::alone_or_not(&file), Some(None)) {
+                    end = open;
+                }
+            }
             let names = keys(end)?;
             if !names.is_empty() || open == end {
                 break (end, open, names);
@@ -4260,6 +4268,23 @@ mod tests {
         std::thread::sleep(JUST_WRITTEN * 2);
         assert_eq!(end(), (2, 3));
         lock::NO_LEASES.set(false);
+        parts::LEASES.with(|leases| leases.set(false));
+    }
+
+    #[cfg(all(feature = "cli", target_os = "linux"))]
+    #[test]
+    fn a_list_s_wide_last_line_that_was_just_written_sets_no_columns() {
+        // Left as the only line it made the list one of two columns: a job of one cell that came next was a deletion, and never given.
+        parts::LEASES.with(|leases| leases.set(true));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("jobs.tsv");
+        fs::write(&p, "a\nb\tx").unwrap();
+        let mut keys = |end| {
+            assert_eq!(end, 5);
+            Ok(vec!["a".to_string()])
+        };
+        take_out(&p, &opts(), &mut false, &mut keys, &|_| ()).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "b\nb\tx");
         parts::LEASES.with(|leases| leases.set(false));
     }
 
