@@ -219,8 +219,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   proposed, not approved yet.)
 
   The rows of a compressed block that such a program is writing in pieces (`gzip -c rows >> store`) are lost to an append, a `scrub` or a `clear` that comes between two of them:
-  from 0.2.17 on only where a `tsvz serve` or a program that uses the library appends, where its program pauses for more than 1 s, on a share whose clock is 2 s behind, or in a numbered part
-  (`s.tsvz.7.gz`) beside a file of the store's own name (proposed, not approved yet), and where the block begins while the command is already at work (a deferred entry, below).
+  from 0.2.17 on only where a `tsvz serve` or a program that uses the library appends, where its program pauses for more than 1 s, on a share whose clock is 2 s behind, or in a compressed numbered part
+  beside a plain file of the store's own name (`s.tsvz.7.gz` beside `s.tsvz`; proposed, not approved yet), and where the block begins while the command is already at work (a deferred entry, below).
 
   0.2.16, on CentOS 7 beside a shell loop that appends without a pause: none of 1,000 `scrub`s lost a row and none left the file longer (0.2.15: 1 of 200, and on a quiet machine others waited 1 s), and beside
   `gzip -c >>` for each row, some 1,400 a second, none of 1,200 (0.2.15: 7 of 1,200).

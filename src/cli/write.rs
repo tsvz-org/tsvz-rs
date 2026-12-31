@@ -42,11 +42,11 @@ pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
     let begun = Instant::now();
     let (mut size, mut since, mut told) = (None, begun, false);
     loop {
-        // (what cannot be looked at here fails as it is written to, which says so. The folder is listed for a store that has numbered parts alone: that takes a
-        // third longer in a folder of many files, for each command)
+        // (what cannot be looked at here fails as it is written to, which says so. The folder is listed for a compressed store, whose newest part can be a numbered
+        // one beside the store's own file, and for a store without that file: a plain one is not listed, which in a folder of 20,000 files would about double a `set`)
         let named = parts::unnumbered(&ctx.store).ok();
         let last = named
-            .filter(|part| part.path.is_file())
+            .filter(|part| part.codec.is_none() && part.path.is_file())
             .or_else(|| parts::list(&ctx.store).ok()?.pop());
         let Some((path, codec)) = last.and_then(|part| Some((part.path, part.codec?))) else {
             return Ok(());
@@ -428,8 +428,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let block = codec::encode_member(Codec::Gzip, b"a\t1\n").unwrap();
         for (store, part, listed) in [
-            ("s.tsvz.gz", "s.tsvz.gz", 0),
+            ("s.tsvz", "s.tsvz", 0),
             ("t.tsvz.gz", "t.tsvz.1.gz", 1),
+            ("u.tsvz.gz", "u.tsvz.gz", 1),
         ] {
             std::fs::write(dir.path().join(part), &block).unwrap();
             let store = dir.path().join(store);
