@@ -201,18 +201,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   or `gzip -c >>` one worker lost none of 30,400. Several workers hold the list open for each other, so that no shell can be kept waiting: beside one that adds a job every 6 ms
   four lost 5 of 76,000 (0.2.15: 7 of 76,000). `tsvz append` loses none. Of a line that a shell writes in two pieces (bash's `printf "\nJOB"`: the line
   end first) the first can go alone, and two jobs then stand on one line, seldom: with four workers 1 pair in 76,000 such jobs (0.2.15: 1 as well; 7 in 60,000 on another
-  machine; proposed, not approved yet). On a share, a Mac or another user's file, where nothing tells whether a program is within the last line, that line is a job as it
+  machine). On a share, a Mac or another user's file, where nothing tells whether a program is within the last line, that line is a job as it
   stands, as in 0.2.15: beside a program that writes each line in two halves, 1 ms apart, one worker lost 195 of 6,720 jobs so (0.2.15: 282 of 5,420), four 2,727 of 17,901
-  (2,662 of 17,641; proposed, not approved yet). There a `pop`, `popitem` or `delete` also goes on where 0.2.15 gave up (exit 1), as a job had come meanwhile. On NFS
+  (2,662 of 17,641). There a `pop`, `popitem` or `delete` also goes on where 0.2.15 gave up (exit 1), as a job had come meanwhile. On NFS
   (v3 and v4.1, CentOS 7, the shell on the same client, `echo JOB >>` and `printf "\nJOB" >>`, one worker and four) 10 of 3,684 jobs were lost, six of them as three joined pairs
-  (0.2.15: 12 of 3,701, two pairs, and 6,402 calls refused); in another user's list beside `printf "\nJOB" >>` four workers lost 8 of 13,321 (0.2.15: 2 of 13,276, 54 calls refused;
-  proposed, not approved yet). **On NFSv4.1 with CentOS 7 as the client several workers on one list can hang for minutes,** or end with `Bad file descriptor` or `Input/output error`
+  (0.2.15: 12 of 3,701, two pairs, and 6,402 calls refused); in another user's list beside `printf "\nJOB" >>` four workers lost 8 of 13,321 (0.2.15: 2 of 13,276, 54 calls refused). **On NFSv4.1 with CentOS 7 as the client several workers on one list can hang for minutes,** or end with `Bad file descriptor` or `Input/output error`
   (0.2.15 too): its kernel then fails to give back what the server had left to it (`nfs4_handle_delegation_recall_error` in its log). The way out: mount it as
   NFSv3 (none hung in five runs). `sysctl fs.leases-enable=0` on the server, before the share is mounted, ended it too (one run), but it takes the leases from every program of
-  that host: `tsvz` then takes each file on its own disks as if somebody had it open: what a killed program left at the end stays there, and a last job without a line end is left
-  (proposed, not approved yet). In the instant of the cut (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
-  a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. (This sentence too is
-  proposed, not approved yet.)
+  that host: `tsvz` then takes each file on its own disks as if somebody had it open: what a killed program left at the end stays there, and a last job without a line end is left.
+  In the instant of the cut (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
+  a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again.
 
   0.2.16, on CentOS 7 beside a shell loop that appends without a pause: none of 1,000 `scrub`s lost a row and none left the file longer (0.2.15: 1 of 200, and on a quiet machine others waited 1 s), and beside
   `gzip -c >>` for each row, some 1,400 a second, none of 1,200 (0.2.15: 7 of 1,200).
@@ -256,6 +254,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   as first built. Widened to even rows, 4,000 to 10,000 a second: chief's decision C1814, 2026-12-29, not the user's words; to undo: "both wait for a cut that
   knows an even stream and cuts right behind a row there". The cut built anew, its other figures, the file left longer and what another host appends: the main
   session's calls of 2026-12-28 and 2026-12-29, not the user's words.
+  What 0.2.16 says of job lists, of an open last line, of NFS and of `tar` in the instant of a cut: chief's decision C1918, 2026-12-31, not the user's words; to undo: "0.2.16 gives up on a
+  share where a job came meanwhile, as 0.2.15".
 
 ### One long pause can make a `scrub` wait 1 s and leave the file longer
 - Kind: deferred
@@ -286,7 +286,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Noted: 2026-12-30.
 
 ### What a killed program left at the end of a file can stay there
-- Kind: known limitation (proposed, not approved yet)
+- Kind: known limitation
 - What the operator sees: half a line in a store stays through a `scrub`, or a `clear` of a store of one part, reads warn of it, and the row that the next `>>` appends is joined to it: it is lost, and the half
   line's key gets a wrong value. Of a block that is cut short in a compressed list of one column no job is given: `popitem` and `pop` exit 3 for them and `delete` exits 0 and leaves
   them, while reads show them, until another program has appended, or a `scrub`. Both only where something else has the file open, or where that cannot be told (a share, a Mac, another
@@ -294,31 +294,34 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - The way out: `tsvz set` or `append` for half a line, `scrub` for a block.
 - Why: it looks like a write that is under way, and only on a disk of the machine's own can Linux tell that nobody has the file open.
 - Revisit when: somebody loses a row so.
+- Approved: chief's decision C1919, 2026-12-31, not the user's words. The user did not ask for it. To undo, the user says: "a scrub cuts it off, whoever has the file open".
 
 ### A job list that is written with `>` while workers take from it loses jobs
-- Kind: known limitation (proposed, not approved yet)
+- Kind: known limitation
 - What the operator sees: a program that writes a list with `>` (`find ... > jobs.tsv &`) goes on where it was as each `pop`, `popitem` or `delete` rewrites the file: zero bytes stand within
   a line, and that line reads as another job. A job is lost, or one that nobody wrote is given, at many of the pops made while it writes. 0.2.15 and TSVZ.py 5.36 do it too.
 - The way out: write the list with `>>`, or under another name and `mv` it there.
 - Why: a program without `O_APPEND` writes at a place of its own, which a rewrite of the file does not move.
 - Revisit when: somebody loses a job so.
+- Approved: chief's decision C1919, 2026-12-31, not the user's words. The user did not ask for it. No undo is known.
 
 ### A `scrub` of a store of several parts can be refused in a user namespace
-- Kind: known limitation (proposed, not approved yet)
+- Kind: known limitation
 - What the operator sees: in a rootless container, or a service with `PrivateUsers=`, a `scrub` of a store of three parts or more exits 1 and writes nothing where a part's owner or group may have
   no number there (`ls -n` shows 65534) and its group may do other than all others (0640, 0660).
 - The way out: scrub outside the namespace, or first take the parts before the newest from their group (`chmod g=o`).
 - Why: every user and group without a number there reads as one and the same, so that nothing says who may read the rows that would go into one part.
 - Revisit when: somebody needs that `scrub` inside such a namespace.
+- Approved: chief's decision C1920, 2026-12-31, not the user's words. The user did not ask for it. To undo, the user says: "in such a namespace the scrub goes on and the new part gets no more rights for its group than for all others, with one line that says so".
 
 ### A rewrite that is killed, or cut by a power failure, can in rare shapes leave a row too many or an old one
 - Kind: known limitation
 - What the operator sees: with room for the new content twice, a kill in a `scrub`, or in a `delete` or `pop` in a file of one column, leaves no
-  other row missing, but for a job that another program is just adding (proposed, not approved yet): one written in two writes that part within its
+  other row missing, but for a job that another program is just adding: one written in two writes that part within its
   name (`find`, awk or Python through a buffer, a block of `gzip -c >>`) is lost, and its pieces are jobs; seldom, one at the end or the
   start of a 4 KiB page of the file is lost or cut (in a model at 4 of 21,457 places of a kill; 0.2.15 at 74 of 22,027), and in a compressed list
   that such a program writes line end first the job in front of the one being added can be lost with it (0.2.15 too). The job that a killed `pop` was taking is gone where it was out of
-  the file and not yet printed: a moment on a local disk, some 1 s on a network mount beside a program that appends (0.2.16: 187 of 200 kills on NFSv3; proposed, not approved yet). In rare shapes a kill
+  the file and not yet printed: a moment on a local disk, some 1 s on a network mount beside a program that appends (0.2.16: 187 of 200 kills on NFSv3). In rare shapes a kill
   or a power cut can leave a row too many (a `.tsv.gz` job list whose last line has no end: `job1job1`), a
   deleted row again, an older value or a changed cell, and a power cut in a compressed part can lose a row. TSVZ.py since 5.31 does the same.
   And where more than 4 KiB of rows come from a program that takes no lock (`>>`) in the moment before the new content is first written, some 0.1 ms, a key that they
@@ -332,6 +335,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1640, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "look for a rewrite that leaves none of these".
   The sentence on more than 4 KiB of rows: chief's decision C1730, 2026-12-28, not the user's words. The sentence on zero bytes on a share: the main session's
   call of 2026-12-28, not the user's words.
+  The sentences on a job that another program is adding, and on the job that a killed `pop` was taking: chief's decision C1918, 2026-12-31, not the user's words; to undo as above.
 
 ### On a share that is mounted `sync` a killed rewrite can leave a line that nobody wrote
 - Kind: known limitation
@@ -383,7 +387,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   written anew at an append". The other three (`.bz2`, `.xz`, `.zst`): chief's decision C1768, 2026-12-28, not the user's words; to undo: "the entry names .gz alone".
 
 ### After a killed `scrub` a compressed store that stops at damage takes a row that no read shows
-- Kind: known limitation (proposed, not approved yet)
+- Kind: known limitation
 - What the operator sees: a compressed store (`.tsvz.gz`, `.tsvz.zst`, `.tsvz.bz2`, `.tsvz.xz`, or one of the `.csvz`, `.nsvz` and `.psvz` kind) under `#_on_corruption_# stop` can read
   as damaged after a killed `scrub`. A `set` exits 0 then, but no read shows its row, and the next `scrub` drops it; the `.damaged-` copy that this one leaves keeps its bytes,
   but a read of it stops at the same place. 0.2.14 does the same.
@@ -392,6 +396,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   `#_on_corruption_#` line stand before it, and to find them it would have to read the whole store, each time. TSVZ.py does the same.
 - Revisit when: somebody loses a row so.
 - Noted: 2026-12-28.
+- Approved: chief's decision C1921, 2026-12-31, not the user's words (deferred before; as TSVZ's since C1516). To undo, the user says: "a set reads the whole store under on_corruption stop before it appends".
 
 ### A rewrite on a share whose server writes each block anew can fail after its copy is there
 - Kind: known limitation
