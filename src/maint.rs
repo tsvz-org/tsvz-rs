@@ -2173,7 +2173,9 @@ pub(crate) fn take_out(
             // and each later job of one cell be a deletion (loose::WithoutPlan puts a line in front of one that counts).
             if open > end && at == 0 {
                 let line = inplace::bytes_at(&file, end, (open - end).min(4096) as usize);
-                if line.map_err(io)?.contains(&d) && !matches!(inplace::alone_or_not(&file), Some(None)) {
+                if line.map_err(io)?.contains(&d)
+                    && !matches!(inplace::alone_or_not(&file), Some(None))
+                {
                     end = open;
                 }
             }
@@ -4250,8 +4252,8 @@ mod tests {
                 });
                 let mut keys = |end| {
                     let text = fs::read_to_string(&p).unwrap();
-                    let jobs = text[..end as usize].lines().filter(|l| !l.starts_with('#'));
-                    given = jobs.last().map(str::to_string);
+                    let mut jobs = text[..end as usize].lines().filter(|l| !l.starts_with('#'));
+                    given = jobs.next_back().map(str::to_string);
                     Ok(given.clone().into_iter().collect())
                 };
                 take_out(&p, &opts(), &mut false, &mut keys, &|_| ()).unwrap();
