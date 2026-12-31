@@ -2073,8 +2073,9 @@ fn kept_changing(store: &Path) -> Error {
 /// leaves, and a text that ends within a line is waited for, as the rest of that line can come in the next member (bgzip, pbzip2 and pzstd end one
 /// anywhere): until it stands still for [`HOLD_STILL`] or what comes begins with a line end, [`LONGEST`](inplace::LONGEST) at most, then None. In a plain
 /// one it is the last line without its end, which is left to its program. Where nobody else has the file open that program is gone, and all that is there
-/// counts, a member that is not all there as damage. Where no lease tells whether somebody has ([`inplace::alone_or_not`]), a line without its end counts at once, as up to
-/// 0.2.15: a wait for each took two thirds of the jobs a second, and the job that came meanwhile, left without its end, could be joined to the next. (A member that a killed program left
+/// counts, a member that is not all there as damage, a line without its end once the file has been still for [`JUST_WRITTEN`]. On a disk of this host's own where no lease
+/// tells whether somebody has ([`inplace::alone_or_not`]) such a line is left too; on a share and on a Mac, where none is asked for, it counts at once, as up to 0.2.15: a wait
+/// for each took two thirds of the jobs a second, and the job that came meanwhile, left without its end, could be joined to the next. (A member that a killed program left
 /// there stays until another stands behind it.) So a `pop` ends beside a program that goes on appending, whatever it writes.
 /// The second figure is where the file ends with a line that is left to its program; else it is the first again. `again`: a second try, as that line went on
 /// under the first one: it is left then, whatever a lease tells.
@@ -2112,54 +2113,32 @@ fn list_end(file: &File, codec: Option<Codec>, again: bool) -> io::Result<Option
             }
         }
     }
-    let start = Instant::now();
-    loop {
-        let (size, line) = last_line(file)?;
-        // (None: another program cuts it, which the rewrite finds)
-        let Some(open) = line.filter(|line| *line < size) else {
-            return Ok(Some((size, size)));
+    let (size, line) = last_line(file)?;
+    // (None: another program cuts it, which the rewrite finds)
+    let Some(open) = line.filter(|line| *line < size) else {
+        return Ok(Some((size, size)));
+    };
+    // Somebody has it open, or can come back to it, as a program can write a job in two commands (`printf job >> list; echo "$n" >> list`): only where there is
+    // nothing to take in front of that line, or it reads as what is taken, it is a job ([`take_out`]; what comes next shows whether it goes on: inplace::goes_on).
+    let left = again
+        || match inplace::alone_or_not(file) {
+            Some(None) => true,
+            None => parts::local(file),
+            // (one of more than a page does not go over the old content in one page: a kill can cut it short)
+            Some(Some(_alone)) => size - open <= 4096 && just_written(file)?.is_some(),
         };
-        // Somebody has it open: only where there is nothing to take in front of that line, or it reads as what is taken, it is a job as it stands (what comes next
-        // shows whether it goes on: inplace::goes_on).
-        let left = if again {
-            true
-        } else {
-            match inplace::alone_or_not(file) {
-                Some(None) => true,
-                None => parts::local(file),
-                // Nobody has it: it is a job once the file has been still for a moment, as a program can write one in two commands (`printf job >> list;
-                // echo "$n" >> list`). Where there is one in front of it, that is taken meanwhile.
-                Some(Some(alone)) => {
-                    drop(alone);
-                    let age = file.metadata()?.modified()?.elapsed().ok();
-                    match age.and_then(|age| JUST_WRITTEN.checked_sub(age)) {
-                        None => false,
-                        // (one of more than a page does not go over the old content in one page: a kill can cut it short)
-                        Some(_) if size - open > 4096 => false,
-                        Some(_) if after_a_job(file, open)? => true,
-                        Some(wait) if start.elapsed() < inplace::LONGEST => {
-                            std::thread::sleep(wait);
-                            continue;
-                        }
-                        Some(_) => true,
-                    }
-                }
-            }
-        };
-        return Ok(Some((if left { open } else { size }, size)));
-    }
+    Ok(Some((if left { open } else { size }, size)))
 }
 
 /// How long a job list has to have been still for its last line without an end to be a job (TSVZ.py's since 5.38).
 #[cfg(feature = "cli")]
 const JUST_WRITTEN: Duration = Duration::from_millis(30);
 
-/// Whether something but line ends stands in the 4 KiB in front of `at`.
+/// How long it is until then, by the file's time; None where it has been still as long.
 #[cfg(feature = "cli")]
-fn after_a_job(file: &File, at: u64) -> io::Result<bool> {
-    let from = at.saturating_sub(4096);
-    let front = inplace::bytes_at(file, from, (at - from) as usize)?;
-    Ok(front.iter().any(|&b| b != b'\n'))
+fn just_written(file: &File) -> io::Result<Option<Duration>> {
+    let age = file.metadata()?.modified()?.elapsed().ok();
+    Ok(age.and_then(|age| JUST_WRITTEN.checked_sub(age)))
 }
 
 /// Rewrite a loose file of one column without the lines of some keys (its `delete`, `pop` and
@@ -2185,20 +2164,28 @@ pub(crate) fn take_out(
             file => file?,
         };
         let held = lock_to_read(&file, store)?;
-        let whole = list_end(&file, codec, at > 0).map_err(|e| Error::io(store, e))?;
-        let Some((mut end, open)) = whole else {
-            return Err(kept_changing(store));
+        let (io, start) = (|e| Error::io(store, e), Instant::now());
+        let (mut end, open, names) = loop {
+            let Some((end, open)) = list_end(&file, codec, at > 0).map_err(io)? else {
+                return Err(kept_changing(store));
+            };
+            let names = keys(end)?;
+            if !names.is_empty() || open == end {
+                break (end, open, names);
+            }
+            // (nothing to take in front of the line whose end is still to come: that one can be it, once the file is still)
+            let names = keys(open)?;
+            match just_written(&file).map_err(io)? {
+                Some(wait) if !names.is_empty() && start.elapsed() < inplace::LONGEST => {
+                    std::thread::sleep(wait)
+                }
+                _ => break (open, open, names),
+            }
         };
-        let mut names = keys(end)?;
-        if names.is_empty() && open > end {
-            // (nothing to take in front of the line whose end is still to come: that one can be it)
-            end = open;
-            names = keys(end)?;
-        }
         let first = names.first().cloned().unwrap_or_default();
         let plan = loose::WithoutPlan::new(d, names.into_iter().collect());
         let line = inplace::bytes_at(&file, end, (open - end) as usize);
-        if plan.takes(&line.map_err(|e| Error::io(store, e))?) {
+        if plan.takes(&line.map_err(io)?) {
             end = open; // (it goes with the others of its name, or it was named)
         }
         let plan = Arc::new(Mutex::new(plan));
@@ -3823,9 +3810,8 @@ mod tests {
 
     #[test]
     #[cfg(all(feature = "cli", target_os = "linux"))]
-    fn a_last_line_of_another_users_list_is_a_job_at_once() {
-        // No lease of it is ever had, so that a refusal says nothing, as on a share: it was waited for, 10 ms for each `popitem`, and a list that `printf '\njob'` filled
-        // was emptied at a third of the pace. (It takes root, which alone can be another user for a while.)
+    fn a_last_line_of_another_users_list_is_left_while_there_is_another_job() {
+        // No lease of it is ever had, so that a refusal says nothing of who has it open: one look tells. (It takes root, which alone can be another user for a while.)
         // SAFETY: the call only reads.
         if unsafe { libc::geteuid() } != 0 {
             return;
@@ -3846,7 +3832,7 @@ mod tests {
             });
             (list_end(&file, None, false).unwrap(), looks.get())
         });
-        assert_eq!(end.join().unwrap(), (Some((7, 7)), 1));
+        assert_eq!(end.join().unwrap(), (Some((5, 7)), 1));
     }
 
     #[test]
@@ -4239,15 +4225,28 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
-        // (just written: left where there is a job in front of it, waited for where there is none; this process can be held up for 30 ms, so once in ten)
+        // (just written: left where there is a job in front of it; this process can be held up for 30 ms, so once in ten)
         assert!((0..10).any(|_| {
             written("a\nb");
             end() == (2, 3)
         }));
+        // (the only job, whose program ends it after 10 ms, while another worker has the list open)
         assert!((0..10).any(|_| {
             written("b");
-            let begun = Instant::now();
-            end() == (1, 1) && begun.elapsed() >= JUST_WRITTEN / 2
+            let (_other, mut given) = (File::open(&p).unwrap(), None);
+            let mut rest = File::options().append(true).open(&p).unwrap();
+            let rest = std::thread::spawn(move || {
+                std::thread::sleep(JUST_WRITTEN / 3);
+                std::io::Write::write_all(&mut rest, b"7\n").unwrap();
+            });
+            let mut keys = |end| {
+                let text = fs::read_to_string(&p).unwrap();
+                given = text[..end as usize].lines().last().map(str::to_string);
+                Ok(given.clone().into_iter().collect())
+            };
+            take_out(&p, &opts(), &mut false, &mut keys, &|_| ()).unwrap();
+            rest.join().unwrap();
+            given.as_deref() == Some("b7") && fs::read(&p).unwrap().is_empty()
         }));
         written("a\nb");
         std::thread::sleep(JUST_WRITTEN * 2);

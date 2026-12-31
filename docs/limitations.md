@@ -204,8 +204,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   machine; proposed, not approved yet). On a share or a Mac, where nothing tells whether a program is within the last line, that line is a job as it
   stands, as in 0.2.15: beside a program that writes each line in two halves, 1 ms apart, one worker lost 195 of 6,720 jobs so (0.2.15: 282 of 5,420), four 2,727 of 17,901
   (2,662 of 17,641; proposed, not approved yet). On a disk of the machine's own, from 0.2.17 on, such a line is a job once the file has been still for 30 ms where nobody has it
-  open (a job that a script writes with two commands, `printf job >> jobs.tsv; echo "$n" >> jobs.tsv`, can be taken half only where more than that passes between them, where it is longer than 4 KiB, which is taken as before, or where several workers take from the list: one
-  lost 2 of 12,000 such jobs, four 51 and 69 in two runs; 0.2.16 15, and 54 and 94), and in
+  open (a job that a script writes with two commands, `printf 'job ' >> jobs.tsv; date >> jobs.tsv`, can be taken half where more than that passes between them, where it is longer than 4 KiB, which is taken as before, or, seldom, where several workers take from the list: of one that
+  they emptied as fast as a bash script filled it one worker lost none of 1,005 such jobs, four 6 of 993; 0.2.16 144 of 1,005 and 410 of 995; where both commands are the shell's own, `printf` and `echo`, none
+  of 3,600 in either. A `tsvz set` or `append` that comes
+  between the two commands ends the line, and on ext3, whose file times are whole seconds, such a job is taken half, both as before), and in
   another user's file, where that cannot be told, it is left while there is another job to take (proposed, not approved yet). There a `pop`, `popitem` or `delete` also goes on where 0.2.15 gave up (exit 1), as a job had come meanwhile. On NFS
   (v3 and v4.1, CentOS 7, the shell on the same client, `echo JOB >>` and `printf "\nJOB" >>`, one worker and four) 10 of 3,684 jobs were lost, six of them as three joined pairs
   (0.2.15: 12 of 3,701, two pairs, and 6,402 calls refused); in another user's list beside `printf "\nJOB" >>` four workers lost 8 of 13,321 (0.2.15: 2 of 13,276, 54 calls refused;
@@ -217,8 +219,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   proposed, not approved yet.)
 
   The rows of a compressed block that such a program is writing in pieces (`gzip -c rows >> store`) are lost to an append, a `scrub` or a `clear` that comes between two of them:
-  from 0.2.17 on only where a `tsvz serve` or a program that uses the library appends, where the block begins while the command is already at work (a `popitem` first reads the whole
-  store), where its program pauses for more than 1 s, or on a share whose clock is 2 s behind (proposed, not approved yet).
+  from 0.2.17 on only where a `tsvz serve` or a program that uses the library appends, where its program pauses for more than 1 s, on a share whose clock is 2 s behind, or in a numbered part
+  (`s.tsvz.7.gz`) beside a file of the store's own name (proposed, not approved yet), and where the block begins while the command is already at work (a deferred entry, below).
 
   0.2.16, on CentOS 7 beside a shell loop that appends without a pause: none of 1,000 `scrub`s lost a row and none left the file longer (0.2.15: 1 of 200, and on a quiet machine others waited 1 s), and beside
   `gzip -c >>` for each row, some 1,400 a second, none of 1,200 (0.2.15: 7 of 1,200).
@@ -271,15 +273,26 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: the next version.
 - Noted: 2026-12-29.
 
-### A `scrub` or `clear` of a compressed file can lose a block that begins while it is at work
+### A command on a compressed file can lose a block that begins while it is at work
 - Kind: deferred
-- What the operator sees: a `scrub` or `clear` waits for a block that a program is just writing (0.2.17), but a block that begins while it is at work can be cut in two: exit 0, and the
-  rows of that block are gone (beside blocks of 400 rows in three pieces, 1 ms apart, 5 to 30 ms between the blocks, 1,316 of 3,000,000 rows in 3,025 `scrub`s; without the wait 5,821
-  in 3,097; TSVZ.py 5.36 none in 158). A `pop`, `popitem` or `delete` in a list of one column keeps such a block (0.2.16).
+- What the operator sees: a command that writes waits for a block that a program is just writing (0.2.17), but a block that begins while the command is at work can be cut in two: exit 0, and the
+  rows of that block are gone. A `set` is at work for some 0.1 ms, a `pop`, `popitem`, `setdefault` or `scrub` as long as it reads the store. Beside blocks of 20 to 600 rows in 2 to 20 pieces, 2 to
+  30 ms between the blocks, `set`s without a pause lost 12,060 of 227,039 rows (0.2.16: 142,082 of 245,485), `popitem`s 12,020 of 206,881 (17,614 of 205,681); beside blocks of 400 rows in three pieces
+  3,025 `scrub`s 1,316 of 3,000,000 rows; without the wait 5,821 in 3,097; TSVZ.py 5.36 none in 158. A `pop`, `popitem` or `delete` in a list of one column keeps such a block (0.2.16).
 - The way out: `... | tsvz append s.tsvz.gz -`, or stop the writer for the scrub.
 - Why: a member that is not all there looks like one that a killed program left. Whether somebody still has the file open tells them apart, but only on a disk of the machine's own.
-- Revisit when: the next version, which is to read a compressed file as far as it is whole, as a `pop` from a list does.
+- Revisit when: the next version, which is to read a compressed file as far as it is whole, as a `pop` from a list does, and to look once more under the lock before it appends (tried: `popitem`s then
+  lost 2,880 of 214,601 rows for 10,161).
 - Noted: 2026-12-30.
+
+### An append between two blocks of bgzip, pbzip2 or pzstd cuts a row in two
+- Kind: deferred
+- What the operator sees: these programs end a block anywhere, also within a line, whose rest comes in the next one. A `tsvz` command that appends between the two ends the line there: the
+  row is gone, its beginning can be a row of its own, and its rest is another (`set`s without a pause beside blocks of 700 bytes, 1 ms apart: 671 of 162,000 rows gone, 115 made up; 0.2.16: 799 and 113).
+- The way out: `... | tsvz append s.tsvz.gz -`, or stop the commands while such a program writes.
+- Why: the command looks whether the last block is whole, not whether its text ends a line.
+- Revisit when: the next version: TSVZ.py 5.38 waits for the next block too.
+- Noted: 2026-12-31.
 
 ### Beside a program that appends in blocks a read can miss a row, or see one that nobody wrote, while a `scrub` cuts the file
 - Kind: deferred
@@ -343,7 +356,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   other row missing, but for a job that another program is just adding (proposed, not approved yet): one written in two writes that part within its
   name (`find`, awk or Python through a buffer, a block of `gzip -c >>`) is lost, and its pieces are jobs; seldom, one at the end or the
   start of a 4 KiB page of the file is lost or cut (in a model at 4 of 21,457 places of a kill; 0.2.15 at 74 of 22,027; from 0.2.17 on also where that job was
-  written within the last 30 ms without its line end and nobody has the list open), and in a compressed list
+  written within the last 30 ms without its line end: beside a program that writes the line end first, of 1,000 `popitem`s of six workers that were killed in their first 6 ms 39 lost a job, their own or
+  this one; 0.2.16 29), and in a compressed list
   that such a program writes line end first the job in front of the one being added can be lost with it (0.2.15 too). The job that a killed `pop` was taking is gone where it was out of
   the file and not yet printed: a moment on a local disk, some 1 s on a network mount beside a program that appends (0.2.16: 187 of 200 kills on NFSv3; proposed, not approved yet). In rare shapes a kill
   or a power cut can leave a row too many (a `.tsv.gz` job list whose last line has no end: `job1job1`), a

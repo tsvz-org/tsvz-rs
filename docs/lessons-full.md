@@ -1013,7 +1013,7 @@ entries go last, in the same commit as the change:
 - Lesson: wait before you hold, open or promise anything; who already holds others' work does not wait.
 
 ## 2026-12-31 A job line without its end is a job once the file is still
-- Changed: on a disk of the machine's own, the last line of a list that has no end is a job once the file has been still for 30 ms where nobody has it open (waited for where there is no other job); where nothing tells who has it open it is left while there is another job. A line of more than 4 KiB is taken as it stands.
+- Changed: on a disk of the machine's own, the last line of a list that has no end is a job once the file has been still for 30 ms where nobody has it open (waited for where there is no other job, also where another worker has the list open); where nothing tells who has it open it is left while there is another job. A line of more than 4 KiB is taken as it stands.
 - Why we had to change: a shell that writes a job with two commands has the file open for neither of the gap, and the job was taken half.
 - Original design was wrong because: it took "nobody has it open" for "nothing more comes".
 - Lesson: that no program has a file open does not say that the writing is over: a writer can be between two commands.
