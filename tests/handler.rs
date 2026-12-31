@@ -1732,6 +1732,14 @@ fn a_rewrite_whose_write_fails_leaves_the_file_as_it_was() {
         let what = format!("{bad} {errno}: {said}");
         assert_eq!(said.contains("the part can be damaged"), damaged, "{what}");
     }
+    // A row that is being written is blanked for the first copy: where that fails, it is written back, for its program to go on with it. (The first call is the byte
+    // that waits for an append at work, whose failure is passed over.)
+    let half = twice.clone() + "half\tva";
+    for bad in 2..=8 {
+        let vars = [("SHIM_BAD", bad), ("SHIM_ERRNO", libc::EIO)];
+        let (left, said) = scrub(&half, &vars.map(|(name, n)| (name, n.to_string())));
+        assert!(left == half, "{bad}: {said}");
+    }
     // A row that comes just before the copy's place stays, and of that place no piece: what is appended next would go on its line.
     let (left, said) = scrub(&twice, &[("SHIM_ROW", "w\t1\n".into())]);
     assert!(left == twice.clone() + "w\t1\n", "{said}");

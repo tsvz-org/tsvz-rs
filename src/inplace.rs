@@ -434,6 +434,7 @@ pub(crate) fn over(
         stays: old.len() as u64,
         end: old.len() as u64,
         old: None,
+        half: None,
     };
     let known = new.bytes.len();
     if at < new.bytes.len() {
@@ -482,6 +483,8 @@ struct Ends {
     end: u64,
     /// What stood between the first two, once the new content begins to go over that.
     old: Option<Vec<u8>>,
+    /// The line without its end that was blanked for the first copy, and where.
+    half: Option<(u64, Vec<u8>)>,
 }
 
 impl Ends {
@@ -505,9 +508,12 @@ impl Ends {
             now.is_ok_and(|now| now == old) && synced(file).is_ok()
         });
         let end = std::mem::replace(&mut self.end, self.stays);
-        there
+        let whole = there
             && (end == self.stays
-                || cut(file, form, self.stays, Vec::new(), end, Beside::Nobody).is_ok())
+                || cut(file, form, self.stays, Vec::new(), end, Beside::Nobody).is_ok());
+        // (a line that another program is within goes where it was, for that to go on with it)
+        let half = self.half.take();
+        whole && half.is_none_or(|(at, line)| write_at(file, &line, at).is_ok())
     }
 }
 
@@ -556,6 +562,8 @@ fn twice(
     meanwhile("looked");
     if line < now.end as usize {
         // (it would be a row with the end that the copy gives it)
+        let half = bytes_at(file, line as u64, now.end as usize - line)?;
+        now.half = Some((line as u64, half));
         write_at(file, &vec![b'\n'; now.end as usize - line], line as u64)?;
     }
     meanwhile("places");
@@ -2137,6 +2145,7 @@ pub(crate) mod tests {
             stays: 4,
             end: 4,
             old: None,
+            half: None,
         };
         // (one row came since the read, and one comes once the old content is kept: the write is still to come)
         let other = p.clone();
