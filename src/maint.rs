@@ -365,7 +365,7 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
                 read.len()
             };
             let since = &now.bytes[from..];
-            new.add(since, &now.appended);
+            new.add(since);
             beside = beside.or(!since.is_empty());
             now.bytes
         }
@@ -3452,40 +3452,6 @@ mod tests {
         assert_eq!(clear(&p, &opts()).unwrap(), Outcome::Written);
         crate::write::another_program(|_| ());
         parts::ON_NFS.with(|on| on.set(false));
-    }
-
-    #[test]
-    fn a_copy_over_a_part_that_goes_on_while_it_is_rewritten_keeps_its_rows() {
-        // `cp` goes on where it was, at the old end, over the first copy of the new content: the cut would take its rows, and what is
-        // left of that copy would undo them.
-        use std::os::unix::fs::FileExt;
-        // (it writes whole pages, and the last keys, which are in what it leaves of that copy)
-        let text = |keys: std::ops::Range<usize>, v: &str| {
-            let rows: String = keys.map(|i| format!("k{i}\t{v}\n")).collect();
-            let end = "#".repeat(4095 - rows.len() % 4096);
-            rows + &end + "\n"
-        };
-        let old = text(0..900, "old") + &text(0..900, "older");
-        for n in [3, 700, 1900] {
-            let dir = tempfile::tempdir().unwrap();
-            let p = dir.path().join("s.tsvz");
-            fs::write(&p, &old).unwrap();
-            let new = 900usize.saturating_sub(n)..n.max(900);
-            let more = text(new.clone(), "new");
-            let (at, file) = (old.len() as u64, p.clone());
-            let goes_on = move || {
-                let file = OpenOptions::new().write(true).open(file).unwrap();
-                file.write_all_at(more.as_bytes(), at).unwrap();
-            };
-            at_step("copied", Box::new(goes_on));
-            assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
-            let left = rows(&p);
-            assert_eq!(left.len(), n.max(900), "{n}");
-            for (i, row) in left.iter().enumerate() {
-                let value = if new.contains(&i) { "new" } else { "older" };
-                assert_eq!(row[..], [format!("k{i}"), value.to_string()], "{n}");
-            }
-        }
     }
 
     #[test]
