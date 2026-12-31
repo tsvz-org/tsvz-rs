@@ -2134,7 +2134,7 @@ fn list_end(file: &File, codec: Option<Codec>, again: bool) -> io::Result<Option
                     let age = file.metadata()?.modified()?.elapsed().ok();
                     match age.and_then(|age| JUST_WRITTEN.checked_sub(age)) {
                         None => false,
-                        // (what is left of a line of more than a page the cut moves in one write, which a kill can cut short)
+                        // (one of more than a page does not go over the old content in one page: a kill can cut it short)
                         Some(_) if size - open > 4096 => false,
                         Some(_) if after_a_job(file, open)? => true,
                         Some(wait) if start.elapsed() < inplace::LONGEST => {
@@ -4252,7 +4252,7 @@ mod tests {
         written("a\nb");
         std::thread::sleep(JUST_WRITTEN * 2);
         assert_eq!(end(), (3, 3));
-        // A line of more than a page is taken as it stands: left, it would be moved in one write, which a kill can cut short.
+        // A line of more than a page is taken as it stands: left, it would go over the old content in several pages, and a kill can cut it short.
         written(&("a\n".to_string() + &"b".repeat(5000)));
         assert_eq!(end(), (5002, 5002));
         // Where no lease tells who has it (another user's file), it is left to its program where there is a job in front of it.
