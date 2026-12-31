@@ -319,6 +319,8 @@ struct How<'a> {
     /// The parts whose rows the new content holds, where there are several: the part is made no more open than any of
     /// them ([`narrow`]). It is as open as before again only where it surely holds none of those rows.
     rows_of: &'a [parts::Part],
+    /// What these were as they were read.
+    read: &'a [Stamp],
     /// Set where the old content has gone, or could not be put back after an error ([`inplace::over`]): a row that the new one does
     /// not hold can be out of the part, also where the rewrite fails.
     touched: Option<&'a mut bool>,
@@ -378,7 +380,9 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
     }
     // From here on a Ctrl-C waits until the part is whole again, no longer than its content, with the mode of the rows in it.
     uninterrupted(|before| {
-        let narrowed = narrow(file, path, how.rows_of)?;
+        let Some(narrowed) = narrow(file, path, how.rows_of, how.read)? else {
+            return Ok(None);
+        };
         if old == new.bytes {
             return Ok(Some(false));
         }
@@ -1017,6 +1021,7 @@ fn attempt(
         keep: true,
         yields: true,
         rows_of: if multi { prefix } else { &[] },
+        read: &before,
         ..How::default()
     };
     // (missing before a byte was written)
@@ -1140,6 +1145,9 @@ fn snapshot_part(
         if let Some((part, uid)) = unreadable_to(own.uid(), prefix, &metas) {
             let why = kept_from(own.uid(), &part, uid);
             return Ok(Some(Snapshotted::Refused(why)));
+        }
+        if !unchanged(prefix, before) {
+            return Ok(Some(Snapshotted::Again(None))); // (by name another file can be there by now than the one that was read)
         }
         fill_snapshot(file, &tmp, &bytes, &opening).map(|()| None)
     })();
@@ -1676,18 +1684,28 @@ fn owners_checked(tmp: &Path) {
 }
 
 /// Make `file`, a part, no more open than any of `rows_of`, whose rows it is about to hold and one of which it is
-/// ([`opening`]), except that its owner keeps reading and writing it. Its mode before, where that changed.
-fn narrow(file: &File, path: &Path, rows_of: &[parts::Part]) -> Result<Option<u32>, Error> {
+/// ([`opening`]), except that its owner keeps reading and writing it. Its mode before, where that changed. None, with nothing done, where another of them is not
+/// what it was as it was `read`.
+fn narrow(
+    file: &File,
+    path: &Path,
+    rows_of: &[parts::Part],
+    read: &[Stamp],
+) -> Result<Option<Option<u32>>, Error> {
     use std::os::unix::fs::MetadataExt;
     if rows_of.len() < 2 {
-        return Ok(None);
+        return Ok(Some(None));
     }
     let io = |e: io::Error| Error::io(path, e);
     let own = file.metadata().map_err(io)?;
     let old = own.mode() & 0o7777;
-    let mode = match opening(old, own.gid(), rows_of, &metas(rows_of)?)? {
+    let opening = opening(old, own.gid(), rows_of, &metas(rows_of)?)?;
+    if !unchanged(&rows_of[..rows_of.len() - 1], read) {
+        return Ok(None);
+    }
+    let mode = match opening {
         Ok(Opening::Mode(mode)) if mode != old => mode,
-        Ok(_) => return Ok(None), // (one of them, it has the list that they all have)
+        Ok(_) => return Ok(Some(None)), // (one of them, it has the list that they all have)
         Err(why) => {
             // (they were alike as the scrub began)
             return Err(Error::Refused(format!(
@@ -1698,7 +1716,7 @@ fn narrow(file: &File, path: &Path, rows_of: &[parts::Part]) -> Result<Option<u3
     };
     file.set_permissions(std::fs::Permissions::from_mode(mode))
         .map_err(io)?;
-    Ok(Some(old))
+    Ok(Some(Some(old)))
 }
 
 fn sync_dir(path: &Path) {
@@ -4100,6 +4118,31 @@ mod tests {
             );
             assert_eq!(files_of(dir.path()), before, "{middle}");
         }
+    }
+
+    #[test]
+    fn a_part_that_is_another_file_by_the_rewrite_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let [p, last, active] =
+            ["s.tsvz", "s.tsvz.1", "s.tsvz.2"].map(|name| dir.path().join(name));
+        let open = |p: &Path, mode| fs::set_permissions(p, fs::Permissions::from_mode(mode));
+        fs::write(&p, "a\tfirst\na\tfirst\n").unwrap();
+        fs::write(&last, "b\t1\n").unwrap();
+        fs::write(&active, "c\t1\n").unwrap();
+        open(&p, 0o600).unwrap();
+        open(&last, 0o644).unwrap();
+        let (at, other) = (p.clone(), dir.path().join("other"));
+        fs::write(&other, "a\t2\n").unwrap();
+        open(&other, 0o644).unwrap();
+        // (once the parts are read, just before the last of them is locked)
+        let put = move || fs::rename(&other, &at).unwrap();
+        meanwhile(vec![nothing(), Box::new(put)]);
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        let holds = fs::read_to_string(&last).unwrap();
+        assert!(
+            !holds.contains("first") && holds.contains("a\t2"),
+            "{holds}"
+        );
     }
 
     #[test]
