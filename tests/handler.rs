@@ -1724,7 +1724,7 @@ fn a_rewrite_whose_write_fails_leaves_the_file_as_it_was() {
     for (begun, bad, errno, damaged) in [
         (&twice[..], 1, libc::ENOSPC, true),
         (&twice, 1, libc::EIO, false),
-        (&twice, 4, libc::EIO, true),
+        (&twice, 8, libc::EIO, true),
         (small, 1, libc::EIO, true),
     ] {
         let vars = [("SHIM_BAD", bad), ("SHIM_ERRNO", errno), ("SHIM_MORE", 1)];
@@ -1937,8 +1937,8 @@ fn room_for_the_content_is_asked_a_second_time_on_btrfs_and_zfs_and_for_a_job_li
         done += usize::from(goes("ext4"));
     }
     assert!((1..40).contains(&done), "{done}");
-    // Where the copy's room is enough, the figure asks for no more than on ext4, but for the 12 KB that another host can have appended
-    // there. Of several parts none is written over without its copy, so the exit code shows that.
+    // Where the copy's room is enough, the figure asks for no more than on ext4. Of several parts none is written over without its copy,
+    // so the exit code shows that.
     let least = |kind: &str| {
         let goes = |room: &usize| {
             let args = &["scrub", "s.tsvz"];
@@ -1948,7 +1948,7 @@ fn room_for_the_content_is_asked_a_second_time_on_btrfs_and_zfs_and_for_a_job_li
     };
     let (ext4, nfs4, btrfs) = (least("ext4"), least("nfs4"), least("btrfs"));
     assert!(
-        ext4.map(|room| room + 3 * 4096) == nfs4 && ext4.is_some() && nfs4 < btrfs,
+        ext4.is_some() && ext4 == nfs4 && ext4 < btrfs,
         "{ext4:?} {nfs4:?} {btrfs:?}"
     );
 }
