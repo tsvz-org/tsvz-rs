@@ -81,3 +81,4 @@ Claude Code read returns, measured 2026-11-15), ask the user.
 - **2026-12-30 What is not in the copy gives way to itself**: what a copy cannot hold (a line that can still grow) must give way to itself: write the page it lies in first and whole.
 - **2026-12-31 The first copy of a rewrite is written once, from the front on**: before you guard a step against being cut, order what it writes so that each beginning of it is right by itself, and with what others put behind it. Before you take steps away, give each thing that they did a test.
 - **2026-12-31 Who appends waits for a block that is being written, before anything else**: wait before you hold, open or promise anything; who already holds others' work does not wait.
+- **2026-12-31 A job line without its end is a job once the file is still**: that no program has a file open does not say that the writing is over: a writer can be between two commands.

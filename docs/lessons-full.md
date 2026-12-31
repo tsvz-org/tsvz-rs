@@ -1010,8 +1010,14 @@ entries go last, in the same commit as the change:
   one did and give each thing a test: a label that excuses a check hides what it excuses.
 
 ## 2026-12-31 Who appends waits for a block that is being written, before anything else
-- Changed: a command that appends to a compressed store waits, before it opens or locks the file or asks a server, until the last block there is whole or nothing has come for 1 s. A server does not wait.
+- Changed: a command that appends to a compressed store, and a `scrub` or `clear` of it, waits, before it opens or locks the file or asks a server, until the last block there is whole or nothing has come for 1 s. A server does not wait.
 - Why we had to change: `gzip -c rows >> store` writes a large block in pieces, and an append between two of them broke it: all of its rows were gone, exit 0.
 - Original design was wrong because: it took what stands at the end of the file for finished. For a line that has no end it already looked twice; a block has a beginning and an end as a line has.
 - Why there and not under the lock: TSVZ.py's first form waited where the rows were already taken, and a kill or a file put in this one's place meanwhile lost them. A wait that holds nothing needs no guard.
 - Lesson: wait before you hold, open or promise anything; who already holds others' work does not wait.
+
+## 2026-12-31 A job line without its end is a job once the file is still
+- Changed: on a disk of the machine's own, the last line of a list that has no end is a job once the file has been still for 30 ms where nobody has it open (waited for where there is no other job); where nothing tells who has it open it is left while there is another job. A line of more than 4 KiB is taken as it stands.
+- Why we had to change: a shell that writes a job with two commands has the file open for neither of the gap, and the job was taken half.
+- Original design was wrong because: it took "nobody has it open" for "nothing more comes".
+- Lesson: that no program has a file open does not say that the writing is over: a writer can be between two commands.
