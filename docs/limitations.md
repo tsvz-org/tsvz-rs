@@ -204,7 +204,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   machine; proposed, not approved yet). On a share or a Mac, where nothing tells whether a program is within the last line, that line is a job as it
   stands, as in 0.2.15: beside a program that writes each line in two halves, 1 ms apart, one worker lost 195 of 6,720 jobs so (0.2.15: 282 of 5,420), four 2,727 of 17,901
   (2,662 of 17,641; proposed, not approved yet). On a disk of the machine's own, from 0.2.17 on, such a line is a job once the file has been still for 30 ms where nobody has it
-  open (a job that a script writes with two commands, `printf job >> jobs.tsv; echo "$n" >> jobs.tsv`, can be taken half only where more than that passes between them, or where it is longer than 4 KiB, which is taken as before), and in
+  open (a job that a script writes with two commands, `printf job >> jobs.tsv; echo "$n" >> jobs.tsv`, can be taken half only where more than that passes between them, where it is longer than 4 KiB, which is taken as before, or where several workers take from the list: one
+  lost 2 of 12,000 such jobs, four 51 and 69 in two runs; 0.2.16 15, and 54 and 94), and in
   another user's file, where that cannot be told, it is left while there is another job to take (proposed, not approved yet). There a `pop`, `popitem` or `delete` also goes on where 0.2.15 gave up (exit 1), as a job had come meanwhile. On NFS
   (v3 and v4.1, CentOS 7, the shell on the same client, `echo JOB >>` and `printf "\nJOB" >>`, one worker and four) 10 of 3,684 jobs were lost, six of them as three joined pairs
   (0.2.15: 12 of 3,701, two pairs, and 6,402 calls refused); in another user's list beside `printf "\nJOB" >>` four workers lost 8 of 13,321 (0.2.15: 2 of 13,276, 54 calls refused;
@@ -323,7 +324,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation (proposed, not approved yet)
 - What the operator sees: a program that writes into a store or a loose file with `cp` or `>` in the milliseconds in which a `scrub` or `clear`, or a `delete` or `pop` in a file of one
   column, rewrites it can lose rows, exit 0 on both sides: 1 to 3 of 40 copies made over a store beside a `scrub` lost some, as in 0.2.15; and beside one `scrub` after the other a program that writes a
-  row with `>` each 0.5 or 1 ms lost some 1,800 or 3,000 of 15,000 rows, as in 0.2.16.
+  row with `>` each 0.5 or 1 ms lost some 1,200 to 1,800 or 2,600 to 3,200 of 15,000 rows, as in 0.2.16.
 - The way out: write with `>>`, or write another file and `mv` it there.
 - Why: such a program writes at a place of its own, which a rewrite does not move. A look for its rows right before the cut lost less than half as many, for 72 more lines of code.
 - Revisit when: somebody loses rows so.
