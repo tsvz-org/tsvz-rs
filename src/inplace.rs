@@ -1045,6 +1045,8 @@ fn append(
         let front = now.end;
         set_len(file, front + copy.len() as u64)?;
         now.end = front + copy.len() as u64;
+        // (an NFS client that has read up to the old end goes by its own page of it until it takes a lock)
+        lock::end(file, parts::on_nfs(file))?;
         *came = bytes_at(file, front, SPARE)?;
         let mut n = came.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
         let mut lead = 0;
