@@ -154,6 +154,8 @@ The store format, handler protocol and documented library API are as before. Res
 - A killed `scrub`, `pop` or `delete` no longer leaves a long run of empty lines, which made TSVZ.py's next read slow, and fewer of such kills leave a row too
   many or an old one.
 - Beside a program that appends in blocks, no read of a `.tsvz` store sees half of a line as a row while a `scrub` cuts the file.
+- On a compressed list of many small blocks (one `gzip -c >>` for each job) a `popitem`, `pop` or `delete` takes no more
+  processor time than with 0.2.15 again (0.2.16: about 40% more), and on a plain list whose last line has no end (`printf "\nJOB" >>`) a `popitem` 20 to 40% less.
 
 ## Upgrading to 0.2.16 from 0.2.15
 

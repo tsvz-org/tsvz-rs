@@ -738,7 +738,8 @@ impl Writer {
                         // Looked at, not taken for open: the newline would count in a checksum segment
                         // that goes on over the appends (§15.4). Taken so where it cannot be read.
                         Some(codec) if self.format.strict && !batch.payload.is_empty() => {
-                            codec::ends_within_line(codec, &file, size).unwrap_or(true)
+                            codec::ends_within_line(codec, &file, size)
+                                .map_or(true, |within| within == Some(true))
                         }
                         _ => size > 0,
                     };

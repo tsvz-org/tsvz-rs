@@ -2041,7 +2041,13 @@ fn list_end(file: &File, codec: Option<Codec>, again: bool) -> io::Result<Option
         let start = Instant::now();
         loop {
             let was = size()?; // (before the read: nothing has come since where it is the same after the wait)
-            let (end, within) = codec::whole_members(codec, file)?;
+            crate::write::meanwhile("sized");
+            // (its last member says that alone where it is whole: a list of many small ones is not decoded once more for it. Not where more has come since: that member
+            // can end behind `was`, which is within it then)
+            let (end, within) = match codec::ends_within_line(codec, file, was)? {
+                Some(within) if size()? == was => (was, within),
+                _ => codec::whole_members(codec, file)?,
+            };
             let told = inplace::leasable(file)?;
             if (end < was || within) && told {
                 // (the lease holds who opens the file while its end is asked for)
@@ -3694,6 +3700,43 @@ mod tests {
             (list_end(&file, None, false).unwrap(), looks.get())
         });
         assert_eq!(end.join().unwrap(), (Some((7, 7)), 1));
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn how_far_a_compressed_job_list_goes_shows_from_its_last_member() {
+        // Every member was decoded for it once more: a `popitem` from a list of many small ones took half as much processor time again.
+        let member = |text: &str| codec::encode_member(Codec::Gzip, text.as_bytes()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("jobs.tsv.gz");
+        let many: Vec<u8> = (0..500)
+            .flat_map(|i| member(&format!("job{i}\n")))
+            .collect();
+        let cut = &member("late\n")[..12];
+        for (behind, steps) in [(&b""[..], 1..10), (cut, 500..2000)] {
+            let all = [&many[..], behind].concat();
+            fs::write(&p, &all).unwrap();
+            let file = File::open(&p).unwrap();
+            let mut end = None;
+            let took = codec::tests::steps(|| {
+                end = list_end(&file, Some(Codec::Gzip), false).unwrap();
+            });
+            assert_eq!(end.unwrap().0, many.len() as u64);
+            assert!(steps.contains(&took), "{}: {took}", behind.len());
+        }
+        // The rest of a block comes just after the size was asked for: the list never ends within that block, whose jobs would be gone.
+        let (one, two) = many.split_at(many.len() - 12);
+        fs::write(&p, one).unwrap();
+        let (file, mut rest) = (p.clone(), Some(two.to_vec()));
+        crate::write::another_program(move |at| {
+            if at == "sized" {
+                let rest = rest.take();
+                rest.into_iter().for_each(|rest| unlocked(&file, rest)());
+            }
+        });
+        let end = list_end(&File::open(&p).unwrap(), Some(Codec::Gzip), false).unwrap();
+        crate::write::another_program(|_| ());
+        assert_eq!(end.unwrap().0, many.len() as u64);
     }
 
     #[test]

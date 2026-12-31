@@ -377,6 +377,8 @@ pub(crate) struct Follow {
     pub line: u64,
     /// The bytes read after `offset`.
     pub tail: Vec<u8>,
+    /// `tail` is a loose file's last line without its end, and gave a row whose key no line in front of it has.
+    pub lone: bool,
     /// What tells all that was read of the last part, `tail` too (plain parts only): nothing less
     /// tells an append from a rewrite in place that was appended to since. None where it was not
     /// taken ([`Options::once`]).
@@ -1270,8 +1272,10 @@ impl Store {
             // byte-order mark holds one: the mark).
             let at = (framer.number() + 1, framer.committed());
             let bom = framer.tail_after_bom();
+            let rows = self.table.slots.len();
             self.replay
                 .loose_tail(framer.tail(), bom, at, &mut self.table);
+            self.follow.lone = last && part.codec.is_none() && self.table.slots.len() > rows;
         }
         if last && part.codec.is_none() {
             self.follow.offset = framer.committed();
@@ -1593,6 +1597,24 @@ impl Store {
             }
             self.refresh()?;
         }
+        // (a last line without its end that is left out now: its row goes, where the file still begins with what was read, and nothing is read again)
+        let (offset, read) = (self.follow.offset, end + self.follow.tail.len() as u64);
+        let known = match self.follow.lone && offset == end {
+            true => self.follow.known.take(),
+            false => None,
+        };
+        if let (Some(known), Some(part)) = (known, self.parts.last()) {
+            let io = |e| Error::io(&part.path, e);
+            if begins_with(&File::open(&part.path).map_err(io)?, read, &known).map_err(io)? {
+                let row = self.table.slots.last().and_then(Option::as_ref);
+                let key = row.map(|slot| slot.key.clone());
+                key.iter().for_each(|key| self.table.delete(key));
+                let look = self.follow.stamps.last_mut().and_then(Option::as_mut);
+                look.into_iter().for_each(|at| at.size = end);
+                self.last = None;
+                return Ok(());
+            }
+        }
         // (a read goes on to the end of a part that grows meanwhile, but its look says the size from before that: it is asked for once more)
         let now = self.parts.last().map(|p| std::fs::metadata(&p.path));
         let grown = !matches!(now, Some(Ok(now)) if now.len() == end);
@@ -1712,9 +1734,9 @@ impl Store {
             return Ok(None); // cut short as it was read
         };
         let ended = data.is_empty() || data.ends_with(b"\n");
-        if !self.format.strict && (held > 0 || !ended) {
+        if !self.format.strict && !new.is_empty() && (held > 0 || !ended) {
             // A loose file's unterminated last line is read as a line (TSVZ.py's): read again
-            // where one was, or is.
+            // where one was, or is, and something has come.
             return Ok(None);
         }
         self.follow.stamps[last] = Some(Stamp { size, ..stamp });
@@ -3145,8 +3167,9 @@ mod tests {
 
     #[test]
     #[cfg(feature = "cli")]
-    fn a_refresh_up_to_an_end_in_front_of_what_was_read_reads_the_list_once() {
+    fn a_refresh_up_to_an_end_in_front_of_what_was_read_reads_the_list_no_more_than_once() {
         // It read all of it first, and then again as far as it was to go: a `popitem` from a long list whose last line has no end took half as long again.
+        // Not at all where that line gave a row of its own, and the file is as it was; else once.
         fn counts(reads: std::rc::Rc<std::cell::Cell<usize>>) {
             STAMPED.set(Some(Box::new(move || {
                 reads.set(reads.get() + 1);
@@ -3154,14 +3177,31 @@ mod tests {
             })));
         }
         let dir = tempfile::tempdir().unwrap();
-        let p = write(dir.path(), "jobs.tsv", b"job1\njo");
-        let mut s = Store::open(&p, Options::default()).unwrap();
-        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
-        s.let_go();
-        counts(reads.clone());
-        s.refresh_upto(5).unwrap();
-        STAMPED.set(None);
-        assert_eq!((reads.get(), rows(&s)), (1, vec![v(&["job1"])]));
+        let p = dir.path().join("jobs.tsv");
+        for (begun, now, end, times, left) in [
+            ("job1\njo", "job1\njo", 5, 0, &["job1"][..]),
+            ("job1\njo", "job1\njo", 7, 0, &["job1", "jo"]),
+            ("job1\njo", "job1\njob2\njo", 5, 0, &["job1"]), // (its program went on)
+            ("job1\njo", "job1\njob2\njo", 10, 1, &["job1", "job2"]),
+            ("job1\njob1", "job1\njob1", 5, 1, &["job1"]), // (that line's row is there without it)
+            ("job1\njo", "job3\njo", 5, 1, &["job3"]),     // (another program wrote it anew)
+            ("jo", "jo", 0, 0, &[]),
+        ] {
+            fs::write(&p, begun).unwrap();
+            let mut s = Store::open(&p, Options::default()).unwrap();
+            let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+            s.let_go();
+            fs::write(&p, now).unwrap();
+            counts(reads.clone());
+            s.refresh_upto(end).unwrap();
+            STAMPED.set(None);
+            let left: Vec<Vec<String>> = left.iter().map(|key| v(&[key])).collect();
+            assert_eq!((reads.get(), rows(&s)), (times, left), "{begun:?} {now:?}");
+            // What it is asked for next is as the file has it.
+            s.refresh_upto(now.len() as u64).unwrap();
+            let all = Store::open(&p, Options::default()).unwrap();
+            assert_eq!(rows(&s), rows(&all), "{begun:?} {now:?}");
+        }
     }
 
     #[test]
