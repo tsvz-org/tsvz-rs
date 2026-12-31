@@ -1302,7 +1302,7 @@ fn nameless(meta: &std::fs::Metadata) -> bool {
 /// Whether the owner (`kind` `u`) or the group (`g`) of a file that reads as `id` may be one without a number in the user namespace of this process: each of
 /// those reads as one and the same number, 65534 unless somebody has set another. (So it is taken to be where /proc/sys is not shown, as to a service with
 /// `ProcSubset=pid`.)
-fn numberless(id: u32, kind: &str) -> bool {
+pub(crate) fn numberless(id: u32, kind: &str) -> bool {
     let read = |path: String, or: &str| std::fs::read_to_string(path).unwrap_or(or.into());
     cfg!(target_os = "linux")
         && read(format!("/proc/sys/kernel/overflow{kind}id"), "65534").trim() == id.to_string()

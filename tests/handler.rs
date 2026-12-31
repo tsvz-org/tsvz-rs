@@ -4466,6 +4466,58 @@ fn an_untrusted_pointer_is_ignored_with_a_warning() {
     assert_eq!(quiet, "");
 }
 
+/// A pointer file that is not the store owner's is not used; nor where neither of the two owners has a number in this user namespace, as both read as one and the
+/// same there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pointer_of_another_owner_than_the_store_s_is_ignored() {
+    use std::io::BufRead;
+    use std::os::unix::fs::chown;
+    for inside in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), "a\t1\n");
+        fs::set_permissions(&s, fs::Permissions::from_mode(0o666)).unwrap();
+        let (_listener, _held) = stand_in_handler(dir.path(), &s);
+        let theirs = chown(&s, Some(1), None);
+        if theirs
+            .and_then(|()| chown(pointer::path_of(&s), Some(2), None))
+            .is_err()
+        {
+            eprintln!("skipped: only root can give a file away");
+            return;
+        }
+        let run = "echo in; read go; exec \"$0\" set s.tsvz b 2";
+        let mut set = Command::new(if inside { "unshare" } else { "sh" });
+        set.args(&["-U", "sh", "-c", run][if inside { 0 } else { 2 }..]);
+        let mut set = set
+            .arg(env!("CARGO_BIN_EXE_tsvz"))
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let mut begun = BufReader::new(set.stdout.take().unwrap());
+        begun.read_line(&mut line).unwrap();
+        // (inside: a namespace that has a number for this user alone)
+        let mapped = ["uid_map", "gid_map"]
+            .iter()
+            .all(|map| fs::write(format!("/proc/{}/{map}", set.id()), "0 0 1\n").is_ok());
+        if inside && !(line == "in\n" && mapped) {
+            eprintln!("skipped: no user namespaces here");
+            let _ = set.kill();
+            set.wait().unwrap();
+            continue;
+        }
+        set.stdin.take().unwrap().write_all(b"\n").unwrap();
+        let said = text(&set.wait_with_output().unwrap().stderr);
+        let why = "neither you nor the owner of the store";
+        assert!(said.contains(why), "{inside}: {said}");
+        assert_eq!(fs::read(&s).unwrap(), b"a\t1\nb\t2\n");
+    }
+}
+
 #[test]
 fn a_bulk_request_with_an_unknown_option_still_reads_its_records_as_records() {
     // Its record lines must not run as requests (a tombstone `clear` would empty the store).

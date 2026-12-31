@@ -155,6 +155,8 @@ documented library API are as before. Restart a running `tsvz serve`.
 - A `set`, `append`, `delete`, `setdefault`, `pop` or `popitem` in a compressed store can wait: as long as somebody goes on writing blocks into it (it says so
   once after 5 s; killed meanwhile, it has written nothing), and 1 s behind a block that a killed program has just left. In a list of one column a `pop`,
   `popitem` or `delete` does not.
+- A `tsvz serve` that runs as a container's own `nobody` (user 65534), where the container has numbers for only some users, serves that user alone: others read and
+  write the files themselves, with a message.
 
 **What a script would notice:**
 

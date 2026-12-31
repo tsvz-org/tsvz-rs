@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::handler::protocol::{decode, field};
+use crate::maint::numberless;
 use crate::parts;
 
 /// The first line of a pointer file: its format and protocol version (§21.2.2).
@@ -269,7 +270,9 @@ fn trust(
     }
     // SAFETY: geteuid only reads the process's user id.
     let me = unsafe { libc::geteuid() };
-    if meta.uid() != me && Some(meta.uid()) != store_owner(store) {
+    // (one who has no number here is not known to be it)
+    let theirs = || Some(meta.uid()) == store_owner(store) && !numberless(meta.uid(), "u");
+    if meta.uid() != me && !theirs() {
         return Err(format!(
             "{} is owned by uid {}, neither you nor the owner of the store",
             path.display(),
