@@ -1789,6 +1789,164 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_killed_scrub_of_a_table_brings_no_deleted_key_back_nor_a_second_header() {
+        // Line 1 of a compressed table is a member of its own, written first and in no copy. In one member with the rest it was gone while that went over the old content: a deletion further
+        // back, a key alone, was line 1 then, the file one of a single column, and each deleted key a row. In the copy it was a row to who is given it as the header.
+        let rows = set_again(900, 900, "", "");
+        let gone: String = (100..140).map(|i| format!("key{i}\n")).collect();
+        for name in ["t.tsv", "s.tsvz"].into_iter().flat_map(names) {
+            let dir = tempfile::tempdir().unwrap();
+            let (p, r) = (dir.path().join(&name), dir.path().join(format!("r{name}")));
+            let mut begun = held(&name, &("id\ta\tb\n".to_string() + &rows), false);
+            begun.extend(held(&name, &gone, true));
+            std::fs::write(&p, &begun).unwrap();
+            let made = recorded(|| drop(scrub(&p, &Options::default()).unwrap()));
+            assert!(made.len() > 5, "{name}: not in one page");
+            let mut n = 0;
+            kills(&begun, &made, &mut |state| {
+                let got = read(&r, &r, &state);
+                assert!(!got.contains_key("key100"), "{name}: kill {n}");
+                if let Some(codec) = crate::name::split_codec(&name)
+                    .1
+                    .filter(|_| name.starts_with('t'))
+                {
+                    let text = codec::items(codec, &state).unwrap();
+                    let text: Vec<u8> = text
+                        .iter()
+                        .filter_map(|item| match item {
+                            codec::Item::Data(data) => Some(&data[..]),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .concat();
+                    let headers = text
+                        .split_inclusive(|&b| b == b'\n')
+                        .filter(|line| *line == b"id\ta\tb\n")
+                        .count();
+                    assert_eq!(headers, 1, "{name}: kill {n}");
+                }
+                n += 1;
+            });
+        }
+    }
+
+    #[test]
+    fn a_killed_scrub_of_a_compressed_store_keeps_the_rules() {
+        // The first member of the copy says them anew: one that only takes them off, for the copy to set them again, left a store without its defaults where a kill ended the copy there.
+        let rows = set_again(900, 900, "", "");
+        let first = "#_defaults_#\td1\td2\n#_fill_empty_with_default_#\ttrue\n";
+        for name in names("s.tsvz").into_iter().filter(|n| *n != "s.tsvz") {
+            let dir = tempfile::tempdir().unwrap();
+            let (p, r) = (dir.path().join(&name), dir.path().join(format!("r{name}")));
+            let mut begun = held(&name, &(first.to_string() + &rows), false);
+            begun.extend(held(&name, "key1\nkey2\n", true));
+            std::fs::write(&p, &begun).unwrap();
+            let made = recorded(|| drop(scrub(&p, &Options::default()).unwrap()));
+            let (late, mut n) = (held(&name, "late\t\tz\n", false), 0);
+            kills(&begun, &made, &mut |state| {
+                let got = read(&r, &r, &[&state[..], &late].concat());
+                // (a member that a kill cut short can take the row behind it along)
+                let late = got.get("late").map(|row| row[0].as_str());
+                assert!(
+                    late.is_none_or(|late| late == "d1"),
+                    "{name}: kill {n}: {late:?}"
+                );
+                n += 1;
+            });
+        }
+    }
+
+    #[test]
+    fn a_killed_scrub_of_a_table_keeps_the_rows_a_strict_reader_reads() {
+        // A narrower row is no row to a strict reader, so the wider one before it is in the copy too.
+        let mut text = "id\ta\tb\n".to_string();
+        text += &(0..600)
+            .map(|i| format!("job{i}\tqueued\t{i}\n"))
+            .collect::<String>();
+        text += &(0..600)
+            .step_by(3)
+            .map(|i| format!("job{i}\tdone\n"))
+            .collect::<String>();
+        text += &(1..600)
+            .step_by(9)
+            .map(|i| format!("job{i}\n"))
+            .collect::<String>();
+        for name in names("t.tsv") {
+            let codec = crate::name::split_codec(&name).1;
+            let dir = tempfile::tempdir().unwrap();
+            let (p, r) = (dir.path().join(&name), dir.path().join(format!("r{name}")));
+            let begun = held(&name, &text, false);
+            std::fs::write(&p, &begun).unwrap();
+            let (rows, strict) = (read(&p, &p, &begun), strict_reads(codec, &begun, 3));
+            let made = recorded(|| drop(scrub(&p, &Options::default()).unwrap()));
+            assert!(made.len() > 4, "{name}");
+            let mut n = 0;
+            kills(&begun, &made, &mut |state| {
+                assert!(read(&r, &r, &state) == rows, "{name}: kill {n}");
+                let got = strict_reads(codec, &state, 3);
+                assert!(
+                    got == strict,
+                    "{name}: kill {n}: {} rows of {}",
+                    got.len(),
+                    strict.len()
+                );
+                n += 1;
+            });
+        }
+    }
+
+    /// What a strict reader (TSVZ.py's library read) reads of a loose table of `cells` columns: a row of fewer is nothing to it, a key alone is a deletion.
+    fn strict_reads(
+        codec: Option<crate::name::Codec>,
+        bytes: &[u8],
+        cells: usize,
+    ) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let text = match codec {
+            None => bytes.to_vec(),
+            Some(codec) => codec::items(codec, bytes)
+                .unwrap()
+                .into_iter()
+                .filter_map(|item| match item {
+                    codec::Item::Data(data) => Some(data.into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .concat(),
+        };
+        let mut rows = BTreeMap::new();
+        for line in text.split(|&b| b == b'\n') {
+            let line = &line[line.iter().take_while(|&&b| b == 0).count()..];
+            let count = line.split(|&b| b == b'\t').count();
+            let key = line.split(|&b| b == b'\t').next().unwrap_or_default();
+            if key.is_empty() || line.starts_with(b"#") {
+                continue;
+            } else if count == 1 {
+                rows.remove(key);
+            } else if count == cells {
+                rows.insert(key.to_vec(), line.to_vec());
+            }
+        }
+        rows
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn a_row_appended_behind_a_killed_scrub_is_not_joined_to_a_long_line() {
+        // A kill can end the first copy within a line of more than a page: behind its place, which is there first, a row that `>>` appends next is one of its own.
+        let dir = tempfile::tempdir().unwrap();
+        let (p, r) = (dir.path().join("s.tsvz"), dir.path().join("r.tsvz"));
+        let long = "x".repeat(3 * PAGE);
+        let begun = format!("a\t0\nbig\t{long}\na\t1\n");
+        std::fs::write(&p, &begun).unwrap();
+        let made = recorded(|| drop(scrub(&p, &Options::default()).unwrap()));
+        kills(begun.as_bytes(), &made, &mut |state| {
+            let rows = read(&r, &r, &[&state[..], b"zz\tlate\n"].concat());
+            assert_eq!(rows.get("zz").map(|row| &row[0][..]), Some("late"));
+            assert_eq!(rows.get("big").map(|row| &row[0][..]), Some(&long[..]));
+        });
+    }
+
+    #[test]
     fn a_row_that_goes_on_into_the_next_write_on_a_share_is_no_line_of_its_own_before_that() {
         // There the copy is written from its last piece on: what is there then of a row that begins in front of that would be a row nobody wrote.
         let long = set_again(9, 60, "", "").replace(',', &"77,".repeat(900));
