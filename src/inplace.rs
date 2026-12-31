@@ -35,6 +35,12 @@ const PAGE: usize = 4096;
 /// How much of what stands in the place of a text is made at a time: 1 MB.
 const CHUNK: usize = 256 * PAGE;
 
+/// How much of the first copy one write takes, up to the end of a page and so of a line: 1 GB. (A Mac refuses one of 2 GB, and Linux ends it there, within a line.)
+#[cfg(not(test))]
+const MOST: usize = 1 << 30;
+#[cfg(test)]
+const MOST: usize = 9 * PAGE;
+
 /// How much every reader passes over at least in front of the first copy on a share, for what another host can have appended just before it is made ([`append`]).
 /// Else it is a page, by which others know the copy of a killed rewrite ([`crate::store::Took::appended`]).
 const SPARE: usize = 4 * PAGE;
@@ -216,9 +222,8 @@ impl New {
 
     /// The first copy of all but the first `at` bytes, for a file that ends at `end`. First what every reader passes over: as far as the new content goes
     /// past that, to the end of a page, and `spare`. A plain one goes on so behind the last line of a page that the next line has no room in. A last line without
-    /// its end is in it where nothing `came`: else that one can go on, and gives way to itself ([`lay`]). A line of a loose file that is longer than
-    /// a page, which a kill can cut short, begins with a `#` there: where these are, and what is to go over them once the copy is whole. (In a store a line without its
-    /// end is no row.)
+    /// its end is in it where nothing `came`: else that one can go on, and gives way to itself ([`lay`]). A line that is longer than
+    /// a page, which a kill can cut short, begins with a `#` there: where these are, and what is to go over them once the copy is whole.
     fn copy(&self, at: usize, end: u64, spare: usize, came: bool) -> io::Result<FirstCopy> {
         let form = self.form;
         let start = end.max(self.bytes.len() as u64 + 2); // (2: [`Form::tail`])
@@ -248,7 +253,7 @@ impl New {
             };
             let from = copy.len();
             copy.extend_from_slice(&text[at..end]);
-            if end - at > PAGE && !form.strict {
+            if end - at > PAGE {
                 long.push((from, std::mem::replace(&mut copy[from], b'#')));
             }
             if end > at && copy.last() != Some(&b'\n') {
@@ -421,11 +426,23 @@ fn twice(
     }
     meanwhile("places");
     came.clear();
-    let put = append(file, now, form, &copy, &mut came, served, beside);
+    // (a kill can end that write within a line of more than a page, and a row that a program appends next would be joined to it: line ends go there first)
+    let first = (!long.is_empty()).then(|| vec![b'\n'; copy.len()]);
+    let written = first.as_deref().unwrap_or(&copy);
+    let put = append(file, now, form, written, &mut came, served, beside);
     new.add(&came);
-    put?;
-    for (at, byte) in long {
-        write_at(file, &[byte], now.end - (copy.len() - at) as u64)?;
+    let pieces = put?;
+    if first.is_some() {
+        // (from the end of the blank lines at its front on: rows of another host can stand in those)
+        let skip = copy.iter().position(|b| *b != b'\n').unwrap_or(0);
+        write_pieces(file, &pieces, &copy, skip)?;
+    }
+    // (all marks go in one write, as each is a wait for the server on a `sync` mount)
+    if let Some(&(marked, _)) = long.first() {
+        for (at, byte) in long {
+            copy[at] = byte;
+        }
+        write_pieces(file, &pieces, &copy, marked)?;
     }
     drop(copy);
     let open = new.bytes.len() - form.whole(&new.bytes);
@@ -827,6 +844,7 @@ fn fill(file: &File, at: u64, text: &[u8]) -> io::Result<()> {
 
 /// Append the first copy to `file`, which was found to end at `now.end`, behind whatever has come there since, which is put into `came` and `stays`.
 /// `now.end` is where all ends then, also after an error. `served`: a server keeps the file; `beside`: who appends ([`who_appends`]).
+/// Where each piece of `copy` went: from which of its bytes on, and at which place of the file (for [`write_pieces`]).
 fn append(
     file: &File,
     now: &mut Ends,
@@ -835,7 +853,7 @@ fn append(
     came: &mut Vec<u8>,
     served: bool,
     beside: Beside,
-) -> io::Result<()> {
+) -> io::Result<Vec<(usize, u64)>> {
     // (a program on this host that was still as [`who_appends`] looked shows by where the file ends)
     if served && beside != Beside::Here && (&*file).seek(SeekFrom::End(0))? <= now.end {
         // An append of an NFS client goes where it last saw the end, over what another host has put there since. So the server makes the file as long first, in one
@@ -859,7 +877,8 @@ fn append(
         came.truncate(n);
         now.stays += n as u64;
         write_at(file, &copy[..lead], now.stays)?;
-        return write_at(file, &copy[lead + n..], now.stays + lead as u64);
+        write_at(file, &copy[lead + n..], now.stays + lead as u64)?;
+        return Ok(vec![(0, front)]);
     }
     let set = |append: i32| {
         // SAFETY: fcntl reads and sets the flags of the open file that `file` keeps.
@@ -875,11 +894,12 @@ fn append(
         lock::end(file, parts::on_nfs(file))?;
     }
     set(libc::O_APPEND)?;
-    let mut rest = copy;
+    let (mut rest, mut pieces) = (copy, Vec::new());
     let done = (|| {
         while !rest.is_empty() {
+            let most = rest.len().min(MOST - now.end as usize % PAGE);
             // (the one `writev` of a rewrite, by which tests tell it from what goes into the trial's file)
-            let n = match (&*file).write_vectored(&[IoSlice::new(rest)]) {
+            let n = match (&*file).write_vectored(&[IoSlice::new(&rest[..most])]) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 n => n?,
@@ -893,12 +913,26 @@ fn append(
             if rest.len() == copy.len() {
                 now.stays = at;
             }
+            pieces.push((copy.len() - rest.len(), at));
             now.end = ends;
             rest = &rest[n..];
         }
         Ok(())
     })();
-    set(0).and(done)
+    set(0).and(done)?;
+    Ok(pieces)
+}
+
+/// Write `copy` from its byte `from` on over where [`append`] put it.
+fn write_pieces(file: &File, pieces: &[(usize, u64)], copy: &[u8], from: usize) -> io::Result<()> {
+    for (n, &(begins, at)) in pieces.iter().enumerate() {
+        let ends = pieces.get(n + 1).map_or(copy.len(), |next| next.0);
+        let first = begins.max(from);
+        if first < ends {
+            write_at(file, &copy[first..ends], at + (first - begins) as u64)?;
+        }
+    }
+    Ok(())
 }
 
 /// What `file` holds from `at` on, what other hosts have appended too ([`lock::end`]).
@@ -1272,17 +1306,17 @@ pub(crate) mod tests {
         kills(begun, &made, &mut |state| {
             let found = wrong(&read(p, part, &state), false);
             assert_eq!(found, None, "{what}: kill {n}");
-            // (what `>>` appends next is a line of its own, but where a row is longer than a page)
-            let end = state.last().is_none_or(|b| *b == b'\n');
+            // (what `>>` appends next is a line of its own, or stands behind zero bytes on a share, which every reader passes over in front of a row)
+            let end = state.last().is_none_or(|b| [b'\n', 0].contains(b));
             // (as it began, its last line can be open: the byte that waits for an append at work changes nothing; and so it is once it is cut)
             let cut = state.len() == new.len() && !new.ends_with(b"\n");
-            let any = cut || !plain || what.contains("long rows") || state == new || state == begun;
+            let any = cut || !plain || state == new || state == begun;
             assert!(end || any, "{what}: kill {n}");
             (n, last) = (n + 1, state);
         });
         assert!(last == new, "{what}: each write was seen");
-        if what.contains("long rows") {
-            return; // (a page can hold a piece of one)
+        if what.contains("no power cut") {
+            return; // (a page can hold a piece of a long one, or what takes a rule off for all the others)
         }
         n = 0;
         power_cuts(begun, &made, &mut |first, state| {
@@ -1320,7 +1354,7 @@ pub(crate) mod tests {
                 ("blanks kept", kept.clone()),
                 ("empty cells filled", filled.clone()),
                 ("an open last line", plain.clone() + open(&name)),
-                ("long rows", long.clone()),
+                ("long rows, no power cut", long.clone()),
                 ("growing", "a\t1\n".into()),
                 // (where the new content ends the old one is in the middle of a row)
                 (
@@ -1567,7 +1601,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg(feature = "cli")]
     fn a_killed_pop_cuts_no_job_of_more_than_a_page_short() {
-        // The copy is written from the front on, and a last line without its end is a job in a list.
+        // The copy is written from the front on, and a last line without its end is a job in a list. Nor does the job that `echo JOB >>` brings then go on such a one.
         let job = |i: usize| format!("j{i}") + &"x".repeat([5, 5000, 9000, 40, 4095, 4096][i]);
         for on_nfs in [false, true] {
             parts::ON_NFS.with(|on| on.set(on_nfs));
@@ -1583,7 +1617,8 @@ pub(crate) mod tests {
             });
             let mut n = 0;
             kills(begun.as_bytes(), &made, &mut |state| {
-                let got = read(&r, &r, &state);
+                let mut got = read(&r, &r, &[&state[..], b"next\n"].concat());
+                assert!(got.remove("next").is_some(), "kill {n}");
                 assert!(
                     jobs[1..].iter().all(|job| got.contains_key(job)),
                     "kill {n}"
@@ -1604,7 +1639,7 @@ pub(crate) mod tests {
         let p = dir.path().join("s.tsvz");
         let begun = held("s.tsvz", &long, false);
         let act = || drop(scrub(&p, &Options::default()).unwrap());
-        cut_everywhere(&p, &p, &begun, act, "s.tsvz: long rows");
+        cut_everywhere(&p, &p, &begun, act, "s.tsvz: long rows, no power cut");
         parts::ON_NFS.with(|on| on.set(false));
     }
 
@@ -1651,7 +1686,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
             };
-            cut_everywhere(&p, &p, &begun, act, &format!("{name}: no long rows"));
+            cut_everywhere(&p, &p, &begun, act, &format!("{name}: no power cut"));
         }
     }
 
@@ -1690,6 +1725,23 @@ pub(crate) mod tests {
                 assert_eq!(read["k1"], ["7"], "{p:?}");
             }
         }
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn a_row_appended_behind_a_killed_scrub_is_not_joined_to_a_long_line() {
+        // A kill can end the first copy within a line of more than a page, and what `>>` appends next would be the end of that line.
+        let dir = tempfile::tempdir().unwrap();
+        let (p, r) = (dir.path().join("s.tsvz"), dir.path().join("r.tsvz"));
+        let long = "x".repeat(3 * PAGE);
+        let begun = format!("a\t0\nbig\t{long}\na\t1\n");
+        std::fs::write(&p, &begun).unwrap();
+        let made = recorded(|| drop(scrub(&p, &Options::default()).unwrap()));
+        kills(begun.as_bytes(), &made, &mut |state| {
+            let rows = read(&r, &r, &[&state[..], b"zz\tlate\n"].concat());
+            assert_eq!(rows.get("zz").map(|row| &row[0][..]), Some("late"));
+            assert_eq!(rows.get("big").map(|row| &row[0][..]), Some(&long[..]));
+        });
     }
 
     /// `text` as a rewrite gives it to the store's part `name`.

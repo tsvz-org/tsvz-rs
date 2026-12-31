@@ -1001,7 +1001,9 @@ entries go last, in the same commit as the change:
 - Why we had to change: three readings in a row found faults in the place and in what stood around it (a row that came just before it, another host's row, the rules said on each page), and each mend added a state to look after.
 - Original design was wrong because: it took a write that a kill can cut for a write that must not be cut, and so needed a place that says nothing under it. A write whose every beginning is right needs none.
 - What it costs: a row that comes in the instant between the last look and that write is not in the copy: a kill just then leaves its key as before.
-- Lesson: before you guard a step against being cut, order what it writes so that each beginning of it is right by itself.
+- Found as it was read again: a beginning has to be right for what others put behind it too. A kill within a row longer than a page left the file without a line end, and the next row of a `>>` was joined to it. Where such a row is,
+  line ends are written there first and the copy over them, so that what a kill leaves of it is a comment with a line end behind it.
+- Lesson: before you guard a step against being cut, order what it writes so that each beginning of it is right by itself, and with what others put behind it.
 
 ## 2026-12-31 Who appends waits for a block that is being written, before anything else
 - Changed: a command that appends to a compressed store waits, before it opens or locks the file or asks a server, until the last block there is whole or nothing has come for 1 s. A server does not wait.

@@ -42,8 +42,12 @@ pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
     let begun = Instant::now();
     let (mut size, mut since, mut told) = (None, begun, false);
     loop {
-        // (what cannot be looked at here fails as it is written to, which says so)
-        let last = parts::list(&ctx.store).ok().and_then(|mut all| all.pop());
+        // (what cannot be looked at here fails as it is written to, which says so. The folder is listed for a store that has numbered parts alone: that takes a
+        // third longer in a folder of many files, for each command)
+        let named = parts::unnumbered(&ctx.store).ok();
+        let last = named
+            .filter(|part| part.path.is_file())
+            .or_else(|| parts::list(&ctx.store).ok()?.pop());
         let Some((path, codec)) = last.and_then(|part| Some((part.path, part.codec?))) else {
             return Ok(());
         };
@@ -388,4 +392,36 @@ fn set_missing(ctx: &Ctx, key: &str, values: &[String], sync: bool) -> Result<Pl
         },
         None => Plan::Exit(3),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::args::{self, Parsed};
+    use crate::name::Codec;
+
+    /// A command line as `tsvz` reads it, for a test of its parts.
+    fn command(argv: &[&str]) -> Ctx {
+        let argv: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
+        let Ok(Parsed::Run(args)) = args::parse(&argv) else {
+            panic!("{argv:?}")
+        };
+        Ctx::new(args).unwrap()
+    }
+
+    #[test]
+    fn the_wait_lists_the_folder_only_for_a_store_of_numbered_parts() {
+        // It takes a third longer in a folder of many files, for each command.
+        let dir = tempfile::tempdir().unwrap();
+        let block = codec::encode_member(Codec::Gzip, b"a\t1\n").unwrap();
+        for (store, part, listed) in [("s.tsvz.gz", "s.tsvz.gz", 0), ("t.tsvz.gz", "t.tsvz.1.gz", 1)]
+        {
+            std::fs::write(dir.path().join(part), &block).unwrap();
+            let store = dir.path().join(store);
+            let mut ctx = command(&["set", store.to_str().unwrap(), "b", "2"]);
+            let before = parts::listings();
+            ready(&mut ctx).unwrap();
+            assert_eq!(parts::listings() - before, listed, "{part}");
+        }
+    }
 }

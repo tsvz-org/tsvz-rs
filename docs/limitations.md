@@ -310,7 +310,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   And where a row comes from a program that takes no lock (`>>`) in the very instant before the new content is first written, its key reads as before until
   the rewrite is done, and for good after a kill. A kill on a share can also leave zero bytes in a plain store (3 of 85 kills): reads
   warn of them until the next `scrub`; under `#_on_corruption_# stop` they end there, and a row written then is not shown and that `scrub` drops it: `scrub`
-  before writing again. On a share that is mounted `sync` see the next entry too.
+  before writing again. In a list whose last line has no end (`printf "\nJOB" >>`) they become the end of that job's name with the next one that is added (from 0.2.17 on;
+  proposed, not approved yet). On a share that is mounted `sync` see the next entry too.
 - The way out: `scrub` again, and look at the rows that were written around that time. Add jobs with `tsvz append`.
 - Why: a kill ends a write between two pages, nobody can tell where a writer goes on, and a disk that loses its power may keep any of the pages that
   were not synced.
