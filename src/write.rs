@@ -882,7 +882,7 @@ pub(crate) fn another_program(act: impl FnMut(&str) + 'static) {
 /// hold still is `waited` for. And of a rewrite ([`crate::inplace`]): as it looks whether another program appends (`waits`) and has the
 /// server asked (`asks`), once its room is `tried` and its end `looked` at, as it `places` the first copy, that `copied` and the content `written`,
 /// without room the old content `kept` before it is written over, and, before each look for what came, as it `cuts` the file, as it waits for
-/// one that is at work (`settles`), and before it makes `sure` of the end that it is to cut at. And as it reads the first copy to tell whether another program has written into it (`looks`). Of a `pop` from a compressed job list: as its text
+/// one that is at work (`settles`), and before it makes `sure` of the end that it is to cut at. Of a `pop` from a compressed job list: as its text
 /// ends within a line and is `held` for the rest of it.
 pub(crate) fn meanwhile(_at: &str) {
     #[cfg(test)]

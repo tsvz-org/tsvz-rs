@@ -356,8 +356,8 @@ impl Took {
             text = lines.into();
         }
         whole &= text.ends_with(b"\n");
-        // (a page of empty lines, in a compressed part of zero bytes, stands before such a copy, but for a row that came in between; or behind it where 0.2.15 or
-        // 0.2.16 made it)
+        // (a page of empty lines stands behind such a copy, or, but for a row that came in between, before one of TSVZ.py's; in a compressed part of
+        // zero bytes, behind ours alone)
         let blank = if self.codec.is_some() { 0 } else { b'\n' };
         whole &= memchr::memmem::find(rest, &[blank; 4096]).is_none();
         Ok(whole.then_some(text))

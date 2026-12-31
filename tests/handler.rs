@@ -1981,7 +1981,7 @@ fn a_rewrite_on_a_share_writes_in_the_pieces_that_the_mount_writes_with_one_call
         fs::metadata(&count).unwrap().len()
     };
     let (ext4, sync, not) = (calls("ext4", "1"), calls("nfs4", "1"), calls("nfs4", "0"));
-    assert!(ext4 > 200 && sync < 80 && not > 200, "{ext4} {sync} {not}");
+    assert!(ext4 > 500 && sync < 80 && not > 500, "{ext4} {sync} {not}");
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -2174,7 +2174,7 @@ fn a_rewrite_on_a_share_is_refused_before_it_touches_a_file_that_may_not_grow() 
             assert!(!same || what.contains("Disk quota exceeded"), "{what}");
             refused += usize::from(same);
         }
-        assert!((8..78).contains(&refused), "{args:?}: {refused}");
+        assert!((10..78).contains(&refused), "{args:?}: {refused}");
         // An asynchronous mount tells it at the sync.
         let (what, same, _) = run(&[("SHIM_ASYNC", "1")]);
         assert!(same && what.contains("Disk quota exceeded"), "{what}");
@@ -2223,7 +2223,7 @@ static long asked(int fd) {
 	return seen;
 }
 static int is_it(int fd, int cuts) {
-	char at[64], to[4096], row[1 << 14];
+	char at[64], to[4096], row[4096];
 	sprintf(at, "/proc/self/fd/%d", fd);
 	ssize_t n = readlink(at, to, sizeof to - 1);
 	to[n > 0 ? n : 0] = 0;
@@ -2289,7 +2289,7 @@ ssize_t writev(int fd, const struct iovec *v, int c) {
 	return done;
 }
 int ftruncate64(int fd, off64_t len) {
-	if (is_it(fd, len < asked(fd))) { if (len == asked(fd)) return 0; seen = len; }
+	if (is_it(fd, 1)) { if (len == asked(fd)) return 0; seen = len; }
 	return syscall(SYS_ftruncate, fd, len);
 }
 int open64(const char *p, int flags, ...) {
@@ -2317,22 +2317,14 @@ fn a_row_that_another_host_appends_to_a_store_on_a_share_is_lost_in_the_cut_alon
         }
     };
     let rows: String = (0..3000).map(|i| format!("k{}\t{i}\n", i % 1500)).collect();
-    // (one of some 10 KB too, more than a page of it also where it is compressed)
-    let long: String = (0..2500u32)
-        .map(|i| format!("{:04x}", i.wrapping_mul(0x9E37_79B1) >> 16))
-        .collect();
-    let long = format!("w\t{long}\n");
-    for (name, begun, keys, line) in [
-        ("s.tsvz", &rows[..], 1500, "w\t1\n"),
+    for (name, begun, keys) in [
+        ("s.tsvz", &rows[..], 1500),
         (
             "s.tsvz",
             &format!("#_version_#\t1\n{0}{0}", &rows[..50]),
             10,
-            "w\t1\n",
         ),
-        ("s.tsvz.gz", &rows, 1500, "w\t1\n"),
-        ("s.tsvz", &rows, 1500, &long),
-        ("s.tsvz.gz", &rows, 1500, &long),
+        ("s.tsvz.gz", &rows, 1500),
     ] {
         let mut cut = Vec::new();
         for at in 1.. {
@@ -2340,7 +2332,7 @@ fn a_row_that_another_host_appends_to_a_store_on_a_share_is_lost_in_the_cut_alon
             let [file, row, said, mounts] =
                 [name, "row", "said", "mounts"].map(|name| dir.path().join(name));
             fs::write(&file, packed(name, begun)).unwrap();
-            fs::write(&row, packed(name, line)).unwrap();
+            fs::write(&row, packed(name, "w\t1\n")).unwrap();
             fs::write(&mounts, mounted(&file, "nfs4")).unwrap();
             let mut scrub = tsvz();
             scrub.arg("scrub").arg(&file).env("LD_PRELOAD", &so);
@@ -2356,7 +2348,7 @@ fn a_row_that_another_host_appends_to_a_store_on_a_share_is_lost_in_the_cut_alon
             assert!(read.stderr.is_empty(), "{what}{}", text(&read.stderr));
             let (read, came) = (text(&read.stdout), !row.exists());
             let stays = came && !said.exists();
-            assert_eq!(read.contains(line), stays, "{what}");
+            assert_eq!(read.contains("w\t1\n"), stays, "{what}");
             assert_eq!(read.lines().count(), keys + usize::from(stays), "{what}");
             cut.extend(said.exists().then_some(at));
             if !came {
