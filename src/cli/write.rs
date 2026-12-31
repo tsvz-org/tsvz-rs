@@ -443,6 +443,20 @@ mod tests {
     }
 
     #[test]
+    fn an_append_waits_for_a_block_in_a_numbered_part_beside_the_store_s_own_file() {
+        // The own file was looked at, and the append went into the middle of the block in the newest part.
+        let dir = tempfile::tempdir().unwrap();
+        let block = codec::encode_member(Codec::Gzip, b"a\t1\n").unwrap();
+        let p = dir.path().join("s.tsvz.gz");
+        std::fs::write(&p, &block).unwrap();
+        std::fs::write(dir.path().join("s.tsvz.1.gz"), &block[..block.len() / 2]).unwrap();
+        let mut ctx = command(&["set", p.to_str().unwrap(), "b", "2"]);
+        let begun = Instant::now();
+        ready(&mut ctx).unwrap();
+        assert!(begun.elapsed() >= inplace::LONGEST);
+    }
+
+    #[test]
     fn an_append_waits_for_a_block_however_long_the_look_at_it_takes() {
         // A look at a large block takes seconds, in which its program goes on: that is no pause of it. And a block that begins during such a look is one to wait for too.
         let block = |rows: &str| codec::encode_member(Codec::Gzip, rows.as_bytes()).unwrap();
