@@ -311,6 +311,8 @@ impl New {
     /// so behind the last line of a page that the next line has no room in ([`First::put`]). A last line without its end is in it where nothing `came`: else that
     /// one can go on, and gives way to itself ([`lay`]).
     fn copy(&self, at: usize, end: u64, spare: usize, came: bool) -> io::Result<First> {
+        #[cfg(test)]
+        tests::COPIES.with(|n| n.set(n.get() + 1));
         let form = self.form;
         let blank = self.blank(end, spare);
         let mut copy = First {
@@ -350,6 +352,44 @@ impl New {
         (start.next_multiple_of(PAGE as u64) - end) as usize + spare
     }
 
+    /// Put into `copy`, made of what the first `made` bytes hold, what came behind them, for a file that ends at `end` by now: made anew, as long as that takes
+    /// (0.3 s for a million rows), the rows that come meanwhile would read as old, and after a kill for good. False where it has to be: a compressed one (which
+    /// is only put together), a loose file's last line without its end that what came goes on, or a rule among that.
+    fn grow(&self, copy: &mut First, made: usize, end: u64, spare: usize) -> bool {
+        let form = self.form;
+        let from = form.whole(&self.bytes[..made]);
+        if form.codec.is_some() || from != form.lines(&self.bytes[..made]) {
+            return false;
+        }
+        let came = &self.bytes[from..form.lines(&self.bytes)];
+        if form.rules_in(came).next().is_some() {
+            return false;
+        }
+        let blank = self.blank(end, spare);
+        copy.bytes
+            .splice(..copy.blank, std::iter::repeat_n(form.blank(), blank));
+        for mark in &mut copy.marks {
+            mark.0 = mark.0 - copy.blank + blank;
+        }
+        copy.blank = blank;
+        let mut older = Vec::new();
+        if !form.count_line(&self.bytes).1 {
+            // (what it has of a key that has come again is a comment until it is whole)
+            let lines = came.split_inclusive(|&b| b == b'\n');
+            let keys: HashSet<&[u8]> = lines.filter_map(|line| form.key(line)).collect();
+            let mut at = blank;
+            for line in copy.bytes[blank..].split_inclusive(|&b| b == b'\n') {
+                if form.key(line).is_some_and(|key| keys.contains(key)) {
+                    older.push(at);
+                }
+                at += line.len();
+            }
+            older.into_iter().for_each(|at| copy.mark(at, !form.strict));
+            older = form.superseded(came);
+        }
+        copy.put(came, &older, !form.strict);
+        true
+    }
 }
 
 /// Have `file`, which the caller holds locked and which holds `old`, hold `new`, and behind it what a program that takes no
@@ -507,8 +547,11 @@ fn twice(
         }
         now.end += came.len() as u64;
         now.stays = now.end;
+        let made = new.bytes.len();
         new.add(&came);
-        copy = new.copy(at, now.end, spare, true)?;
+        if !new.grow(&mut copy, made, now.end, spare) {
+            copy = new.copy(at, now.end, spare, true)?;
+        }
     }
     meanwhile("looked");
     if line < now.end as usize {
@@ -1248,6 +1291,8 @@ pub(crate) mod tests {
         static MADE: std::cell::RefCell<Option<Vec<Made>>> = const { std::cell::RefCell::new(None) };
         /// What [`drawn`] gives in this thread.
         pub(super) static DRAWN: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+        /// How often this thread made a first copy.
+        pub(super) static COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     pub(super) fn made(one: Made) {
@@ -1613,6 +1658,38 @@ pub(crate) mod tests {
                 assert!(read(&r, &r, &state) == rows, "{name}: kill {n}");
                 let got = strict_reads(codec, &state, 3);
                 assert!(got == strict, "{name}: kill {n}: {} rows of {}", got.len(), strict.len());
+                n += 1;
+            });
+        }
+    }
+
+    #[test]
+    fn what_comes_during_the_last_look_is_added_to_the_copy_that_is_there() {
+        // Rows that are new, set again, deleted or longer than a page, to keys that the copy has: every kill state reads as with them. (A copy made anew for them took
+        // 0.3 s for a million rows, and what came meanwhile read as old, after a kill for good.)
+        let rows: String = (0..900).map(|i| format!("k{i}\tv{i}\n")).collect();
+        let text = rows.clone() + &rows.replace("\tv", "\tw");
+        let came = format!("new\t1\nk3\tagain\nk5\nk7\t{}\nk3\tlast\n", "x".repeat(2 * PAGE));
+        for (name, made_anew) in [("s.tsvz", 1), ("s.tsv", 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (p, r) = (dir.path().join(name), dir.path().join(format!("r{name}")));
+            std::fs::write(&p, &text).unwrap();
+            let (file, with) = (p.clone(), came.clone());
+            let mut once = true;
+            crate::write::another_program(move |at| {
+                if at == "tried" && std::mem::take(&mut once) {
+                    appends(&file, with.as_bytes());
+                }
+            });
+            let begun = [text.as_bytes(), came.as_bytes()].concat();
+            let expected = read(&r, &r, &begun);
+            COPIES.with(|n| n.set(0));
+            let made = recorded(|| drop(scrub(&p, &Options::default()).unwrap()));
+            crate::write::another_program(|_| ());
+            assert_eq!(COPIES.with(|n| n.get()), made_anew, "{name}");
+            let mut n = 0;
+            kills(&begun, &made, &mut |state| {
+                assert!(read(&r, &r, &state) == expected, "{name}: kill {n}");
                 n += 1;
             });
         }
