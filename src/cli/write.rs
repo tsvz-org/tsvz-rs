@@ -116,6 +116,7 @@ pub(crate) fn append(ctx: &Ctx, records: &[Record], sync: bool) -> Result<i32, E
 /// A key that a reader would strip names a key of the store (§20.2.7), so the store is read
 /// first; when it cannot be read whole, nothing is written and the exit status is 1.
 pub(crate) fn delete(ctx: &mut Ctx) -> Result<i32, Error> {
+    NoSigpipe::for_good(); // (as `pop`: a warning can come once a key is out of the file, and must not end this process then)
     let mut records = given(ctx)?;
     if !ctx.format.strict {
         // The names a reader names ([`crate::loose::name`]), less the keys no row can have (its doc

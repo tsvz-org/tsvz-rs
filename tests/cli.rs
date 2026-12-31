@@ -1880,6 +1880,25 @@ fn a_pop_whose_warnings_go_into_the_same_closed_pipe_puts_its_row_back() {
 }
 
 #[test]
+fn a_delete_whose_warnings_nobody_can_take_ends_well() {
+    // `tsvz delete list a 2>&1 | true`: the key was out of the file, and the warning then ended it with 141.
+    use std::os::fd::OwnedFd;
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("w.tsv");
+    fs::write(&p, b"#\xff\na\nb\n").unwrap();
+    let (theirs, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(ours);
+    let status = tsvz()
+        .current_dir(d.path())
+        .args(["delete", "w.tsv", "a"])
+        .stderr(OwnedFd::from(theirs))
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0), "{status}");
+    assert_eq!(fs::read(&p).unwrap(), b"#\xff\nb\n");
+}
+
+#[test]
 fn a_setdefault_that_is_refused_makes_no_file() {
     let d = tempfile::tempdir().unwrap();
     let (code, _, err) = records(d.path(), &["setdefault", "new.tsv", "#k", "v"]);
