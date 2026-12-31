@@ -2099,6 +2099,12 @@ pub(crate) fn take_out(
         let Some(end) = list_end(&file, codec, last).map_err(|e| Error::io(store, e))? else {
             return Err(kept_changing(store));
         };
+        // (of a plain list, the last line, whose end is still to come)
+        let more = codec.is_none() && !last && file.metadata().is_ok_and(|now| now.len() > end);
+        let open = match more {
+            true => inplace::behind(&file, end).map_err(|e| Error::io(store, e))?,
+            false => Vec::new(),
+        };
         let names = keys(end)?;
         let first = names.first().cloned().unwrap_or_default();
         let names = names.into_iter().collect();
@@ -2117,10 +2123,16 @@ pub(crate) fn take_out(
         let Some(took) = s.took() else {
             continue; // (it was cut)
         };
-        let decided = plan.lock().expect("a planner never panics").finish();
+        let plan = plan.lock().expect("a planner never panics");
+        let (decided, too) = (plan.finish(), plan.takes(&open));
+        drop(plan);
         let kept = match decided {
             None => return Ok(None),
-            // (it can be the last line, whose end is still to come: once more, with that)
+            // (that line can be one of the keys too, or the only one to take: once more, with it)
+            Some(Some(_)) if too => {
+                last = true;
+                continue;
+            }
             Some(None) if !last && file.metadata().is_ok_and(|now| now.len() > end) => {
                 last = true;
                 continue;
@@ -3643,6 +3655,7 @@ mod tests {
         for (open, key, ends, left) in [
             (true, "job1", &[5][..], "jo"),
             (true, "jo", &[5, 7], "job1\n"),
+            (true, "job1 jo", &[5, 7], ""), // (it stayed, and the `delete` exited 0)
             (false, "job1", &[7], "jo"),
             (false, "jo", &[7], "job1\n"),
         ] {
@@ -3651,7 +3664,7 @@ mod tests {
             let mut seen = Vec::new();
             let mut keys = |end| {
                 seen.push(end);
-                Ok(vec![key.to_string()])
+                Ok(key.split(' ').map(str::to_string).collect())
             };
             take_out(&p, &opts(), &mut false, &mut keys, &|_| ()).unwrap();
             assert_eq!(seen, ends, "{open} {key}");

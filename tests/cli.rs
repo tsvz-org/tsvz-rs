@@ -569,6 +569,26 @@ fn popitem_takes_a_last_line_without_its_end_from_a_list_that_nobody_else_has_op
     });
 }
 
+/// A list whose last line has no end, which another program has open: that line is left to its program, but not where it reads as a key that is taken in any
+/// case. A `delete` of several jobs left it and exited 0, and a job that stood there a second time stayed behind a `delete` or `pop` of it.
+#[test]
+fn a_last_line_without_its_end_goes_with_the_other_keys_or_with_the_same_job_in_front() {
+    for (text, args, said) in [
+        ("a\nc\nb", &["delete", "jobs.tsv", "a", "b"][..], ""),
+        ("a\nc\na", &["delete", "jobs.tsv", "a"], ""),
+        ("a\nc\na", &["pop", "jobs.tsv", "a"], "a\n"),
+        ("c\na\na", &["popitem", "jobs.tsv"], "a\n"),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("jobs.tsv");
+        fs::write(&p, text).unwrap();
+        let _holds = appends(&p);
+        let got = records(d.path(), args);
+        assert_eq!((got.0, &got.1[..]), (0, said), "{text:?} {args:?}");
+        assert_eq!(file(d.path(), "jobs.tsv"), "c\n", "{text:?} {args:?}");
+    }
+}
+
 #[test]
 fn table_format_on_request() {
     let d = store("alpha\tA\t1\nbeta\tB<sep>x\t2\n");

@@ -1108,7 +1108,7 @@ fn append(
 }
 
 /// What `file` holds from `at` on, what other hosts have appended too ([`lock::end`]).
-fn behind(file: &File, at: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn behind(file: &File, at: u64) -> io::Result<Vec<u8>> {
     let more = lock::end(file, parts::on_nfs(file))?.saturating_sub(at);
     bytes_at(file, at, more as usize)
 }

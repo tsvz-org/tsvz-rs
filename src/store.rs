@@ -460,6 +460,8 @@ thread_local! {
     pub(crate) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// What another program does once a compressed part is read for a rewrite and before it is decoded: for tests.
     pub(crate) static PACKED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    /// What another program does once a read has taken its look at a part and before it reads that: for tests.
+    static STAMPED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 /// What `Store::refresh` did.
@@ -1127,6 +1129,10 @@ impl Store {
         let stamp = Stamp::of(&meta);
         let racy = stamp.recent();
         self.follow.stamps.push(Some(stamp));
+        #[cfg(test)]
+        if let Some(act) = STAMPED.take() {
+            act();
+        }
         if part.codec.is_some_and(|c| !c.supported()) {
             return Err(unsupported(part));
         }
@@ -1584,7 +1590,10 @@ impl Store {
             self.last = self.parts.last().and_then(|p| File::open(&p.path).ok());
         }
         self.refresh()?;
-        if self.last_look().is_none_or(|at| at.size != end) {
+        // (a read goes on to the end of a part that grows meanwhile, but its look says the size from before that: it is asked for once more)
+        let now = self.parts.last().map(|p| std::fs::metadata(&p.path));
+        let grown = !matches!(now, Some(Ok(now)) if now.len() == end);
+        if grown || self.last_look().is_none_or(|at| at.size != end) {
             let options = Options {
                 upto: Some(end),
                 warnings: None, // (said by the read before)
@@ -3099,6 +3108,35 @@ mod tests {
 
     fn keys(s: &Store) -> Vec<String> {
         s.iter().map(|(k, _)| k.to_string()).collect()
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn a_refresh_up_to_an_end_holds_no_row_that_comes_as_it_reads() {
+        // The read went on to the end of a list that grew meanwhile, though its look said the size from before: a `popitem` gave the beginning of a job
+        // that a program was just writing, with whole jobs in front of it.
+        use crate::codec::encode_member;
+        for codec in [None, Some(Codec::Gzip)] {
+            let held = |text: &str| match codec {
+                None => text.as_bytes().to_vec(),
+                Some(codec) => encode_member(codec, text.as_bytes()).unwrap(),
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let name = codec.map_or("jobs.tsv", |_| "jobs.tsv.gz");
+            let p = write(dir.path(), name, &held("job1\njob2\n"));
+            let mut s = Store::open(&p, Options::default()).unwrap();
+            s.let_go();
+            write(dir.path(), name, &held("job1\njob3\n")); // (as by another worker: all is read anew)
+            let end = fs::metadata(&p).unwrap().len();
+            let (file, late) = (p.clone(), held("job4\njo"));
+            STAMPED.set(Some(Box::new(move || {
+                let mut file = File::options().append(true).open(&file).unwrap();
+                file.write_all(&late).unwrap();
+            })));
+            s.refresh_upto(end).unwrap();
+            assert!(fs::metadata(&p).unwrap().len() > end);
+            assert_eq!(rows(&s), [v(&["job1"]), v(&["job3"])], "{name}");
+        }
     }
 
     #[test]

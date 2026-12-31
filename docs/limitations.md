@@ -293,7 +293,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A `scrub` of a store of several parts can be refused in a user namespace
 - Kind: known limitation (proposed, not approved yet)
-- What the operator sees: in a rootless container, or a service with `PrivateUsers=`, a `scrub` of a store of several parts exits 1 and writes nothing where a part's owner or group may have
+- What the operator sees: in a rootless container, or a service with `PrivateUsers=`, a `scrub` of a store of three parts or more exits 1 and writes nothing where a part's owner or group may have
   no number there (`ls -n` shows 65534) and its group may do other than all others (0640, 0660).
 - The way out: scrub outside the namespace, or first take the parts before the newest from their group (`chmod g=o`).
 - Why: every user and group without a number there reads as one and the same, so that nothing says who may read the rows that would go into one part.

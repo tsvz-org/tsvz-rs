@@ -1109,6 +1109,14 @@ impl WithoutPlan {
         }
     }
 
+    /// Whether the first line of `text`, which stands behind all that the read gave, is one of the keys too.
+    pub(crate) fn takes(&self, text: &[u8]) -> bool {
+        let raw = text.split_inclusive(|&b| b == b'\n').next();
+        let (line, terminated) = text_of(raw.unwrap_or_default());
+        let (kind, key) = kind(parse(&line, self.d, terminated), true);
+        kind == Kind::Row && self.keys.contains(&*key)
+    }
+
     /// None in a file of more than one column, where a key alone deletes, and Some(None) when no
     /// line is one of the keys, so that the file stays as it is (also a compressed one, whose
     /// bytes a rewrite would change); else what to keep.
