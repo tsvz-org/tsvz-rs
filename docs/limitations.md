@@ -205,7 +205,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   stands, as in 0.2.15: beside a program that writes each line in two halves, 1 ms apart, one worker lost 195 of 6,720 jobs so (0.2.15: 282 of 5,420), four 2,727 of 17,901
   (2,662 of 17,641; proposed, not approved yet). On a disk of the machine's own, from 0.2.17 on, such a line is a job once the file has been still for 30 ms where nobody has it
   open (a job that a script writes with two commands, `printf job >> jobs.tsv; echo "$n" >> jobs.tsv`, can be taken half only where more than that passes between them, or where it is longer than 4 KiB, which is taken as before), and in
-  another user's file, where that cannot be told, it is left while there is another job to take. There a `pop`, `popitem` or `delete` also goes on where 0.2.15 gave up (exit 1), as a job had come meanwhile. On NFS
+  another user's file, where that cannot be told, it is left while there is another job to take (proposed, not approved yet). There a `pop`, `popitem` or `delete` also goes on where 0.2.15 gave up (exit 1), as a job had come meanwhile. On NFS
   (v3 and v4.1, CentOS 7, the shell on the same client, `echo JOB >>` and `printf "\nJOB" >>`, one worker and four) 10 of 3,684 jobs were lost, six of them as three joined pairs
   (0.2.15: 12 of 3,701, two pairs, and 6,402 calls refused); in another user's list beside `printf "\nJOB" >>` four workers lost 8 of 13,321 (0.2.15: 2 of 13,276, 54 calls refused;
   proposed, not approved yet). **On NFSv4.1 with CentOS 7 as the client several workers on one list can hang for minutes,** or end with `Bad file descriptor` or `Input/output error`
