@@ -162,9 +162,6 @@ that programs append to with `>>`. The store format, handler protocol and docume
   `popitem`, `pop` or `delete` takes about half as long again, also when nothing else has it open.
 - On a compressed list that something else holds open one worker can lose more of the jobs that `gzip -c >>` adds at an even pace: 13 of 10,000, 0.2.15 none;
   `tsvz append` loses none.
-- On a share a `popitem`, `pop` or `delete` goes on beside a program that appends with `>>`, where 0.2.15 gave up (exit 1) every second time or more, and a job that
-  comes in the instant of its cut is lost without a word; after bash's `printf "\nJOB" >>`, which writes the line end first, two jobs can then stand joined on
-  one line: on NFSv4.1 2 of 488 jobs, one such pair (0.2.15: none of 565, 576 calls refused), on NFSv3 none of 601. `tsvz append` loses none.
 - After `printf "\nJOB" | gzip -c >>`, which leaves the last line open, each `popitem`, `pop` or `delete` waits 10 ms where something else has the list open: all
   workers together then take under 100 jobs a second, and a list that fills faster grows. Write the line end last (`echo JOB | gzip -c >>`; the first one
   behind a line that is still open joins it), or use `tsvz append`.
@@ -177,7 +174,9 @@ that programs append to with `>>`. The store format, handler protocol and docume
 
 **What a script would notice:**
 
-- A `popitem`, `pop` or `delete` in a list ends beside a program that goes on appending (0.2.15 gave up after three tries, exit 1).
+- A `popitem`, `pop` or `delete` in a list ends beside a program that goes on appending (0.2.15 gave up after three tries, exit 1). On an NFS share, where that was
+  most calls, about as many jobs are lost without a word as before, in the instant of the cut: 10 of 3,684 (0.2.15: 12 of 3,701). `tsvz append` loses none. And several
+  workers on NFSv4.1 can still hang for minutes with CentOS 7 as the client ([the way out](docs/limitations.md)).
 - A `popitem` leaves a last line with no end yet to the program that has the list open, and gives the job in front of it. A job being written can still lose its
   front: with nothing in front of it, where its beginning is the name of a job being taken, with two `>>`, in a compressed list with a pause over 10 ms, and,
   as in 0.2.15, with a pause of a millisecond on a share, a Mac or another user's file. A compressed list that a program goes on writing within a line for 1 s
