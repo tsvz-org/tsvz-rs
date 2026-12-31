@@ -167,6 +167,8 @@ that programs append to with `>>`. The store format, handler protocol and docume
   behind a line that is still open joins it), or use `tsvz append`.
 - A block that a killed writer left at the end of a compressed list, held open elsewhere or where that cannot be told: reads show its jobs, `popitem` and `pop`
   exit 3 for them and `delete` exits 0 leaving them, until another program appends or a `scrub` runs.
+- A `pop` or `popitem` that is killed on an NFS share while others append loses the job that it was taking far more often: it is out of the list for some 1 s there
+  before it is printed. 187 of 200 kills on NFSv3, 64 of 200 on NFSv4.1 (0.2.15, which mostly gave up before it took one: 20 and 15). No other job goes.
 - In the instant of a cut, a program that opens the store without waiting (`tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`:
   run it again.
 - In a user namespace (a rootless container, `PrivateUsers=`), a `scrub` of a store of three parts or more can exit 1, writing nothing
@@ -181,7 +183,7 @@ that programs append to with `>>`. The store format, handler protocol and docume
   front: with nothing in front of it, where its beginning is the name of a job being taken, with two `>>`, in a compressed list with a pause over 10 ms, and,
   as in 0.2.15, with a pause of a millisecond on a share, a Mac or another user's file. A compressed list that a program goes on writing within a line for 1 s
   is refused, exit 1.
-- A killed `pop` in a list costs only the job it takes ([rare shapes](docs/limitations.md) aside).
+- A killed `pop` in a list costs no other job than the one it takes ([rare shapes](docs/limitations.md) aside).
 - Beside a `gzip -c >>` that is writing a block, they keep it and take from in front of it (else exit 3); a `delete` of a job inside it
   exits 0 and leaves it: run it again once the writer is done. 0.2.15 lost the block's jobs.
 - A shell's `>>` now waits while a rewrite cuts the file, where nothing else has the store open (Linux, local disk, your file);
