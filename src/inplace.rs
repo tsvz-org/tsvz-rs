@@ -628,12 +628,11 @@ fn drawn() -> f64 {
     2.0 + f64::from(now.unwrap_or_default().subsec_micros() % 1000) / 500.0
 }
 
-/// Whether a lease of `file` says whether anything else has it open: on a disk of this host's own ([`parts::local`]), and of this user's own file, but to
-/// root. (Of another user's file none is ever had, so that a refusal says nothing there.)
-pub(crate) fn leasable(file: &File) -> io::Result<bool> {
-    // SAFETY: the call only reads.
-    let user = unsafe { libc::geteuid() };
-    Ok(parts::local(file) && (user == 0 || file.metadata()?.uid() == user))
+/// `file` for this process alone, Some(None) where something else has it open, or None where that cannot be told ([`lock::ask`]): on a disk that is not this
+/// host's own ([`parts::local`]) nothing is asked.
+#[cfg(feature = "cli")]
+pub(crate) fn alone_or_not(file: &File) -> Option<Option<lock::Alone<'_>>> {
+    parts::local(file).then(|| lock::ask(file)).flatten()
 }
 
 /// Cut `file` to its first `stop` bytes, and behind them what programs that take no lock have appended behind `from`. What comes between the last look
@@ -676,7 +675,7 @@ fn cut(
     let (mut looks, mut came) = (0, 0);
     // The last pause, and the shorter of the last two. (On a share it was not measured.)
     let (mut gap, mut near) = (Duration::ZERO, Duration::ZERO);
-    let local = leasable(file)?;
+    let mut local = parts::local(file);
     let mut alone = None;
     loop {
         // (before the look: a stall of this process is no pause)
@@ -686,7 +685,9 @@ fn cut(
         // row is lost)
         let late = form.codec.is_some() && start.elapsed() > LONGEST;
         if local && alone.is_none() {
-            alone = lock::alone(file);
+            let asked = lock::ask(file);
+            local = asked.is_some();
+            alone = asked.flatten();
         }
         let (still, least) = match pause.div_f64(part) {
             _ if alone.is_some() => (Duration::ZERO, 0),

@@ -187,8 +187,20 @@ pub(crate) struct Alone<'f>(&'f File);
 /// Have `file`, on a disk of this host's own ([`crate::parts::local`]), for this process alone; None where anything else has it open, another descriptor of
 /// this process too, or it is another user's, or this program handles the signal of [`lease`] itself: its handler would be called each time somebody waits.
 pub(crate) fn alone(file: &File) -> Option<Alone<'_>> {
-    let free = [libc::SIG_DFL, libc::SIG_IGN].contains(&on_signal(libc::SIGURG));
-    (free && lease(file, true)).then(|| Alone(file))
+    ask(file).flatten()
+}
+
+/// [`alone`], but None where it cannot be told whether anything else has the file open: the lease is refused otherwise than for that (EAGAIN), as of another
+/// user's file (EACCES), or where the system gives none at all (`fs.leases-enable=0`: EINVAL). (One question for all: whoever opens the file between two waits
+/// for the first and is at work by the second.)
+pub(crate) fn ask(file: &File) -> Option<Option<Alone<'_>>> {
+    if ![libc::SIG_DFL, libc::SIG_IGN].contains(&on_signal(libc::SIGURG)) {
+        return Some(None);
+    }
+    match lease(file, true) {
+        Ok(()) => Some(Some(Alone(file))),
+        Err(e) => (e.raw_os_error() == Some(libc::EAGAIN)).then_some(None),
+    }
 }
 
 /// What this program does on `signal`: SIG_DFL, SIG_IGN, or a handler of its own.
@@ -204,25 +216,36 @@ pub(crate) fn on_signal(signal: libc::c_int) -> libc::sighandler_t {
 /// Take a lease of `file`, or give it back. (Whoever waits for one has the kernel send this process a signal: SIGIO, which ends it, unless another is named.
 /// This one, SIGURG, is passed over. Named each time: a lease that is given back sets it back.)
 #[cfg(target_os = "linux")]
-fn lease(file: &File, takes: bool) -> bool {
+fn lease(file: &File, takes: bool) -> io::Result<()> {
+    #[cfg(test)]
+    if NO_LEASES.get() {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
     const F_SETSIG: libc::c_int = 10; // (the libc crate does not name it)
     let fd = file.as_raw_fd();
     let kind = if takes { libc::F_WRLCK } else { libc::F_UNLCK };
     // SAFETY: both only use the descriptor.
-    unsafe {
+    let done = unsafe {
         libc::fcntl(fd, F_SETSIG, libc::SIGURG) == 0 && libc::fcntl(fd, libc::F_SETLEASE, kind) == 0
-    }
+    };
+    done.then_some(()).ok_or_else(io::Error::last_os_error)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The system gives this thread no lease: for tests.
+    pub(crate) static NO_LEASES: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Not looked for elsewhere.
 #[cfg(not(target_os = "linux"))]
-fn lease(_file: &File, _takes: bool) -> bool {
-    false
+fn lease(_file: &File, _takes: bool) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 impl Drop for Alone<'_> {
     fn drop(&mut self) {
-        lease(self.0, false);
+        let _ = lease(self.0, false);
     }
 }
 

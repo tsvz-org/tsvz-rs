@@ -2035,7 +2035,7 @@ fn kept_changing(store: &Path) -> Error {
 /// leaves, and a text that ends within a line is waited for, as the rest of that line can come in the next member (bgzip, pbzip2 and pzstd end one
 /// anywhere): until it stands still for [`HOLD_STILL`] or what comes begins with a line end, [`LONGEST`](inplace::LONGEST) at most, then None. In a plain
 /// one it is the last line without its end, which is left to its program. Where nobody else has the file open that program is gone, and all that is there
-/// counts, a member that is not all there as damage. Where no lease tells whether somebody has ([`inplace::leasable`]), a line without its end counts at once, as up to
+/// counts, a member that is not all there as damage. Where no lease tells whether somebody has ([`inplace::alone_or_not`]), a line without its end counts at once, as up to
 /// 0.2.15: a wait for each took two thirds of the jobs a second, and the job that came meanwhile, left without its end, could be joined to the next. (A member that a killed program left
 /// there stays until another stands behind it.) So a `pop` ends beside a program that goes on appending, whatever it writes.
 /// The second figure is where the file ends with a line that is left to its program; else it is the first again. `again`: a second try, as that line went on
@@ -2055,15 +2055,13 @@ fn list_end(file: &File, codec: Option<Codec>, again: bool) -> io::Result<Option
                 Some(within) if size()? == was => (was, within),
                 _ => codec::whole_members(codec, file)?,
             };
-            let told = inplace::leasable(file)?;
-            if (end < was || within) && told {
-                // (the lease holds who opens the file while its end is asked for)
-                if let Some(_alone) = lock::alone(file) {
-                    return all(size()?);
-                }
-            }
-            if !within || !told {
+            if end >= was && !within {
                 return all(end);
+            }
+            match inplace::alone_or_not(file) {
+                Some(Some(_alone)) => return all(size()?), // (the lease holds who opens the file while its end is asked for)
+                Some(None) if within => {}
+                _ => return all(end),
             }
             std::thread::sleep(HOLD_STILL);
             crate::write::meanwhile("held");
@@ -2081,7 +2079,7 @@ fn list_end(file: &File, codec: Option<Codec>, again: bool) -> io::Result<Option
     let open = line.filter(|line| *line < size);
     // Somebody has it open: only where there is nothing to take in front of that line, or it reads as what is taken, it is a job as it stands (what comes next
     // shows whether it goes on: inplace::goes_on).
-    let left = open.is_some() && (again || inplace::leasable(file)? && lock::alone(file).is_none());
+    let left = open.is_some() && (again || matches!(inplace::alone_or_not(file), Some(None)));
     Ok(Some((open.filter(|_| left).unwrap_or(size), size)))
 }
 
@@ -3651,6 +3649,24 @@ mod tests {
             assert_eq!(seen, ends, "{open} {key}");
             assert_eq!(fs::read_to_string(&p).unwrap(), left, "{open} {key}");
         }
+        crate::parts::LEASES.with(|leases| leases.set(false));
+    }
+
+    #[test]
+    #[cfg(all(feature = "cli", target_os = "linux"))]
+    fn a_last_line_is_a_job_at_once_where_the_system_gives_no_lease() {
+        // (`fs.leases-enable=0`) The refusal was taken for a program that has the list open, and the job left for good.
+        crate::parts::LEASES.with(|leases| leases.set(true));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsv");
+        fs::write(&p, "job1\njo").unwrap();
+        let file = File::open(&p).unwrap();
+        let _other = File::open(&p).unwrap();
+        for (none, end) in [(false, 5), (true, 7)] {
+            lock::NO_LEASES.set(none);
+            assert_eq!(list_end(&file, None, false).unwrap(), Some((end, 7)));
+        }
+        lock::NO_LEASES.set(false);
         crate::parts::LEASES.with(|leases| leases.set(false));
     }
 
