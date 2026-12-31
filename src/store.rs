@@ -3129,6 +3129,7 @@ mod tests {
             let p = write(dir.path(), name, &held("job1\njob2\n"));
             let mut s = Store::open(&p, Options::default()).unwrap();
             s.let_go();
+            parts::after_a_tick(&p); // (else a clock of 1 ms, as CentOS 7 has, can give both the same time, and nothing is read)
             write(dir.path(), name, &held("job1\njob3\n")); // (as by another worker: all is read anew)
             let end = fs::metadata(&p).unwrap().len();
             let (file, late) = (p.clone(), held("job4\njo"));
