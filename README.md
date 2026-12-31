@@ -175,8 +175,8 @@ that programs append to with `>>`. The store format, handler protocol and docume
 **What a script would notice:**
 
 - A `popitem`, `pop` or `delete` in a list ends beside a program that goes on appending (0.2.15 gave up after three tries, exit 1). On an NFS share, where that was
-  most calls, about as many jobs are lost without a word as before, in the instant of the cut: 10 of 3,684 (0.2.15: 12 of 3,701). `tsvz append` loses none. And several
-  workers on NFSv4.1 can still hang for minutes with CentOS 7 as the client ([the way out](docs/limitations.md)).
+  most calls, about as many jobs are lost without a word as before, in the instant of the cut: 10 of 3,684 (0.2.15: 12 of 3,701); from a script on another host far more, 31 as
+  141 were taken (0.2.15: 13 as 50 were). `tsvz append` loses none. And several workers on NFSv4.1 can still hang for minutes with CentOS 7 as the client ([the way out](docs/limitations.md)).
 - A `popitem` leaves a last line with no end yet to the program that has the list open, and gives the job in front of it. A job being written can still lose its
   front: with nothing in front of it, where its beginning is the name of a job being taken, with two `>>`, in a compressed list with a pause over 10 ms, and,
   as in 0.2.15, with a pause of a millisecond on a share, a Mac or another user's file. A compressed list that a program goes on writing within a line for 1 s
