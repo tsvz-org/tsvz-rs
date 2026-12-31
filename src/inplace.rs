@@ -1069,7 +1069,7 @@ fn trial(file: &File, path: &Path, data: &[&[u8]]) -> Option<io::Result<()>> {
     let mut new = new.open(&beside).ok()?;
     let tried = (|| {
         let there = file.metadata()?;
-        match_owner(&new, &there); // (whose quota it counts for; only root may give a file away)
+        match_owner(&new, file); // (whose quota it counts for; only root may give a file away)
         let here = new.metadata()?;
         if (here.dev(), here.uid(), here.gid()) != (there.dev(), there.uid(), there.gid()) {
             return Err(io::ErrorKind::Unsupported.into()); // (which says nothing of the room)

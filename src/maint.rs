@@ -390,8 +390,7 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
         let touched = how.touched.unwrap_or(&mut own);
         let written = (|| {
             if let Some(kept) = how.damaged {
-                let part = file.metadata().map_err(io)?;
-                *kept = Some(copy_damaged(path, &part, &old)?);
+                *kept = Some(copy_damaged(path, file, &old)?);
             }
             let alone = how.rows_of.is_empty();
             inplace::over(file, path, old, new, alone, beside, touched).map_err(io)
@@ -468,12 +467,35 @@ fn local_timestamp() -> String {
     )
 }
 
-/// Give a new file, which its owner alone may open yet, the owner and group of the part `part` describes, or its group
-/// alone, where that is allowed.
-pub(crate) fn match_owner(copy: &File, part: &std::fs::Metadata) {
+/// Give a new file, which its owner alone may open yet, the owner and group of `part`, or its group alone, where that is allowed. (Its group alone too where
+/// that owner has no number here: [`acts_for_owner`].)
+pub(crate) fn match_owner(copy: &File, part: &File) {
     use std::os::unix::fs::{MetadataExt, fchown};
-    let gid = Some(part.gid());
-    let _ = fchown(copy, Some(part.uid()), gid).or_else(|_| fchown(copy, None, gid));
+    let Ok(like) = part.metadata() else { return };
+    let gid = Some(like.gid());
+    if !(acts_for_owner(part) && fchown(copy, Some(like.uid()), gid).is_ok()) {
+        let _ = fchown(copy, None, gid);
+    }
+}
+
+/// Whether this process may act for the owner of `file`, as he himself and root may; not root of a user namespace in which that one has no number: the system
+/// lets it read a file without setting its time (O_NOATIME) just then.
+#[cfg(target_os = "linux")]
+fn acts_for_owner(file: &File) -> bool {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    // SAFETY: the calls read and set the flags of the open file that `file` keeps.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NOATIME) == 0
+            && libc::fcntl(fd, libc::F_SETFL, flags) == 0
+    }
+}
+
+/// There are no such namespaces elsewhere.
+#[cfg(not(target_os = "linux"))]
+fn acts_for_owner(_file: &File) -> bool {
+    true
 }
 
 /// Copy a damaged part's bytes to `<part>.damaged-<local time>` (`.1`, `.2`, … when taken) and
@@ -498,7 +520,7 @@ fn backup(
     let Some(now) = held_now(path, file, took, false)? else {
         return Ok(None);
     };
-    let target = copy_damaged(path, &file.metadata().map_err(io)?, &now.bytes)?;
+    let target = copy_damaged(path, file, &now.bytes)?;
     // Told once a lock taken here is let go: a callback that opens the part would release a classic one
     // (docs/limitations.md), which a held one never is.
     drop(own);
@@ -506,10 +528,10 @@ fn backup(
     Ok(Some(target))
 }
 
-/// Write `bytes`, of the damaged part at `path` (`part`, its metadata), to a new
+/// Write `bytes`, of the damaged part at `path` (`part`, as it is open), to a new
 /// `<part>.damaged-<local time>` (`.1`, `.2`, … when taken), synced; its path. The caller holds the
 /// part's lock.
-fn copy_damaged(path: &Path, part: &std::fs::Metadata, bytes: &[u8]) -> Result<PathBuf, Error> {
+fn copy_damaged(path: &Path, part: &File, bytes: &[u8]) -> Result<PathBuf, Error> {
     // Its owner's alone, as TSVZ.py's: the store's owner, where this user is it or may give the copy away.
     let first = PathBuf::from(format!("{}.damaged-{}", path.display(), local_timestamp()));
     let mut target = first.clone();
@@ -529,10 +551,7 @@ fn copy_damaged(path: &Path, part: &std::fs::Metadata, bytes: &[u8]) -> Result<P
             Err(e) => return Err(Error::io(&target, e)),
         }
     };
-    // (not where the owner may be one who has no number here)
-    if !numberless(std::os::unix::fs::MetadataExt::uid(part), "u") {
-        match_owner(&copy, part);
-    }
+    match_owner(&copy, part);
     let copied = copy
         .write_all(bytes)
         .and_then(|()| sync(&copy, File::sync_all));
@@ -1131,7 +1150,8 @@ fn snapshot_part(
     let tmp = snapshot_temp(store, &target, suffix.as_deref());
     let metas = read!(metas(prefix), Snapshotted::Again);
     // Its owner is judged while it is empty, and who else may read it: one who could not read every part gets no row.
-    let (file, own) = new_snapshot(&tmp, &metas[metas.len() - 1])?;
+    let like = File::open(&last.path).map_err(|e| Error::io(&last.path, e));
+    let (file, own) = new_snapshot(&tmp, &read!(like, Snapshotted::Again))?;
     #[cfg(test)]
     owners_checked(&tmp);
     let filled = (|| {
@@ -1395,9 +1415,9 @@ fn set_access_list(_file: &File, _list: Option<&[u8]>) -> io::Result<()> {
     Ok(())
 }
 
-/// Make the new, empty file `path` (0600), owned like the part with `like` when this process
+/// Make the new, empty file `path` (0600), owned like the part `like` when this process
 /// may give it away: the file and its metadata. A file it made is removed if it fails after.
-fn new_snapshot(path: &Path, like: &std::fs::Metadata) -> Result<(File, std::fs::Metadata), Error> {
+fn new_snapshot(path: &Path, like: &File) -> Result<(File, std::fs::Metadata), Error> {
     let io = |e: io::Error| Error::io(path, e);
     let file = OpenOptions::new()
         .write(true)
@@ -4271,7 +4291,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let theirs = dir.path().join("s.snapshot-x.tsvz");
         fs::write(&theirs, "another scrub's\n").unwrap();
-        let like = fs::metadata(&theirs).unwrap();
+        let like = File::open(&theirs).unwrap();
         assert!(new_snapshot(&theirs, &like).is_err());
         assert_eq!(fs::read(&theirs).unwrap(), b"another scrub's\n");
     }
