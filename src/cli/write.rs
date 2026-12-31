@@ -58,10 +58,16 @@ pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
         let age = now.modified().ok().and_then(|at| at.elapsed().ok());
         let mut rests = age.is_some_and(|age| age >= 2 * inplace::LONGEST);
         if !rests && size != Some(now.len()) {
-            (size, since) = (Some(now.len()), Instant::now());
+            size = Some(now.len());
             let cells = || first_count(&file, now.len(), Some(codec), ctx.format.delimiter, false);
-            rests = takes && !ctx.format.strict && matches!(cells(), Ok(None | Some(1)))
-                || !matches!(codec::ends_within_line(codec, &file, now.len()), Ok(None));
+            rests = takes && !ctx.format.strict && matches!(cells(), Ok(None | Some(1))) || {
+                let end = codec::ends_within_line(codec, &file, now.len());
+                crate::write::meanwhile("decoded");
+                // (a whole member counts only if nothing has come since: another block can have begun while a large one was looked at)
+                !matches!(end, Ok(None))
+                    && file.metadata().is_ok_and(|after| after.len() == now.len())
+            };
+            since = Instant::now(); // (from here on: the look at a large member takes longer than the second)
         }
         if rests || since.elapsed() >= inplace::LONGEST {
             return Ok(());
@@ -424,6 +430,39 @@ mod tests {
             let before = parts::listings();
             ready(&mut ctx).unwrap();
             assert_eq!(parts::listings() - before, listed, "{part}");
+        }
+    }
+
+    #[test]
+    fn an_append_waits_for_a_block_however_long_the_look_at_it_takes() {
+        // A look at a large block takes seconds, in which its program goes on: that is no pause of it. And a block that begins during such a look is one to wait for too.
+        let block = |rows: &str| codec::encode_member(Codec::Gzip, rows.as_bytes()).unwrap();
+        let (whole, next) = (block("a\t1\n"), block(&"k\tv\n".repeat(9)));
+        let pieces = |from: &[u8]| -> Vec<Vec<u8>> { from.chunks(from.len().div_ceil(3)).map(<[u8]>::to_vec).collect() };
+        // (what is there at the first look; what comes during each look from then on; how long the first one takes)
+        for (n, (there, mut comes, slow)) in [
+            (
+                [&whole[..], &pieces(&next)[0]].concat(),
+                pieces(&next)[1..].to_vec(),
+                std::time::Duration::from_millis(1100),
+            ),
+            (whole.clone(), pieces(&next), std::time::Duration::ZERO),
+        ].into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz.gz");
+            std::fs::write(&p, &there).unwrap();
+            let (file, mut slow) = (p.clone(), slow);
+            crate::write::another_program(move |at| {
+                if at == "decoded" && !comes.is_empty() {
+                    std::thread::sleep(std::mem::take(&mut slow));
+                    let mut file = File::options().append(true).open(&file).unwrap();
+                    std::io::Write::write_all(&mut file, &comes.remove(0)).unwrap();
+                }
+            });
+            let mut ctx = command(&["set", p.to_str().unwrap(), "b", "2"]);
+            ready(&mut ctx).unwrap();
+            crate::write::another_program(|_| ());
+            assert_eq!(std::fs::read(&p).unwrap(), [&whole[..], &next].concat(), "{n}");
         }
     }
 }
