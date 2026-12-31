@@ -147,6 +147,8 @@ impl Decoder {
         out: &mut Vec<u8>,
         room: usize,
     ) -> io::Result<Option<(usize, bool)>> {
+        #[cfg(test)]
+        tests::STEPS.with(|steps| steps.set(steps.get() + 1));
         // Whether `out` has grown by `room`.
         let full = {
             let start = out.len();
@@ -265,24 +267,6 @@ fn xz_error(e: liblzma::stream::Error) -> io::Error {
 /// The room a decoder is given at least for its output (it fills it in one step).
 const ROOM: usize = 64 * 1024;
 
-#[cfg(test)]
-enum Judged {
-    Complete(usize),
-    Short,
-    Bad,
-}
-
-/// Decode the member at the start of `data` into `out`, which is cleared first.
-#[cfg(test)]
-fn member_into(codec: Codec, data: &[u8], out: &mut Vec<u8>) -> Judged {
-    out.clear();
-    match Decoder::new(codec).unwrap().feed(data, out).unwrap() {
-        None => Judged::Bad,
-        Some((end, true)) => Judged::Complete(end),
-        Some((_, false)) => Judged::Short,
-    }
-}
-
 /// Decode a damaged member's bytes on their own (§16.6 rule 2). They are fed in large steps;
 /// when a step fails, they are decoded again with that step fed a byte at a time, so nothing
 /// decoded before the failing byte is lost with the call that fails (the runner's oracle feeds
@@ -328,50 +312,25 @@ pub fn decode_alone(codec: Codec, data: &[u8]) -> io::Result<Alone> {
     Ok(Alone::Short(out))
 }
 
-/// Feed `input` to a raw inflater and discard the output: Ok(Some(bytes consumed)) when the
-/// deflate stream ended within `input`, Ok(None) when it needs more, Err on a data error.
-fn inflate_to_end(
-    z: &mut flate2::Decompress,
-    input: &[u8],
-    scratch: &mut [u8],
-) -> Result<Option<usize>, ()> {
-    let mut pos = 0;
-    loop {
-        let (in0, out0) = (z.total_in(), z.total_out());
-        let status = z
-            .decompress(&input[pos..], scratch, flate2::FlushDecompress::None)
-            .map_err(|_| ())?;
-        pos += (z.total_in() - in0) as usize;
-        if status == flate2::Status::StreamEnd {
-            return Ok(Some(pos));
-        }
-        let produced = (z.total_out() - out0) as usize;
-        if (pos >= input.len() && produced < scratch.len())
-            || (z.total_in() == in0 && produced == 0)
-        {
-            return Ok(None);
-        }
-    }
-}
-
 /// How many bytes of a damaged gzip member's region belong to it (§16.6 rule 2): zero bytes
 /// ending the region are padding, except those its compressed data needs to reach its end
 /// and those that complete an 8-byte trailer it has begun. Mirrors `_gzip_unpad` in the runner.
-pub fn gzip_keep(region: &[u8]) -> usize {
+pub fn gzip_keep(region: &[u8]) -> io::Result<usize> {
     let stripped = region.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
     let zeros = region.len() - stripped;
     if zeros == 0 {
-        return region.len();
+        return Ok(region.len());
     }
     let start = match gzip_header_len(region) {
         Some(start) if start <= stripped => start,
-        _ => return stripped,
+        _ => return Ok(stripped),
     };
-    let mut z = flate2::Decompress::new(false);
-    let mut scratch = vec![0u8; 1 << 16];
-    match inflate_to_end(&mut z, &region[start..stripped], &mut scratch) {
-        Err(()) => stripped,
-        Ok(Some(used)) => {
+    // (the compressed data alone, which ends before the trailer)
+    let mut data = Decoder::Gzip(flate2::Decompress::new(false));
+    let mut out = Vec::new();
+    Ok(match data.feed(&region[start..stripped], &mut out)? {
+        None => stripped,
+        Some((used, true)) => {
             let begun = stripped - start - used; // trailer bytes before the zeros
             if begun > 0 && begun < 8 {
                 stripped + (8 - begun).min(zeros)
@@ -379,24 +338,17 @@ pub fn gzip_keep(region: &[u8]) -> usize {
                 stripped
             }
         }
-        Ok(None) => {
+        Some((_, false)) => {
             // Fed only zeros, deflate data in a Huffman block ends within a few hundred bytes, fails or never
             // ends; in a stored block it ends only if the block is final, after the rest of its NLEN (both
             // bytes zero only when LEN is 65535) and its data: at most 2 + 65535 zeros.
-            let zeros = zeros.min(2 + 65535);
-            let pad = vec![0u8; 1 << 16];
-            let mut fed = 0;
-            while fed < zeros {
-                let n = (zeros - fed).min(pad.len());
-                match inflate_to_end(&mut z, &pad[..n], &mut scratch) {
-                    Err(()) => return stripped,
-                    Ok(Some(used)) => return stripped + fed + used,
-                    Ok(None) => fed += n,
-                }
+            out.clear();
+            match data.feed(&vec![0; zeros.min(2 + 65535)], &mut out)? {
+                Some((used, true)) => stripped + used,
+                _ => stripped,
             }
-            stripped
         }
-    }
+    })
 }
 
 /// Where a compressed part's bytes are read from: at an offset, so that a member can be read
@@ -500,7 +452,7 @@ pub(crate) fn read_items<S: Source + ?Sized>(
             }
         }
         if codec == Codec::Gzip {
-            region.truncate(gzip_keep(&region));
+            region.truncate(gzip_keep(&region)?);
         }
         let offset = pos as usize;
         let item = match decode_alone(codec, &region)? {
@@ -526,6 +478,51 @@ pub(crate) fn read_items<S: Source + ?Sized>(
             None => return Ok(at),
         }
     }
+}
+
+/// Where the last whole member of the compressed file `src` ends, but for damage in front of it: where the member begins that a program is writing just now
+/// (one that a killed one left looks the same), or where `src` ends. And whether the text of the whole members ends within a line.
+#[cfg(feature = "cli")]
+pub(crate) fn whole_members<S: Source + ?Sized>(codec: Codec, src: &S) -> io::Result<(u64, bool)> {
+    let (mut begun, mut within) = (None, false);
+    let end = read_items(codec, src, &mut |item| {
+        match item {
+            Item::Data(text) => {
+                begun = None;
+                within = text.last().map_or(within, |&b| b != b'\n');
+            }
+            Item::CutShort { offset, .. } => _ = begun.get_or_insert(offset as u64),
+            Item::Corrupt { .. } | Item::Break => {}
+        }
+        true
+    })?;
+    Ok((begun.unwrap_or(end), within))
+}
+
+/// Whether what stands behind the first `end` bytes of the compressed file `src` begins with a line end, so that the text up to there ends a line: a member of a
+/// program that writes the line end first (`printf "\njob" | gzip -c >>`) does.
+#[cfg(feature = "cli")]
+pub(crate) fn begins_a_line<S: Source + ?Sized>(
+    codec: Codec,
+    src: &S,
+    end: u64,
+) -> io::Result<bool> {
+    struct Behind<'s, S: ?Sized>(&'s S, u64);
+    impl<S: Source + ?Sized> Source for Behind<'_, S> {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+            self.0.read_at(buf, self.1 + offset)
+        }
+    }
+    let mut first = None;
+    read_items(codec, &Behind(src, end), &mut |item| {
+        first = match &item {
+            Item::Data(text) => text.first().copied(),
+            Item::CutShort { out, .. } => out.first().copied(),
+            Item::Corrupt { .. } | Item::Break => return false,
+        };
+        first.is_none() // (an empty member says nothing)
+    })?;
+    Ok(first == Some(b'\n'))
 }
 
 /// The first position from `pos` that holds no zero byte.
@@ -843,21 +840,37 @@ fn workers(members: &[&[u8]]) -> usize {
     if most < 2 {
         return 1; // a `set`, most often
     }
-    // SAFETY: an all-zero rlimit is valid, and getrlimit only writes to it.
-    let limited = unsafe {
-        let mut limit: libc::rlimit = std::mem::zeroed();
-        libc::getrlimit(libc::RLIMIT_AS, &mut limit) == 0 && limit.rlim_cur != libc::RLIM_INFINITY
-    };
-    if limited {
+    if limited() {
         return 1;
     }
     std::thread::available_parallelism().map_or(1, |cores| most.min(cores.get()))
+}
+
+/// Whether the address space of this process is limited, so that it has no room for another thread ([`workers`]).
+pub(crate) fn limited() -> bool {
+    // SAFETY: an all-zero rlimit is valid, and getrlimit only writes to it.
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        libc::getrlimit(libc::RLIMIT_AS, &mut limit) == 0 && limit.rlim_cur != libc::RLIM_INFINITY
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    thread_local! {
+        /// How often a decoder in this thread was fed.
+        pub(super) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// How often `act` feeds a decoder: what a time says only on a machine that is not busy.
+    fn steps(act: impl FnOnce()) -> usize {
+        let before = STEPS.get();
+        act();
+        STEPS.get() - before
+    }
 
     /// [`super::decode_alone`], with memory for it.
     fn decode_alone(codec: Codec, data: &[u8]) -> Alone {
@@ -883,10 +896,10 @@ mod tests {
     /// Decode the member at the start of `data` (§16.6 rule 1).
     fn member(codec: Codec, data: &[u8]) -> Member {
         let mut out = Vec::new();
-        match member_into(codec, data, &mut out) {
-            Judged::Bad => Member::Bad,
-            Judged::Complete(end) => Member::Complete { out, end },
-            Judged::Short => Member::Short,
+        match Decoder::new(codec).unwrap().feed(data, &mut out).unwrap() {
+            None => Member::Bad,
+            Some((end, true)) => Member::Complete { out, end },
+            Some((_, false)) => Member::Short,
         }
     }
 
@@ -1253,8 +1266,8 @@ mod tests {
         // The header's own zero bytes run into the padding: its end lies past the last non-zero byte.
         let mut region = b"\x1f\x8b\x08".to_vec();
         region.extend([0u8; 40]);
-        assert_eq!(gzip_keep(&region), 3);
-        assert_eq!(gzip_keep(b"\x1f\x8b\x08\x00\x01"), 5); // no trailing zeros: all of it
+        assert_eq!(gzip_keep(&region).unwrap(), 3);
+        assert_eq!(gzip_keep(b"\x1f\x8b\x08\x00\x01").unwrap(), 5); // no trailing zeros: all of it
     }
 
     #[test]
@@ -1267,7 +1280,7 @@ mod tests {
         );
         let mut region = full[..cut].to_vec();
         region.extend([0u8; 10]);
-        assert_eq!(gzip_keep(&region), cut + 5);
+        assert_eq!(gzip_keep(&region).unwrap(), cut + 5);
     }
 
     #[test]
@@ -1477,15 +1490,12 @@ mod tests {
         // FNAME set, then 200 KB without its terminating zero: the header never completes.
         let mut data = b"\x1f\x8b\x08\x08\0\0\0\0\0\xff".to_vec();
         data.extend(std::iter::repeat_n(b'a', 200_000));
-        let started = std::time::Instant::now();
-        assert_eq!(member(Codec::Gzip, &data), Member::Short);
-        assert_eq!(decode_alone(Codec::Gzip, &data), Alone::Short(Vec::new()));
+        let steps = steps(|| {
+            assert_eq!(member(Codec::Gzip, &data), Member::Short);
+            assert_eq!(decode_alone(Codec::Gzip, &data), Alone::Short(Vec::new()));
+        });
+        assert_eq!(steps, 1 + data.len().div_ceil(1 << 16));
         assert_eq!(gzip_header_len(&data), None);
-        assert!(
-            started.elapsed().as_millis() < 500,
-            "took {:?}",
-            started.elapsed()
-        );
     }
 
     #[test]
@@ -1496,19 +1506,14 @@ mod tests {
                 .collect();
             let full = fixture(codec, &data);
             let cut = &full[..full.len() * 9 / 10];
-            let started = std::time::Instant::now();
-            let Alone::Short(out) = decode_alone(codec, cut) else {
-                panic!("{codec:?}: not short")
-            };
-            assert!(
-                data.starts_with(&out) && out.len() > data.len() / 2,
-                "{codec:?}"
-            );
-            assert!(
-                started.elapsed().as_secs() < 3,
-                "{codec:?}: took {:?}",
-                started.elapsed()
-            );
+            let steps = steps(|| {
+                let Alone::Short(out) = decode_alone(codec, cut) else {
+                    panic!("{codec:?}: not short")
+                };
+                let much = out.len() > data.len() / 2;
+                assert!(data.starts_with(&out) && much, "{codec:?}");
+            });
+            assert_eq!(steps, cut.len().div_ceil(1 << 16), "{codec:?}");
         }
     }
 

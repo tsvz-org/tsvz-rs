@@ -1724,7 +1724,7 @@ fn a_rewrite_whose_write_fails_leaves_the_file_as_it_was() {
     for (begun, bad, errno, damaged) in [
         (&twice[..], 1, libc::ENOSPC, true),
         (&twice, 1, libc::EIO, false),
-        (&twice, 9, libc::EIO, true),
+        (&twice, 8, libc::EIO, true),
         (small, 1, libc::EIO, true),
     ] {
         let vars = [("SHIM_BAD", bad), ("SHIM_ERRNO", errno), ("SHIM_MORE", 1)];
@@ -1828,11 +1828,18 @@ fn room_for_the_content_is_asked_a_second_time_on_btrfs_and_zfs_and_for_a_job_li
             "{args:?} {kind} {under} {var:?} {limit}: {}",
             text(&out.stderr)
         );
-        assert!(!what.contains("was not given"), "{what}");
+        assert!(!what.contains("can be out of"), "{what}");
         let left = fs::read_to_string(&file).unwrap();
         assert!(out.status.success() || left == files[0].1, "{what}");
-        // (a job that was not taken out is not handed out, and the message says why)
+        // (a job that was not taken out is not handed out, and the message says why, how much room it takes, and where the job is)
         let why = ["No space left on device", "Disk quota exceeded"];
+        let refused = why.iter().any(|why| what.contains(why));
+        assert_eq!(refused, what.contains(" kB of free room"), "{what}");
+        let kept = " was not given, and is in the file)";
+        assert!(
+            !refused || !args[0].starts_with("pop") || what.contains(kept),
+            "{what}"
+        );
         assert!(
             out.status.success()
                 || limit < libc::RLIM_INFINITY
@@ -2023,7 +2030,7 @@ fn without_room_nothing_is_written_over_where_the_old_bytes_may_not_go_back() {
         }
         let out = run.output().unwrap();
         let what = format!("{args:?} {kind} {under} {full} {sh}: {}", text(&out.stderr));
-        assert!(!what.contains("was not given"), "{what}");
+        assert!(!what.contains("can be out of"), "{what}");
         let same = fs::read_to_string(&file).unwrap() == *begun;
         assert_eq!(out.status.code(), Some(i32::from(same)), "{what}");
         !same
@@ -3153,6 +3160,318 @@ fn signals_stop_the_handler_cleanly() {
             "signal {signal}"
         );
     }
+}
+
+/// Ctrl-C while a `popitem` takes its job out of a list, at one of its syncs: that job is out of the list, and only the message says which it was. Not where it is
+/// put back, nor where the program does not end by it: one that ignores the signal, or was begun with it held back.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_pop_that_is_interrupted_names_its_job_where_that_is_out_of_the_list() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let tools = tempfile::tempdir().unwrap();
+    let jobs: String = (0..1500).map(|i| format!("job{i}\n")).collect();
+    let run = |args: &[&str], at: usize, fails: bool, ignored: bool, held: bool| {
+        // (the list's own syncs: on btrfs, ZFS and a share a trial for room, in a file beside it, is synced first, and a failure of that is passed over)
+        let source = format!(
+            "#include <errno.h>\n#include <signal.h>\n#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\nint fsync(int fd) {{ static int n; char of[32], name[4096]; snprintf(of, sizeof of, \"/proc/self/fd/%d\", fd); ssize_t len = readlink(of, name, sizeof name - 1); name[len < 0 ? 0 : len] = 0; if (strstr(name, \".tsvz-room-\") || ++n != {at}) return 0; kill(getpid(), SIGINT); errno = EIO; return {}; }}\n",
+            -i32::from(fails)
+        );
+        let so = shim(tools.path(), &source);
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("jobs.tsv");
+        fs::write(&list, &jobs).unwrap();
+        let mut pop = tsvz();
+        pop.current_dir(dir.path())
+            .args(args)
+            .env("LD_PRELOAD", &so);
+        if ignored {
+            // SAFETY: signal may be called between fork and exec.
+            unsafe {
+                pop.pre_exec(|| {
+                    libc::signal(libc::SIGINT, libc::SIG_IGN);
+                    Ok(())
+                })
+            };
+        }
+        if held {
+            // SAFETY: these calls may be made between fork and exec.
+            unsafe {
+                pop.pre_exec(|| {
+                    let mut set: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut set);
+                    libc::sigaddset(&mut set, libc::SIGINT);
+                    libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                    Ok(())
+                })
+            };
+        }
+        let out = pop.output().unwrap();
+        let there = fs::read_to_string(&list).unwrap().contains("job0\n");
+        (out.status, text(&out.stdout), text(&out.stderr), there)
+    };
+    let first = &["popitem", "jobs.tsv", "first"][..];
+    let said = "tsvz: jobs.tsv: interrupted (job0 was not given, but can be out of the file)\n";
+    for at in 1..4 {
+        let (status, out, err, there) = run(first, at, false, false, false);
+        assert_eq!(status.signal(), Some(libc::SIGINT), "{at}: {err}");
+        assert_eq!((&*out, &*err, there), ("", said, false), "{at}");
+        let (status, out, err, there) = run(first, at, false, true, false);
+        assert_eq!((status.code(), &*out), (Some(0), "job0\n"), "{at}: {err}");
+        assert_eq!((&*err, there), ("", false), "{at}");
+        let (status, out, err, there) = run(first, at, false, false, true);
+        assert_eq!((status.code(), &*out), (Some(0), "job0\n"), "{at}: {err}");
+        assert_eq!((&*err, there), ("", false), "{at}");
+    }
+    let (status, out, err, there) = run(first, 1, true, false, false);
+    assert_eq!(status.signal(), Some(libc::SIGINT), "{err}");
+    assert_eq!((&*out, &*err, there), ("", "", true));
+    let (_, out, err, there) = run(&["delete", "jobs.tsv", "job0"], 1, false, false, false);
+    assert_eq!((&*out, &*err, there), ("", "", false));
+}
+
+/// Nor does the first process of a container say so: the kernel drops a signal that it does not handle, and the job is given.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_pop_that_is_process_1_says_nothing_of_its_job_as_a_ctrl_c_does_not_end_it() {
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(
+        tools.path(),
+        "#include <signal.h>\n#include <unistd.h>\nint fsync(int fd) { static int n; if (++n == 1) kill(getpid(), SIGINT); return 0; }\n",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("jobs.tsv"), "job0\njob1\n").unwrap();
+    // (in a user namespace of its own, where a user who is not root can have a PID namespace too)
+    let as_first = |args: &[&str]| {
+        let mut first = Command::new("unshare");
+        first.args(["-U", "-r", "-p", "-f"]).args(args);
+        first
+            .current_dir(dir.path())
+            .env("LD_PRELOAD", &so)
+            .output()
+    };
+    if !as_first(&["true"]).is_ok_and(|done| done.status.success()) {
+        eprintln!("skipped: no user and PID namespaces here");
+        return;
+    }
+    let out = as_first(&[env!("CARGO_BIN_EXE_tsvz"), "popitem", "jobs.tsv", "first"]).unwrap();
+    let got = (out.status.code(), text(&out.stdout), text(&out.stderr));
+    assert_eq!(got, (Some(0), "job0\n".to_string(), String::new()));
+}
+
+/// An NFSv3 mount whose lock service does not run refuses each lock: the write fails, and says what ends that.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_write_whose_lock_is_refused_says_what_ends_that() {
+    let tools = tempfile::tempdir().unwrap();
+    let refuses = |name: &str| {
+        format!(
+            "int {name}(int fd, int cmd, ...) {{ va_list more; va_start(more, cmd); void *arg = va_arg(more, void *); va_end(more);\n\tif (cmd == 37 || cmd == 38 || cmd == F_SETLK || cmd == F_SETLKW) {{ errno = ENOLCK; return -1; }}\n\tint (*real)(int, int, ...) = dlsym(RTLD_NEXT, \"{name}\"); return real(fd, cmd, arg); }}\n"
+        )
+    };
+    let head = "#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <stdarg.h>\n";
+    let so = shim(
+        tools.path(),
+        &(head.to_string() + &refuses("fcntl") + &refuses("fcntl64")),
+    );
+    for (name, begun, args) in [
+        ("s.tsvz", "a\t1\na\t2\n", &["set", "s.tsvz", "b", "1"][..]),
+        ("s.tsvz", "a\t1\na\t2\n", &["scrub", "s.tsvz"]),
+        ("s.tsvz", "a\t1\na\t2\n", &["pop", "s.tsvz", "a"]),
+        ("jobs.tsv", "job1\njob2\n", &["popitem", "jobs.tsv"]),
+        ("jobs.tsv", "job1\njob2\n", &["delete", "jobs.tsv", "job1"]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(name), begun).unwrap();
+        let mut run = tsvz();
+        run.current_dir(dir.path()).args(args);
+        let out = run.env("LD_PRELOAD", &so).output().unwrap();
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        for part in [
+            "No locks available",
+            "`systemctl start rpc-statd`",
+            "`nolock`",
+        ] {
+            assert!(err.contains(part), "{args:?}: {err}");
+        }
+        let kept = err.contains("(job2 was not given, and is in the file)");
+        assert_eq!(kept, args[0] == "popitem", "{args:?}: {err}");
+        assert_eq!(err.lines().count(), 1, "{args:?}: {err}");
+        let left = fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(left, begun, "{args:?}");
+    }
+}
+
+#[test]
+fn a_write_that_waits_long_for_a_lock_says_so_once_and_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "a\t1\n");
+    let file = fs::File::options().read(true).write(true).open(&s).unwrap();
+    let held = tsvz::lock::lock(&file).unwrap();
+    let mut set = tsvz();
+    set.arg("set").arg(&s).args(["b", "2"]);
+    let (told, begun) = (dir.path().join("told"), Instant::now());
+    let heard = || fs::read_to_string(&told).unwrap();
+    let to = fs::File::create(&told).unwrap();
+    let mut waits = set.stderr(to).spawn().unwrap();
+    while !heard().ends_with('\n') && begun.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(begun.elapsed() >= Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(500)); // (it says so once)
+    assert_eq!(fs::read_to_string(&s).unwrap(), "a\t1\n");
+    drop(held);
+    let done = waits.wait().unwrap();
+    let err = heard();
+    assert!(done.success(), "{err}");
+    let said = format!(
+        "tsvz: {}: waiting for its lock for 5 s now, and still waiting: ",
+        s.display()
+    );
+    assert!(err.starts_with(&said) && err.lines().count() == 1, "{err}");
+    assert_eq!(fs::read_to_string(&s).unwrap(), "a\t1\nb\t2\n");
+}
+
+/// A pipe that nobody reads, filled, so that a write to it does not end (`2>&1 | less`): its read end, which has to stay open that long, and the
+/// write end.
+fn full_pipe() -> (fs::File, fs::File) {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let mut fds = [0; 2];
+    // SAFETY: pipe writes the two descriptors, each of which a `File` takes over.
+    let (unread, to) = unsafe {
+        assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+        (fs::File::from_raw_fd(fds[0]), fs::File::from_raw_fd(fds[1]))
+    };
+    // SAFETY: these calls only use the descriptors.
+    let flags = |fd, flag, value: libc::c_int| unsafe { libc::fcntl(fd, flag, value) };
+    flags(unread.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+    flags(to.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+    flags(to.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+    let page = [b'x'; 4096];
+    while (&to).write(&page).is_ok() {}
+    while (&to).write(&page[..1]).is_ok() {}
+    flags(to.as_raw_fd(), libc::F_SETFL, 0);
+    (unread, to)
+}
+
+/// Whether `child` ends within `time`; it is killed else.
+fn ends_within(child: &mut Child, time: Duration) -> bool {
+    let deadline = Instant::now() + time;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// What a command says of a long wait, on a standard error that nobody reads, does not keep the lock that it then has.
+#[test]
+fn a_command_that_waited_and_cannot_say_so_still_lets_the_lock_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "a\t1\n");
+    let file = fs::File::options().read(true).write(true).open(&s).unwrap();
+    let held = tsvz::lock::lock(&file).unwrap();
+    let (_unread, to) = full_pipe();
+    let mut waits = tsvz()
+        .arg("set")
+        .arg(&s)
+        .args(["b", "2"])
+        .stderr(to)
+        .spawn()
+        .unwrap();
+    // (past the 5 s after which it says so)
+    std::thread::sleep(Duration::from_secs(7));
+    // The thread that says it takes no signal: a Ctrl-C during the rewrite that comes later would end the program through it.
+    #[cfg(target_os = "linux")]
+    {
+        let main = waits.id();
+        let others = fs::read_dir(format!("/proc/{main}/task"))
+            .unwrap()
+            .map(|task| task.unwrap().path())
+            .filter(|task| !task.ends_with(main.to_string()))
+            .map(|task| fs::read_to_string(task.join("status")).unwrap())
+            .collect::<Vec<_>>();
+        assert!(!others.is_empty());
+        for status in others {
+            let held = status.lines().find_map(|l| l.strip_prefix("SigBlk:"));
+            let held = u64::from_str_radix(held.unwrap().trim(), 16).unwrap();
+            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                assert!(held & (1 << (signal - 1)) != 0, "{signal}: {status}");
+            }
+        }
+    }
+    drop(held);
+    assert!(ends_within(&mut waits, Duration::from_secs(60)));
+    assert_eq!(fs::read_to_string(&s).unwrap(), "a\t1\nb\t2\n");
+}
+
+/// Nor does it end a command whose standard error's reader has gone (`2>&1 | head`, an `ssh` that was cut off): the row is written.
+#[test]
+fn a_command_that_waited_and_has_nobody_to_say_so_to_still_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path(), "a\t1\n");
+    let file = fs::File::options().read(true).write(true).open(&s).unwrap();
+    let held = tsvz::lock::lock(&file).unwrap();
+    let (unread, to) = full_pipe();
+    drop(unread);
+    let mut waits = tsvz()
+        .arg("set")
+        .arg(&s)
+        .args(["b", "2"])
+        .stderr(to)
+        .spawn()
+        .unwrap();
+    // (past the 5 s after which it says so)
+    std::thread::sleep(Duration::from_secs(7));
+    drop(held);
+    let done = waits.wait().unwrap();
+    assert!(done.success(), "{done}");
+    assert_eq!(fs::read_to_string(&s).unwrap(), "a\t1\nb\t2\n");
+}
+
+/// What a `popitem` that a signal ends says of its job, on a standard error that nobody reads, keeps no lock: other workers go on.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn an_interrupted_pop_that_cannot_say_its_job_keeps_no_lock() {
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(
+        tools.path(),
+        "#include <signal.h>\n#include <unistd.h>\nint fsync(int fd) { static int n; if (++n == 1) kill(getpid(), SIGINT); return 0; }\n",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("jobs.tsv");
+    fs::write(&list, "job0\njob1\njob2\n").unwrap();
+    let (_unread, to) = full_pipe();
+    let pop = |args: &[&str]| {
+        let mut pop = tsvz();
+        pop.current_dir(dir.path()).args(args);
+        pop
+    };
+    let mut first = pop(&["popitem", "jobs.tsv", "first"])
+        .env("LD_PRELOAD", &so)
+        .stdout(Stdio::null())
+        .stderr(to)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while fs::read_to_string(&list).unwrap().contains("job0\n") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(500)); // (it is at its message now)
+    let mut second = pop(&["popitem", "jobs.tsv"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let went = ends_within(&mut second, Duration::from_secs(10));
+    first.kill().unwrap();
+    first.wait().unwrap();
+    assert!(went);
+    assert_eq!(fs::read_to_string(&list).unwrap(), "job1\n");
 }
 
 #[test]

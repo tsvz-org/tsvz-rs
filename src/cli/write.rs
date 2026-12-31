@@ -185,21 +185,37 @@ fn settle(
         }
         let options = ctx.options(Scope::All);
         let mut touched = false;
-        let taken = maint::take_out(&ctx.store, &options, &mut touched, &mut || {
-            store.refresh()?;
+        store.let_go(); // (the list's last line is asked for by whether anything has the file open, which this store would)
+        // Asked again as far as the rewrite goes, which takes the row out: a later one stays, and is not to be given.
+        let mut keys = |end| {
+            store.refresh_upto(end)?;
             done = plan(&store);
             Ok(to_take_out(&done))
-        });
+        };
         // Nothing else says which row that is. (Only an error of the write itself leaves it open whether the row is in the file.)
+        let not_given = |key: &str, now| {
+            let row = ops::response_row(key, &[]);
+            format!("{row} was not given, {now} the file")
+        };
+        let ends = |key: &str| {
+            let row = not_given(key, "but can be out of");
+            diag!("tsvz: {}: interrupted ({row})", ctx.store.display());
+        };
+        let taken = maint::take_out(&ctx.store, &options, &mut touched, &mut keys, &ends);
         let taken = taken.map_err(|e| match (e, to_take_out(&done).first()) {
-            (Error::Io { path, source }, Some(key)) if touched => {
-                let row = ops::response_row(key, &[]);
-                let why = format!("{source} ({row} was not given, but can be out of the file)");
+            (Error::Io { path, source }, Some(key)) => {
+                let now = if touched {
+                    "but can be out of"
+                } else {
+                    "and is in"
+                };
+                let why = format!("{source} ({})", not_given(key, now));
                 Error::io(&path, std::io::Error::new(source.kind(), why))
             }
             (e, _) => e,
         })?;
-        if taken == Some(maint::LooseDelete::Rewrote) {
+        // (as far as the file is whole, there can be no row to take)
+        if taken == Some(maint::LooseDelete::Rewrote) || matches!(done, Plan::Exit(_)) {
             return Ok((done, store));
         }
         store.reload()?; // another program was first

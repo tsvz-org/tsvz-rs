@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::name::{self, Format};
-use crate::{Error, Options, Record, Scope, Store, WarnFn, Warning, ops};
+use crate::{Error, Options, Record, Scope, Store, WarnFn, Warning, lock, ops};
 use args::{Args, OutputFormat, Parsed};
 
 pub const USAGE: &str = "\
@@ -82,13 +82,14 @@ struct NoSigpipe;
 
 impl NoSigpipe {
     fn new() -> NoSigpipe {
-        // SAFETY: the command line runs one thread; this only changes SIGPIPE's action.
+        // SAFETY: this only changes SIGPIPE's action.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
         NoSigpipe
     }
 
     /// From now until the process ends: for a command that deletes a row and then holds its only
-    /// copy. No row, warning or message that it writes to a closed pipe may end it.
+    /// copy, and for one whose write has waited long for a lock, which says so. No row, warning or
+    /// message that it writes to a closed pipe may end it.
     fn for_good() {
         std::mem::forget(NoSigpipe::new());
     }
@@ -187,6 +188,19 @@ impl Ctx {
                 });
             }
         }
+        let (told, part) = (warn.clone(), store.clone());
+        let waits = move || {
+            NoSigpipe::for_good(); // (else this would end the write that waits, where standard error's reader has gone)
+            let seconds = lock::LONG_WAIT.as_secs();
+            told(&Warning {
+                part: part.clone(),
+                offset: None,
+                message: format!(
+                    "waiting for its lock for {seconds} s now, and still waiting: another program holds it, or on NFS the server's lock service does not answer"
+                ),
+            });
+        };
+        let _ = lock::WAITS.set(Box::new(waits));
         // SAFETY: isatty only inspects file descriptor 1.
         let terminal = unsafe { libc::isatty(1) } == 1;
         let table = match args.format {

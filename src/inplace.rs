@@ -84,6 +84,15 @@ impl Form {
         }
     }
 
+    /// How much of `text`, up to where a part ends, is whole: of a store's plain part all but a last line whose end is still to come, which is no row yet
+    /// (§4.3); else all.
+    pub(crate) fn whole(self, text: &[u8]) -> usize {
+        match self.strict && self.codec.is_none() {
+            true => memchr::memrchr(b'\n', text).map_or(0, |i| i + 1),
+            false => text.len(),
+        }
+    }
+
     fn rules(self) -> &'static [&'static str] {
         &RULES[..if self.strict { RULES.len() } else { 1 }]
     }
@@ -195,11 +204,12 @@ impl Rules {
 
 /// What a part is to hold.
 pub(crate) struct New {
-    form: Form,
-    /// As the part holds it: the new content, and behind it what others have appended to the old one.
+    pub form: Form,
+    /// As the part holds it: the new content, and behind it what others have appended to the old one, also a line whose end is still to come.
     pub bytes: Vec<u8>,
-    /// A `pop` or `delete` takes lines out of a file of one column, a job list: on a share it asks for room twice ([`room`]).
-    pub job_list: bool,
+    /// A `pop` or `delete` takes lines out of a file of one column, a job list: on a share it asks for room twice ([`room`]), and what stands behind
+    /// the end that it was read to ([`crate::maint::list_end`]) stays there, whole or not.
+    pub list: bool,
     /// Of a compressed loose file: its first member, the lines up to the one that sets the column count. It goes over the
     /// old content before the rest and is not in the first copy, where line 1 would be a row to a program that is given
     /// it as the header.
@@ -222,14 +232,14 @@ impl New {
             rules: Vec::new(),
             change: false,
             first: Vec::new(),
-            job_list: false,
+            list: false,
         };
         if let Some(codec) = form.codec {
             let content = std::mem::take(&mut new.bytes);
             let mut head = form.count_line(&content).0;
             new.bytes = codec::encode_members(codec, &content[..head], usize::MAX)?;
-            if new.bytes.len() > PAGE {
-                (head, new.bytes) = (0, Vec::new()); // (a kill could cut it in two)
+            if new.bytes.len() > PAGE || !content[..head].ends_with(b"\n") {
+                (head, new.bytes) = (0, Vec::new()); // (a kill could cut it in two; a line without an end counts only where what stands behind it can be read)
             }
             new.head = new.bytes.len();
             let rest = codec::encode_members(codec, &content[head..], size)?;
@@ -462,10 +472,10 @@ pub(crate) fn over(
         if let Err(e) = &cuts {
             *touched = !now.back(file, form);
             // (past a limit on the file's size the disk can have room)
-            let limited = e.raw_os_error() == Some(libc::EFBIG);
+            let limited = e.kind() == io::ErrorKind::FileTooLarge;
             let fits = || {
                 parts::overwrites(file)
-                    || limited && room(file, path, 0, &[&new.bytes], &[], false).is_ok()
+                    || limited && room(file, path, 0, &[&new.bytes], &[]).is_ok()
             };
             // (what stands there has the rows that came since the read, as the new content has)
             if !whole && alone && !*touched && no_room(e) && fits() {
@@ -483,7 +493,27 @@ pub(crate) fn over(
         *touched = true;
         meanwhile("written");
         let (stop, beside) = (new.bytes.len(), beside.or(new.bytes.len() > known));
+        // A line whose end is still to come would read as a row until the file is cut behind it: a comment stands in its place so long.
+        let whole = form.whole(&new.bytes);
+        let half = new.bytes.split_off(whole);
+        let marks = half.len().min(2);
+        let mut hidden = [&b"##"[..marks], &half[marks..]].concat();
+        if marks > 0 {
+            // (what is left of the file is empty lines where it is no longer than that)
+            if now.end > stop as u64 + 2 {
+                hidden.extend_from_slice(form.tail(&half));
+            }
+            write_at(file, &hidden, whole as u64)?;
+            synced(file)?; // (else a power cut can leave the cut without it, and old rows in its place)
+        }
         cut(file, form, stop as u64, now.end, beside)?;
+        // (behind what is left where nothing was cut)
+        for at in [whole as u64, whole as u64 + now.end - stop as u64] {
+            if marks > 0 && bytes_at(file, at, half.len())? == hidden[..half.len()] {
+                write_at(file, &half[..marks], at)?;
+                break;
+            }
+        }
         synced(file)?;
     }
     Ok(())
@@ -544,27 +574,26 @@ fn twice(
     };
     let line = memchr::memrchr(b'\n', &old).map_or(0, |i| i + 1) as u64; // (where the last one begins)
     drop(old);
+    // (a store's line whose end is still to come would be a row in the copy: it goes in with its end, where that has come)
+    let half = new.bytes.split_off(form.whole(&new.bytes));
     let mut first = First::of(new, at, now.end, open)?;
+    new.bytes.extend_from_slice(&half);
     // All that `First::place` is to put behind the old content, and the end of its last line, before a byte of the file changes: the copy, in front
     // of it what the new content is longer, and what stays empty.
     let before = (form.start(now.end + 1, new.bytes.len() as u64) - now.end) as usize;
     let longer = new.bytes.get(now.end as usize..).unwrap_or_default();
     let longer = &longer[..longer.len().min(before)];
     let blank = vec![form.blank(); before - longer.len() + SLACK];
-    room(
-        file,
-        path,
-        now.end,
-        &[&first.bytes, longer, &blank],
-        &new.bytes[now.at as usize..],
-        new.job_list,
-    )?;
+    // What goes over the old content can take new room too: a job list on a share asks for that as well.
+    let twice = parts::asks_twice(file) || new.list && parts::served(file);
+    let again = if twice { &new.bytes[at..] } else { &[] };
+    room(file, path, now.end, &[&first.bytes, longer, &blank], again)?;
     meanwhile("tried");
     if open && form.codec.is_none() {
         // The last line has no end. It gets one, and that is synced, before the copy is there: where a power cut takes this page
         // and not one of the copy's, zero bytes would stand on that line.
         if form.strict {
-            // (in a store it was never committed: it goes)
+            // (in a store it is no row, and would be one with an end: it goes in again behind the new content)
             write_at(file, &vec![b'\n'; (now.end - line) as usize], line)?;
         } else {
             let mut came = Vec::new();
@@ -583,6 +612,7 @@ fn twice(
     now.end += came.len() as u64;
     now.stays = now.end;
     new.bytes.extend_from_slice(&came);
+    came.splice(..0, half);
     let whole = |came: &[u8]| match form.codec {
         Some(_) => came.len(),
         None => memchr::memrchr(b'\n', came).map_or(0, |i| i + 1),
@@ -596,14 +626,15 @@ fn twice(
     put?;
     let stop = new.bytes.len() as u64;
     let start = form.start(now.stays, stop);
-    if !came.is_empty() {
-        // Those that came just before the place are in the copy too, where that has the room. (Else their keys can read as before until the new content
-        // is there.)
-        late.append(&mut came);
-        first.add(&late[..whole(&late)]);
-        if start + first.bytes.len() as u64 > now.end {
-            first.bytes.truncate(copied);
-        }
+    // Those that came just before the place are in the copy too, where that has the room. (Else their keys can read as before until the new content
+    // is there.)
+    late.append(&mut came);
+    first.add(&late[..whole(&late)]);
+    if let (true, Some(codec)) = (new.list, form.codec) {
+        first.add(&codec::encode_member(codec, b"\n")?); // (a last line without an end is none where zero bytes stand behind it)
+    }
+    if start + first.bytes.len() as u64 > now.end {
+        first.bytes.truncate(copied);
     }
     let copy = first.bytes;
     debug_assert!(start + copy.len() as u64 <= now.end);
@@ -629,14 +660,20 @@ fn twice(
         .collect();
     drop(copy);
     now.keep(file)?;
+    // (the beginning of a line that came by now has an end since the place stands behind it: a comment stands there until the file is cut)
+    let half = new.bytes.len() - form.whole(&new.bytes);
+    if half > 0 {
+        write_at(file, &vec![b'#'; half], now.stays - half as u64)?;
+    }
+    let text = &new.bytes[..form.whole(&new.bytes)];
     if new.head > 0 && stop > PAGE as u64 {
         if same < new.head {
             write_at(file, &new.bytes[..new.head], 0)?;
             synced(file)?; // (first: a row can be in it)
         }
-        lay(file, form, &new.bytes, new.head)?;
+        lay(file, form, text, new.head)?;
     } else {
-        lay(file, form, &new.bytes, at)?;
+        lay(file, form, text, at)?;
     }
     synced(file)?;
     // A program that writes at places of its own (`cp` over the file) goes on where it was, at the old end. Where it has done so
@@ -656,8 +693,10 @@ fn twice(
     Ok(false)
 }
 
-/// Write `text` from `at` on over what `file` holds there: what hides it first, then the text over that. The line that sets a
-/// loose file's column count is there from the first page on.
+/// Write `text` from `at` on over what `file` holds there: what hides it first, up to the page in which the text ends, then that page, then the text in front
+/// of it. That page takes the place of the old one at once: so the last line of what others have appended, which has no end yet and is in no copy, is there at
+/// any time (it is a whole job where a program writes the line end in front, `printf "\njob" >> list`), but for one at the end or the start of a page, which a
+/// kill can lose. The line that sets a loose file's column count is there from the first page on.
 fn lay(file: &File, form: Form, text: &[u8], at: usize) -> io::Result<()> {
     let tail = form.tail(text);
     let end = text.len() + tail.len();
@@ -677,13 +716,20 @@ fn lay(file: &File, form: Form, text: &[u8], at: usize) -> io::Result<()> {
         None => ([shown, b"#_rewriting_#", &[form.delimiter]].concat(), b'#'),
         Some(_) => (Vec::new(), 0),
     };
-    hides.resize(CHUNK.min(end - at), fills);
-    for from in (at..end).step_by(CHUNK) {
-        write_at(file, &hides[..CHUNK.min(end - from)], from as u64)?;
+    let last = ((text.len() - 1) / PAGE * PAGE).max(at);
+    // (all, where `tail` goes on into the next page)
+    let hidden = if end <= last / PAGE * PAGE + PAGE {
+        last
+    } else {
+        end
+    };
+    hides.resize(CHUNK.min(hidden - at), fills);
+    for from in (at..hidden).step_by(CHUNK) {
+        write_at(file, &hides[..CHUNK.min(hidden - from)], from as u64)?;
         hides.fill(fills);
     }
-    write_at(file, tail, text.len() as u64)?;
-    fill(file, at as u64, &text[at..])
+    fill(file, last as u64, &[&text[last..], tail].concat())?;
+    fill(file, at as u64, &text[at..last])
 }
 
 /// [`over`] without a copy, and without the cut: in one write from the front on, so that a kill leaves no piece of a row behind the old end, with blanks
@@ -720,6 +766,7 @@ fn at_once(file: &File, new: &mut New, now: &mut Ends) -> io::Result<bool> {
         now.old = None; // (nothing is written)
         return Err(io::Error::from_raw_os_error(libc::EFBIG));
     }
+    text.truncate(new.form.whole(&new.bytes) - at); // (the rest: [`over`])
     text.resize(until.min(limit).max(stop) - at, new.form.blank());
     write_on(file, &text, now.at, &mut now.end)?;
     synced(file)?;
@@ -736,7 +783,7 @@ const LONG: (Duration, u32) = (Duration::from_millis(1), 500);
 
 /// How long the cut looks for one of these: others wait for it. (Beside five rows a second on an NFS mount it took 0.5 s at the most; a program that never
 /// pauses can take all of it.)
-const LONGEST: Duration = Duration::from_secs(1);
+pub(crate) const LONGEST: Duration = Duration::from_secs(1);
 
 /// How long a program that appends to a file on a network mount has to be still once for a rewrite to begin. What is moved up is
 /// synced by the server before the last look, 5 to 10 ms on the disk of a virtual machine, and up to half of the pause has gone by then ([`cut`]).
@@ -810,11 +857,14 @@ fn settle(file: &File, there: bool) {
     }
 }
 
-/// Whether `file`, which was read as `len` bytes that end within a line or a member, is longer once an append that is at work has ended: its size shows
-/// page by page, and what is there of its row would be taken for a line that nobody finished.
-pub(crate) fn grows(file: &File, len: usize) -> io::Result<bool> {
+/// Whether `file`, which was read as `len` bytes that end within a line or a member, goes on there once an append that is at work has ended: its size shows
+/// page by page, and what is there of its row would be taken for a line that nobody finished. Of a list ([`New::list`]), which was still at that end,
+/// a member that follows is the next one, and so is a line behind the end of that one.
+pub(crate) fn goes_on(file: &File, len: usize, new: &New) -> io::Result<bool> {
     settle(file, parts::served(file));
-    Ok(lock::end(file, parts::on_nfs(file))? > len as u64)
+    let grows = lock::end(file, parts::on_nfs(file))? > len as u64;
+    let next = |b: &[u8]| new.form.codec.is_some() || b == b"\n";
+    Ok(grows && !(new.list && next(&bytes_at(file, len as u64, 1)?)))
 }
 
 /// What the cut divides the longest pause of a program by, 2 to 4: behind half of it the next row is still as far away as the last, and the rows of one burst
@@ -829,10 +879,24 @@ fn drawn() -> f64 {
     2.0 + f64::from(now.unwrap_or_default().subsec_micros() % 1000) / 500.0
 }
 
+/// Whether a lease of `file` says whether anything else has it open: on a disk of this host's own ([`parts::local`]), and of this user's own file, but to
+/// root. (Of another user's file none is ever had, so that a refusal says nothing there.)
+pub(crate) fn leasable(file: &File) -> io::Result<bool> {
+    // SAFETY: the call only reads.
+    let user = unsafe { libc::geteuid() };
+    Ok(parts::local(file) && (user == 0 || file.metadata()?.uid() == user))
+}
+
 /// Cut `file` to its first `stop` bytes, and behind them what programs that take no lock have appended behind `from`. What comes between the last look
-/// at the end and the cut is lost: so beside such a program the cut comes once it has been still for a part of the longest pause seen of it, a quarter to a
-/// half ([`drawn`]), or for long where none is known ([`LONG`]). (Not by the last pause alone, as rows come in twos: `echo a >> f; echo b >> f` are some
-/// 40 µs apart, and right behind the first of them was the worst moment: 41 of 300 scrubs lost a row.) Where there is none of that within [`LONGEST`] a
+/// at the end and the cut is lost. Where a program opens the file for each row, as a shell does for each `>>`, nothing does: the file is cut while nobody
+/// else has it open, and who opens it then waits ([`lock::alone`], asked for at each look; not on a share). To be refused that is news of a program that is about to
+/// write: to cut at once then lost as many rows as without it, and so did a wait of 0.1 ms beside `gzip -c >>`, which has the file open as it starts. (Of another user's
+/// file no lease is ever had, and the refusal says nothing: it is cut at once.) Beside one that keeps it open (a logger, `done >> f`; or a shell held up right then) the cut comes in a
+/// pause of that program: once it has been still for a quarter to a half ([`drawn`]) of the shorter of its last two pauses where that is a [`SHORT`] one or
+/// more, else of the longest seen, or for long where none is known ([`LONG`]). (The shorter of two: of any two pauses in a row one is between the rows of a
+/// burst, where rows come in bursts. Where they come singly a part of the longest was over just as each next row was due once one pause had been twice as
+/// long as the others. Not the last pause alone: `echo a >> f; echo b >> f` are some 40 µs apart, and right behind the first of them was the worst moment:
+/// 41 of 300 scrubs lost a row.) Where there is none of that within [`LONGEST`] a
 /// plain file is not cut and no row is lost: what is left goes under what every reader passes over, until the next rewrite. A compressed one has nothing
 /// that all readers pass over, so it is cut right behind what comes, and a row can be lost.
 fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io::Result<()> {
@@ -847,6 +911,10 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
     // time between those two; how many looks have found none since that row; how many bytes came in all.
     let (mut last, mut quiet, mut pause) = (start, start, Duration::ZERO);
     let (mut looks, mut came) = (0, 0);
+    // The last pause, and the shorter of the last two. (On a share it was not measured.)
+    let (mut gap, mut near) = (Duration::ZERO, Duration::ZERO);
+    let local = leasable(file)?;
+    let mut alone = None;
     loop {
         // (before the look: a stall of this process is no pause)
         let now = Instant::now();
@@ -854,10 +922,21 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         // that is at work in two. One that begins between that wait and the look can be cut in two all the same: a read says that it is cut short, and its
         // row is lost)
         let late = form.codec.is_some() && start.elapsed() > LONGEST;
+        if local && alone.is_none() {
+            alone = lock::alone(file);
+        }
         let (still, least) = match pause.div_f64(part) {
-            _ if beside == Beside::Nobody && came == 0 => (Duration::ZERO, 0),
+            _ if alone.is_some() => (Duration::ZERO, 0),
+            // (else something has it open: a shell, most often, that is about to write its row, or a `gzip` that begins. It can be another `tsvz` that waits for the
+            // lock, or a reader, which appends nothing: the long wait is lost on those. A wait of 0.1 ms lost as many jobs beside `gzip -c >>` as none, 13 and 10 of
+            // 38,400, where this one lost none)
+            _ if beside == Beside::Nobody && came == 0 && !local => (Duration::ZERO, 0),
+            _ if near >= SHORT.0 && !there => (near.div_f64(part).min(long), SHORT.1),
             // (and never longer than where none is known: others wait for the lock)
             some if some >= SHORT.0 => (some.min(long), SHORT.1),
+            // (of a plain loose file that no server keeps: a shell that has it open writes within that; a `gzip` that begins needs longer. Of another user's list one
+            // worker lost 9 of 15,019 jobs beside `printf '\njob'` with the longer wait, none of 16,401 with this one)
+            _ if !there && form.codec.is_none() && !form.strict => (SHORT.0.mul_f64(part), SHORT.1),
             _ => (long, LONG.1),
         };
         // (and no longer than others may wait, where a look asks a slow server)
@@ -890,9 +969,11 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         }
         let (at, n) = (stop + came, more.len());
         // (at most as far as what came goes: past that it would be read as more that came, again and again; and line ends where it
-        // ends the file, as `#` would hide the row that is appended after a kill)
+        // ends the file, as `#` would hide the row that is appended after a kill. Of a gzip file that went in at once so little is left that what came can
+        // go over its own front: the rest of it would be damage, which takes a last line without an end with it. Zero bytes are passed over there)
         let tail = form.tail(&more);
         match tail.len() < left {
+            _ if form.codec == Some(Codec::Gzip) && left <= PAGE => more.resize(n + left, 0),
             true => more.extend_from_slice(tail),
             false => more.resize(n + left, b'\n'),
         }
@@ -904,7 +985,8 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         if form.codec.is_none() && start.elapsed() > LONGEST {
             return pass_over(file, form, stop, left, came);
         }
-        pause = pause.max(quiet.saturating_duration_since(last));
+        let this = quiet.saturating_duration_since(last);
+        (near, gap, pause) = (gap.min(this), this, pause.max(this));
         (last, looks) = (Instant::now(), 0);
     }
 }
@@ -1033,7 +1115,7 @@ fn behind(file: &File, at: u64) -> io::Result<Vec<u8>> {
 }
 
 /// The `len` bytes of `file` at `at`, or as many as there are.
-fn bytes_at(file: &File, at: u64, len: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn bytes_at(file: &File, at: u64, len: usize) -> io::Result<Vec<u8>> {
     let mut bytes = vec![0; len];
     let mut n = 0;
     while n < len {
@@ -1086,24 +1168,22 @@ fn synced(file: &File) -> io::Result<()> {
 /// An error where there is no room for `data` behind `end` in `file`, which is at `path`: a write finds that out only once it has taken all
 /// there is. What other programs write there just then fails, and one past a limit on the file's size can end this one. The file system's own
 /// figure says it; where that has room and a write that fails may not be undone (not [`parts::overwrites`]), a [`trial`] too, for what no figure
-/// shows. (The figure first: a trial that has to fail takes the last room there is from the others.) A write over what the file holds can
-/// take new room too: where [`parts::asks_twice`], and for a `job_list` where a server keeps the file ([`parts::served`]), `again`, what goes over it,
-/// is asked for as well.
-fn room(
-    file: &File,
-    path: &Path,
-    end: u64,
-    data: &[&[u8]],
-    again: &[u8],
-    job_list: bool,
-) -> io::Result<()> {
+/// shows. (The figure first: a trial that has to fail takes the last room there is from the others.) `again`: what goes over the old content, where
+/// that takes new room too. The error says how much is asked for, as `df` can show enough for the content once.
+fn room(file: &File, path: &Path, end: u64, data: &[&[u8]], again: &[u8]) -> io::Result<()> {
     let len: u64 = data.iter().map(|d| d.len() as u64).sum();
     if end + len > limit() {
         return Err(io::Error::from_raw_os_error(libc::EFBIG));
     }
-    let twice = parts::asks_twice(file) || job_list && parts::served(file);
-    let again = if twice { again } else { &[] };
-    figure(file, len + again.len() as u64)?;
+    let full = |e: io::Error| {
+        // (a block more than that has to be free: [`surely_free`])
+        #[allow(clippy::unnecessary_cast)] // (narrower on some systems)
+        let block = statvfs(file).map_or(0, |fs| fs.f_frsize as u64);
+        let most = (len + again.len() as u64 + block).div_ceil(1000);
+        let why = format!("{e}: nothing was changed; it takes {most} kB of free room");
+        io::Error::new(e.kind(), why)
+    };
+    figure(file, len + again.len() as u64).map_err(full)?;
     if parts::overwrites(file) {
         return Ok(());
     }
@@ -1111,7 +1191,9 @@ fn room(
     let most = usize::try_from(limit() - len).unwrap_or(usize::MAX);
     let again = &again[..again.len().min(most)];
     // (None: no more is known than the figure says)
-    trial(file, path, &[data, &[again]].concat()).unwrap_or(Ok(()))
+    trial(file, path, &[data, &[again]].concat())
+        .unwrap_or(Ok(()))
+        .map_err(full)
 }
 
 /// What the file system of `file` says of itself (`fstatvfs`), where it answers.
@@ -1197,10 +1279,8 @@ fn limit() -> u64 {
 
 /// Whether `e` says that there is no room for a second copy.
 fn no_room(e: &io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        Some(libc::EFBIG | libc::ENOSPC | libc::EDQUOT)
-    )
+    use io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull};
+    matches!(e.kind(), FileTooLarge | StorageFull | QuotaExceeded)
 }
 
 #[cfg(test)]
@@ -1401,8 +1481,9 @@ pub(crate) mod tests {
             assert_eq!(found, None, "{what}: kill {n}");
             // (what `>>` appends next is a line of its own, but where a row is longer than a page)
             let end = state.last().is_none_or(|b| *b == b'\n');
-            // (as it began, its last line can be open: the byte that waits for an append at work changes nothing)
-            let any = !plain || what.contains("long rows") || state == new || state == begun;
+            // (as it began, its last line can be open: the byte that waits for an append at work changes nothing; and so it is once it is cut)
+            let cut = state.len() == new.len() && !new.ends_with(b"\n");
+            let any = cut || !plain || what.contains("long rows") || state == new || state == begun;
             assert!(end || any, "{what}: kill {n}");
             (n, last) = (n + 1, state);
         });
@@ -1481,6 +1562,220 @@ pub(crate) mod tests {
             None => "key5\tnew",
             Some(_) => "key5\tnew\nkey5\tnew",
         }
+    }
+
+    #[test]
+    fn a_power_cut_at_the_cut_in_front_of_a_long_open_line_brings_back_no_old_row() {
+        // What stands in the place of that line has to be on the disk before the file is cut behind it: else rows of the old content end the file.
+        let text = set_again(60, 350, "", "") + "key5\t" + &"new,".repeat(500);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        let act = || drop(scrub(&p, &Options::default()).unwrap());
+        cut_everywhere(&p, &p, text.as_bytes(), act, "s.tsvz: a long open line");
+    }
+
+    #[test]
+    fn the_beginning_of_a_line_is_no_row_while_the_file_is_cut_and_goes_first() {
+        // The place of the first copy, which comes right behind it, gives it an end: `k77` cut short was a row until the cut, and for good after a kill.
+        let old = set_again(60, 350, "", "");
+        for (begun, came) in [
+            ("", "k77\tnew val"),
+            ("k", "77\tnew val"),
+            ("k77\tn", "ew val"),
+        ] {
+            for step in ["tried", "looked", "places"] {
+                let dir = tempfile::tempdir().unwrap();
+                let p = dir.path().join("s.tsvz");
+                std::fs::write(&p, old.clone() + begun).unwrap();
+                let (file, mut comes) = (p.clone(), true);
+                crate::write::another_program(move |at| {
+                    if at == step && std::mem::take(&mut comes) {
+                        appends(&file, came.as_bytes());
+                    }
+                    if ["written", "cuts", "sure"].contains(&at) {
+                        let store = Store::open(&file, Options::default()).unwrap();
+                        assert!(store.iter().all(|(key, _)| key.starts_with("key")), "{at}");
+                    }
+                });
+                let made = recorded(|| drop(scrub(&p, &Options::default()).unwrap()));
+                crate::write::another_program(|_| ());
+                // (a power cut that takes the comment in its place, and not the cut, leaves old rows there)
+                let cut = made
+                    .iter()
+                    .position(|one| matches!(one, Made::Cut(_)))
+                    .unwrap();
+                let synced = made[..cut]
+                    .iter()
+                    .rposition(|one| *one == Made::Synced)
+                    .unwrap();
+                let since = |one: &Made| matches!(one, Made::Wrote(at, _) if *at > 0);
+                assert!(!made[synced..cut].iter().any(since), "{begun:?} {step}");
+                appends(&p, b"ue\n");
+                let text = std::fs::read_to_string(&p).unwrap();
+                assert!(text.ends_with("\nk77\tnew value\n"), "{begun:?} {step}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn a_killed_pop_keeps_the_job_whose_line_end_is_still_to_come() {
+        // A program that writes the line end first (`printf '\njob' >> list`) leaves its newest job without one. That job was not in the first copy, and a kill
+        // while the new content went over the old one lost it; in a compressed list it was there, but without an end, and zero bytes behind it.
+        let jobs: Vec<String> = (0..2000).map(|i| format!("j{i}")).collect();
+        for name in names("jobs.tsv") {
+            let plain = name == "jobs.tsv";
+            let steps = [
+                ("sized", 1, &jobs[..]), // (of a plain list alone)
+                ("looked", 1, &jobs),
+                ("places", 1, &jobs),
+                ("cuts", 2, &jobs),
+                ("cuts", 2, &jobs[..300]),
+            ];
+            for (step, comes, jobs) in steps.into_iter().skip(usize::from(!plain)) {
+                let dir = tempfile::tempdir().unwrap();
+                let p = dir.path().join(&name);
+                // (the last two of them came so too, each in a member of its own: 26 bytes are left of the small .gz list then, and one that comes has 27)
+                let (old, two) = jobs.split_at(jobs.len() - 2);
+                let mut begun = held(&name, &old.join("\n"), false);
+                for job in two {
+                    begun.extend(held(&name, &format!("\n{job}"), false));
+                }
+                std::fs::write(&p, &begun).unwrap();
+                let late = (1..=comes).map(|i| held(&name, &format!("\nlater{i}"), false));
+                let late: Vec<Vec<u8>> = late.collect();
+                let (file, mut come) = (p.clone(), late.clone().into_iter());
+                crate::write::another_program(move |at| {
+                    if at == step {
+                        come.next().into_iter().for_each(|row| appends(&file, &row));
+                    }
+                });
+                let made = recorded(|| {
+                    let mut keys = |_| Ok(vec!["j0".to_string()]);
+                    let none = &mut false;
+                    let done =
+                        crate::maint::take_out(&p, &Options::default(), none, &mut keys, &|_| ());
+                    done.unwrap();
+                });
+                crate::write::another_program(|_| ());
+                // (from where the last of them came; the cut writes it once more, further up)
+                let last = |one: &Made| matches!(one, Made::Wrote(_, b) if late.last() == Some(b));
+                let from = made.iter().position(last).unwrap() + 1;
+                let mut state = begun;
+                for one in &made[..from] {
+                    if let Made::Wrote(_, bytes) = one {
+                        state = after(&state, one, bytes.len());
+                    }
+                }
+                let late = (1..=comes).map(|i| format!("later{i}"));
+                let all = jobs[1..].iter().cloned().chain(late);
+                let all: std::collections::BTreeSet<String> = all.collect();
+                let (r, mut n) = (dir.path().join(format!("r{name}")), 0);
+                kills(&state, &made[from..], &mut |state| {
+                    let mut got: std::collections::BTreeSet<String> =
+                        read(&r, &r, &state).into_keys().collect();
+                    got.remove("j0");
+                    // (a kill can leave one job too many in a compressed list: `later1j1`)
+                    assert!(
+                        got == all || !plain && all.is_subset(&got),
+                        "{name}: {step}: kill {n}"
+                    );
+                    n += 1;
+                });
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn a_killed_pop_keeps_the_last_job_of_a_list_whose_last_line_has_no_end() {
+        // It stood in the first copy as an empty line alone, and what was left of the old list behind it took it along.
+        let gone = format!("j0{}", "x".repeat(500));
+        for name in names("jobs.tsv") {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(&name);
+            let begun = held(&name, &format!("{gone}\nj1"), false);
+            std::fs::write(&p, &begun).unwrap();
+            let made = recorded(|| {
+                let mut keys = |_| Ok(vec![gone.clone()]);
+                crate::maint::take_out(&p, &Options::default(), &mut false, &mut keys, &|_| ())
+                    .unwrap();
+            });
+            let (r, mut n) = (dir.path().join(format!("r{name}")), 0);
+            kills(&begun, &made, &mut |state| {
+                assert!(read(&r, &r, &state).contains_key("j1"), "{name}: kill {n}");
+                n += 1;
+            });
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn a_killed_pop_keeps_a_job_that_is_written_in_two_writes_as_one() {
+        // One before the `pop` looks behind what it read, one between that look and the place of the copy: no piece of it is a job of its own there.
+        let jobs: Vec<String> = (0..2000).map(|i| format!("j{i}")).collect();
+        let begun = jobs.join("\n") + "\n";
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("jobs.tsv");
+        std::fs::write(&p, &begun).unwrap();
+        let file = p.clone();
+        crate::write::another_program(move |at| match at {
+            "tried" => appends(&file, b"la"),
+            "looked" => appends(&file, b"te\n"),
+            _ => {}
+        });
+        let made = recorded(|| {
+            let mut keys = |_| Ok(vec!["j0".to_string()]);
+            crate::maint::take_out(&p, &Options::default(), &mut false, &mut keys, &|_| ())
+                .unwrap();
+        });
+        crate::write::another_program(|_| ());
+        let rest = |one: &Made| matches!(one, Made::Wrote(_, b) if b == b"te\n");
+        let from = made.iter().position(rest).unwrap() + 1;
+        let state = begun + "late\n";
+        let all = jobs[1..].iter().cloned().chain(["late".to_string()]);
+        let all: std::collections::BTreeSet<String> = all.collect();
+        let (r, mut n) = (dir.path().join("r.tsv"), 0);
+        kills(state.as_bytes(), &made[from..], &mut |state| {
+            let mut got: std::collections::BTreeSet<String> =
+                read(&r, &r, &state).into_keys().collect();
+            got.remove("j0");
+            assert!(got == all, "kill {n}");
+            n += 1;
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn a_killed_pop_keeps_the_whole_jobs_where_the_unfinished_one_has_no_room() {
+        // Both come between the look behind what was read and the place of the copy. The last has no end yet, and is too long for the place: the one before it is in the copy all the same.
+        let jobs: Vec<String> = (0..2000).map(|i| format!("j{i}")).collect();
+        let begun = jobs.join("\n") + "\n";
+        let (a, b) = ("a".repeat(5000), "b".repeat(9000));
+        let both = format!("{a}\n{b}");
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("jobs.tsv");
+        std::fs::write(&p, &begun).unwrap();
+        let (file, two) = (p.clone(), both.clone());
+        crate::write::another_program(move |at| {
+            if at == "looked" {
+                appends(&file, two.as_bytes());
+            }
+        });
+        let made = recorded(|| {
+            let mut keys = |_| Ok(vec!["j0".to_string()]);
+            crate::maint::take_out(&p, &Options::default(), &mut false, &mut keys, &|_| ())
+                .unwrap();
+        });
+        crate::write::another_program(|_| ());
+        let theirs = |one: &Made| matches!(one, Made::Wrote(_, w) if w.len() == both.len());
+        let from = made.iter().position(theirs).unwrap() + 1;
+        let state = begun + &both;
+        let (r, mut n) = (dir.path().join("r.tsv"), 0);
+        kills(state.as_bytes(), &made[from..], &mut |state| {
+            assert!(read(&r, &r, &state).contains_key(&a), "kill {n}");
+            n += 1;
+        });
     }
 
     #[test]
@@ -1942,14 +2237,15 @@ pub(crate) mod tests {
                 cut_beside("cuts", "w\t1\n", Beside::Some, slow) == (1, true)
                     && looked.get() > 15 + SHORT.1 as usize
             }));
-            // A pause of 100 ms is not waited for in part: never longer than where none is known.
+            // A pause of 400 ms is not waited for in part, 100 ms at the least: never longer than where none is known, 4 ms at the most. (On a busy machine
+            // these take as long as it keeps this process from its processor, 20 ms and more for each time: a limit of 10 ms failed in ten tries of ten.)
             assert!(once_in_ten(|| {
                 let held = std::rc::Rc::new(std::cell::Cell::new(Duration::MAX));
                 let (since, mut last) = (held.clone(), None::<Instant>);
                 let comes = move |look| {
                     since.set(last.map_or(Duration::MAX, |last| last.elapsed()));
                     if look == 2 {
-                        std::thread::sleep(Duration::from_millis(100));
+                        std::thread::sleep(Duration::from_millis(400));
                     }
                     let row = look == 1 || look == 4; // (a look between them finds the pause)
                     if row {
@@ -1958,7 +2254,7 @@ pub(crate) mod tests {
                     row
                 };
                 cut_beside("cuts", "w\t1\n", Beside::Some, comes) == (2, true)
-                    && held.get() < LONG.0 * 10
+                    && held.get() < LONG.0 * 80
             }));
             // Two at a time, as two `echo >>` of a script: not between the two, though the first came after a pause.
             assert!(once_in_ten(|| {
@@ -1996,6 +2292,202 @@ pub(crate) mod tests {
             }));
         }
         DRAWN.with(|d| d.set(None));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_loose_files_cut_waits_a_tenth_as_long_as_a_stores() {
+        // (A shell that appends to a plain list has it open for microseconds. So too where no lease is had, as of another user's file.)
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsv");
+        let took = |leases: bool, strict: bool| {
+            std::fs::write(&p, "a\n".to_string() + &"\n".repeat(96)).unwrap();
+            let (_open, file) = (File::open(&p).unwrap(), opened(&p));
+            parts::LEASES.with(|l| l.set(leases));
+            let form = Form {
+                codec: None,
+                strict,
+                delimiter: b'\t',
+            };
+            let start = Instant::now();
+            cut(&file, form, 2, 98, Beside::Some).unwrap();
+            start.elapsed()
+        };
+        DRAWN.with(|d| d.set(Some(4.0)));
+        parts::LEASES.with(|leases| leases.set(true));
+        if parts::local(&tempfile::tempfile().unwrap()) {
+            assert!(once_in_ten(|| took(true, false) < LONG.0 * 2));
+            assert!(once_in_ten(|| took(false, false) < LONG.0 * 2));
+            assert!(took(true, true) >= LONG.0 * 2);
+        }
+        parts::LEASES.with(|leases| leases.set(false));
+        DRAWN.with(|d| d.set(None));
+    }
+
+    #[test]
+    fn beside_single_rows_the_cut_goes_by_their_usual_pause_and_not_by_the_longest() {
+        // One pause of 1.6 ms before many of 0.4 ms: a quarter to a half of it was over just as each next row was due. (On a busy machine few tries are fast enough.)
+        for drawn in [2.0, 3.0, 4.0] {
+            DRAWN.with(|d| d.set(Some(drawn)));
+            assert!((0..100).any(|_| {
+                let (mut last, mut rows) = (None::<Instant>, 0);
+                let comes = move |_| {
+                    let last = last.get_or_insert_with(Instant::now);
+                    let gap = Duration::from_micros(if rows == 0 { 1600 } else { 400 });
+                    let due = rows < 50 && last.elapsed() >= gap;
+                    if due {
+                        (*last, rows) = (Instant::now(), rows + 1);
+                    }
+                    due
+                };
+                cut_beside("cuts", "w\t1\n", Beside::Some, comes) == (2, true)
+            }));
+        }
+        DRAWN.with(|d| d.set(None));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_refused_lease_is_waited_out_but_for_another_users_file() {
+        // Something has the file open: a `gzip` that begins, say, which takes longer than 0.1 ms to write. Of another user's file no lease is ever had, and the
+        // refusal says nothing: it is cut at once. (That part takes root, which alone can be another user for a while.)
+        let looks = |other: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz");
+            std::fs::write(&p, "a\t1\n".to_string() + &"\n".repeat(96)).unwrap();
+            let (_open, file) = (File::open(&p).unwrap(), opened(&p));
+            let cuts = move || {
+                parts::LEASES.with(|leases| leases.set(true));
+                if other {
+                    // SAFETY: the system call changes the user of this thread alone, which ends here (the C library's `seteuid` changes that of every thread).
+                    let done =
+                        unsafe { libc::syscall(libc::SYS_setresuid, -1i64, 65534i64, -1i64) };
+                    assert_eq!(done, 0);
+                }
+                let looks = std::rc::Rc::new(std::cell::Cell::new(0));
+                let count = looks.clone();
+                crate::write::another_program(move |at| {
+                    count.set(count.get() + usize::from(at == "cuts"))
+                });
+                cut(&file, strict("s.tsvz", "").form, 4, 100, Beside::Nobody).unwrap();
+                looks.get()
+            };
+            std::thread::spawn(cuts).join().unwrap()
+        };
+        parts::LEASES.with(|leases| leases.set(true));
+        if !parts::local(&tempfile::tempfile().unwrap()) {
+            return; // (no lease is asked for)
+        }
+        // (where no pause is known there are `LONG.1` looks at the least)
+        assert!(looks(false) >= LONG.1 as usize);
+        // SAFETY: the call only reads.
+        if unsafe { libc::geteuid() } == 0 {
+            assert!(looks(true) < LONG.1 as usize);
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "cli"))]
+    fn a_shell_that_appends_as_the_file_is_cut_waits_until_it_is() {
+        // (Its row came between the last look and the cut, and was gone. Nothing of this process has the file open but the rewrite: a store that was read for
+        // it would keep the lease away.)
+        let _alone = lock::forking();
+        let dir = tempfile::tempdir().unwrap();
+        parts::LEASES.with(|leases| leases.set(true));
+        let free = |p: &Path| parts::local(&opened(p)) && lock::alone(&opened(p)).is_some();
+        type Act = fn(&Path);
+        let acts: [(&str, &str, Act); 4] = [
+            ("s.tsvz", "a\t1\nw\n", |p| {
+                cut(
+                    &opened(p),
+                    strict("s.tsvz", "").form,
+                    4,
+                    100,
+                    Beside::Nobody,
+                )
+                .unwrap()
+            }),
+            ("t.tsvz", "#_version_#\t1\na\t1\nw\n", |p| {
+                scrub(p, &Options::default()).map(drop).unwrap()
+            }),
+            ("c.tsvz", "w\n", |p| {
+                clear(p, &Options::default()).map(drop).unwrap()
+            }),
+            ("jobs.tsv", "a\nw\n", |p| {
+                let mut keys = |_| Ok(vec!["b".to_string()]);
+                let none = &mut false;
+                let done = crate::maint::take_out(p, &Options::default(), none, &mut keys, &|_| ());
+                assert!(done.is_ok_and(|done| done.is_some()));
+            }),
+        ];
+        for (name, left, act) in acts {
+            let p = dir.path().join(name);
+            let begun = match name {
+                "jobs.tsv" => "a\nb\n".to_string() + &"\n".repeat(96),
+                _ => "a\t1\n".to_string() + &"\n".repeat(96),
+            };
+            std::fs::write(&p, &begun).unwrap();
+            // SAFETY: these calls only use the descriptor. (The lease is given back at once: a child that another test starts holds the descriptor too for a moment,
+            // and the next open would end the tests with SIGIO.)
+            let asked = |file: File| unsafe {
+                let given = libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK);
+                libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK);
+                given
+            };
+            if !parts::local(&opened(&p)) || asked(opened(&p)) != 0 {
+                return; // (a file system without leases)
+            }
+            assert!(free(&p));
+            let shell = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let (file, begun) = (p.clone(), shell.clone());
+            crate::write::another_program(move |at| {
+                if at == "sure" && begun.borrow().is_none() {
+                    let size = || std::fs::metadata(&file).unwrap().len();
+                    let was = size();
+                    let mut sh = std::process::Command::new("sh");
+                    sh.args(["-c", "echo w >> \"$0\""]).arg(&file);
+                    *begun.borrow_mut() = Some(sh.spawn().unwrap());
+                    std::thread::sleep(Duration::from_millis(200));
+                    assert_eq!(size(), was);
+                }
+            });
+            act(&p);
+            crate::write::another_program(|_| ());
+            assert!(shell.take().unwrap().wait().unwrap().success(), "{name}");
+            let now = std::fs::read_to_string(&p).unwrap();
+            let lines = now.lines().filter(|line| !line.is_empty());
+            assert!(lines.eq(left.lines()), "{name}: {now}");
+        }
+        // A shell that has the file open as it is to be cut is about to write its row: it is waited for, and not cut right then.
+        let p = dir.path().join("s.tsvz");
+        std::fs::write(&p, "a\t1\n".to_string() + &"\n".repeat(96)).unwrap();
+        let shell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        *shell.borrow_mut() = Some(File::options().append(true).open(&p).unwrap());
+        let (open, mut looks) = (shell.clone(), 0);
+        crate::write::another_program(move |at| {
+            looks += usize::from(at == "cuts");
+            if looks == 3 {
+                open.take()
+                    .into_iter()
+                    .for_each(|mut file| file.write_all(b"w\n").unwrap());
+            }
+        });
+        let form = strict("s.tsvz", "").form;
+        cut(&opened(&p), form, 4, 100, Beside::Nobody).unwrap();
+        crate::write::another_program(|_| ());
+        assert!(shell.borrow().is_none(), "cut while it was open");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\t1\nw\n");
+        // Not where the program that embeds this crate handles the signal that tells of somebody who waits: that would be called.
+        extern "C" fn handler(_: libc::c_int) {}
+        let p = dir.path().join("s.tsvz");
+        assert!(free(&p));
+        let handler = handler as *const () as libc::sighandler_t;
+        // SAFETY: the handler does nothing; what was there is put back.
+        let was = unsafe { libc::signal(libc::SIGURG, handler) };
+        assert!(!free(&p));
+        unsafe { libc::signal(libc::SIGURG, was) };
+        assert!(free(&p));
+        parts::LEASES.with(|leases| leases.set(false));
     }
 
     #[test]
@@ -2451,10 +2943,10 @@ pub(crate) mod tests {
                 let p = dir.path().join(&name);
                 let jobs: String = (0..1500).map(|i| format!("job{i}\n")).collect();
                 let begun = held(&name, &format!("{jobs}job1\tmore\n"), false);
-                let mut keys = || Ok(vec![key.to_string()]);
+                let mut keys = |_| Ok(vec![key.to_string()]);
                 let act = || {
-                    let done =
-                        crate::maint::take_out(&p, &Options::default(), &mut false, &mut keys);
+                    let options = Options::default();
+                    let done = crate::maint::take_out(&p, &options, &mut false, &mut keys, &|_| ());
                     assert!(done.is_ok(), "{done:?}");
                 };
                 cut_everywhere(&p, &p, &begun, act, &format!("{name}: {what}"));

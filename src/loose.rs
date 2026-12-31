@@ -752,7 +752,8 @@ struct Pin {
 /// line it reads as a row of the key since its last deletion (the key's place among its keys, and
 /// its value); and a reader's last deletion of a key where a line of the key kept lies before it,
 /// which the deletion undoes. Comments, empty lines, keys of only whitespace and every other line
-/// go. One change of place: a key's last line takes the place of its first where every reader that
+/// go. A last line without an end stays, and decides nothing: a program can be writing it just now, and what is there of its key can be another's.
+/// One change of place: a key's last line takes the place of its first where every reader that
 /// reads a row of the key reads its first and its last there (to one that reads none the key stays
 /// gone), no `#_defaults_#` line lies between them, the first is not line 1, nor a line that sets
 /// a column count unless the two have as many cells, the last ends in a newline, and the key is not
@@ -867,8 +868,9 @@ impl Planner for ScrubPlan {
             }
         }
         let (text, terminated) = text_of(raw);
-        let Some(line) = split(&text, d, terminated) else {
-            self.keep.push(i == 0);
+        let line = split(&text, d, terminated);
+        let Some(line) = line.filter(|_| terminated || i == 0) else {
+            self.keep.push(i == 0 || !terminated);
             return;
         };
         let s = Shape::of(&line);
@@ -1069,6 +1071,16 @@ impl Planner for ClearPlan {
     }
 }
 
+/// Whether the line `raw` is one of those that a rewrite leaves where it cannot cut the file (`inplace::pass_over`): the marker that no reader knows, the
+/// delimiter `d`, and nothing but `#` after it. (Not one with something else at its end: a killed rewrite can leave the rest of a line there, and another's
+/// comment can begin so.)
+#[cfg(feature = "cli")]
+fn passed_over(raw: &[u8], d: u8) -> bool {
+    let rest = raw.strip_prefix(b"#_rewriting_#");
+    let rest = rest.and_then(|rest| rest.strip_prefix(&[d]));
+    rest.is_some_and(|rest| rest.trim_ascii_end().iter().all(|b| *b == b'#'))
+}
+
 /// The first read of a `delete` in a one-column file, where a key alone is a row and no line can
 /// delete: which lines are rows of `keys` (as a reader names a line's key, [`parse`]), which go,
 /// as TSVZ.py deletes there.
@@ -1083,6 +1095,9 @@ pub(crate) struct WithoutPlan {
     keys: HashSet<String>,
     pins: Pins,
     gone: Vec<usize>,
+    /// The lines that a rewrite that could not be cut left behind ([`passed_over`]): they go too. Kept, they were in the next one's first copy as well,
+    /// and the file twice as long each time.
+    passed: Vec<usize>,
     /// The line that set the column count went: the first keyed line kept after it, when it has
     /// more than one cell; the first cell of the first such line that is no `#_defaults_#` line;
     /// and whether a `#_defaults_#` line that holds no value is kept after it.
@@ -1100,6 +1115,7 @@ impl WithoutPlan {
             keys,
             pins: Pins::default(),
             gone: Vec::new(),
+            passed: Vec::new(),
             width_gone: false,
             next: None,
             row: None,
@@ -1107,18 +1123,25 @@ impl WithoutPlan {
         }
     }
 
+    /// Whether the line `raw` is one of the keys.
+    pub(crate) fn takes(&self, raw: &[u8]) -> bool {
+        let (line, terminated) = text_of(raw);
+        let (kind, key) = kind(parse(&line, self.d, terminated), true);
+        kind == Kind::Row && self.keys.contains(&*key)
+    }
+
     /// None in a file of more than one column, where a key alone deletes, and Some(None) when no
     /// line is one of the keys, so that the file stays as it is (also a compressed one, whose
     /// bytes a rewrite would change); else what to keep.
     pub(crate) fn finish(&self) -> Option<Option<Kept>> {
         if !self.pins.one {
-            return None;
+            return self.pins.width_line.is_none().then_some(None);
         }
         if self.gone.is_empty() {
             return Some(None);
         }
         let mut keep = vec![true; self.pins.n];
-        for &i in &self.gone {
+        for &i in self.gone.iter().chain(&self.passed) {
             keep[i] = false;
         }
         let mut put = HashMap::new();
@@ -1155,6 +1178,9 @@ impl Planner for WithoutPlan {
         let i = self.pins.next(cells);
         let defaults = parsed.as_ref().is_some_and(|p| p[0] == DEFAULTS);
         let empty = parsed.as_deref().is_some_and(valueless);
+        if passed_over(raw, d) {
+            self.passed.push(i);
+        }
         let (k, key) = kind(parsed, true);
         if k == Kind::Row && self.keys.contains(&*key) {
             self.gone.push(i);
@@ -1278,6 +1304,17 @@ mod tests {
         feed(&mut plan, text);
         plan.finish()
             .map(|kept| kept.map(|kept| written(text, kept)))
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn what_a_rewrite_that_was_not_cut_left_goes_with_the_next_job() {
+        // It was kept as a comment is, and copied: the file was twice as long after each `popitem` beside a program that never paused.
+        let own = "#note\njob1\n#_rewriting_# is a note too\n#_rewriting_#\t##b9\n";
+        let text = format!("{own}job2\n#_rewriting_#\t####\n#_rewriting_#\t\njob3\n");
+        let left = format!("{own}job3\n");
+        assert_eq!(without(&text, b'\t', &["job2"]), Some(Some(left)));
+        assert_eq!(without(&text, b'\t', &["none"]), Some(None));
     }
 
     #[test]

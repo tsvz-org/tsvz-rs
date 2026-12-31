@@ -8,10 +8,10 @@ implementation, [TSVZ](https://github.com/tsvz-org/TSVZ).
 ## Install
 
 ```bash
-cargo install tsvz
+cargo install --locked tsvz
 ```
 
-or download a binary for Linux (x86_64, aarch64; static) or macOS (arm64, x86_64) from the
+(Rust 1.85 or newer; without `--locked` it can need a newer one), or download a binary for Linux (x86_64, aarch64; static) or macOS (arm64, x86_64) from the
 GitHub releases. TSVZ.py also installs a `tsvz` command; both speak the same specification, so
 whichever comes first on your `PATH` works the same on spec stores.
 
@@ -144,6 +144,60 @@ against TSVZ.py on random stores, with and without its handler. Rust and Python 
 share a store: their file locks exclude each other. Where the specification leaves a choice open,
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
+
+## Upgrading to 0.2.16 from 0.2.15
+
+Upgrade if scripts take jobs from a list of one column (`tsvz popitem`, `pop`, `delete`) while others append to it with `>>` or `gzip -c >>`, or `scrub` stores
+that programs append to with `>>`. The store format, handler protocol and documented library API are as before. Restart a running `tsvz serve`. Install with
+`cargo install --locked tsvz` (without `--locked` it fails on Rust 1.85 to 1.87).
+
+**Worse than in 0.2.15:**
+
+- Half a line that a killed program left stays through a `scrub`, or a `clear` of a store of one part, where something else has the store open, or that cannot
+  be told (a share, a Mac, another user's file). Reads warn of it. The next `>>` row joins it: that row is lost and the half line's key gets a wrong value.
+  `tsvz set` or `append` still cuts it off.
+- A `popitem`, `pop` or `delete` in a list, and a `scrub` or `clear`, take longer while something else has the file open (`tail -f`, a logger, another worker):
+  under 1 ms on a plain list, some milliseconds on a compressed one or a store. So several workers on one list take fewer jobs a second: with four, up to a
+  quarter fewer on a plain list, about a third as many on a compressed one. On a compressed list of many small blocks (one `gzip -c >>` for each job) a
+  `popitem`, `pop` or `delete` takes about half as long again, also when nothing else has it open.
+- On a compressed list that something else holds open one worker can lose more of the jobs that `gzip -c >>` adds at an even pace: 13 of 10,000, 0.2.15 none;
+  `tsvz append` loses none.
+- After `printf "\nJOB" | gzip -c >>`, which leaves the last line open, each `popitem`, `pop` or `delete` waits 10 ms where something else has the list open: all
+  workers together then take under 100 jobs a second, and a list that fills faster grows. Write the line end last (`echo JOB | gzip -c >>`; the first one
+  behind a line that is still open joins it), or use `tsvz append`.
+- A block that a killed writer left at the end of a compressed list, held open elsewhere or where that cannot be told: reads show its jobs, `popitem` and `pop`
+  exit 3 for them and `delete` exits 0 leaving them, until another program appends or a `scrub` runs.
+- A `pop` or `popitem` that is killed on an NFS share while others append loses the job that it was taking far more often: it is out of the list for some 1 s there
+  before it is printed. 187 of 200 kills on NFSv3, 64 of 200 on NFSv4.1 (0.2.15, which mostly gave up before it took one: 20 and 15). No other job goes.
+- In the instant of a cut, a program that opens the store without waiting (`tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`:
+  run it again.
+- In a user namespace (a rootless container, `PrivateUsers=`), a `scrub` of a store of three parts or more can exit 1, writing nothing
+  ([when, and the way out](docs/limitations.md)).
+
+**What a script would notice:**
+
+- A `popitem`, `pop` or `delete` in a list ends beside a program that goes on appending (0.2.15 gave up after three tries, exit 1). On an NFS share, where that was
+  most calls, about as many jobs are lost without a word as before, in the instant of the cut: 10 of 3,684 (0.2.15: 12 of 3,701); from a script on another host far more, 31 as
+  141 were taken (0.2.15: 13 as 50 were). `tsvz append` loses none. And several workers on NFSv4.1 can still hang for minutes with CentOS 7 as the client ([the way out](docs/limitations.md)).
+- A `popitem` leaves a last line with no end yet to the program that has the list open, and gives the job in front of it. A job being written can still lose its
+  front: with nothing in front of it, where its beginning is the name of a job being taken, with two `>>`, in a compressed list with a pause over 10 ms, and,
+  as in 0.2.15, with a pause of a millisecond on a share, a Mac or another user's file. A compressed list that a program goes on writing within a line for 1 s
+  is refused, exit 1.
+- `popitem first`, `pop KEY` and `delete` in a list on a share beside a program that appends no longer double the file each time, as they could (0.2.15: 15 MB after 20 of
+  them in a model of a share, from 300 jobs). It still grows with each (1 MB after 20 on NFSv3), and the next one with nobody appending takes all of that out, also what 0.2.15 left.
+- A killed `pop` in a list costs no other job than the one it takes ([rare shapes](docs/limitations.md) aside).
+- Beside a `gzip -c >>` that is writing a block, they keep it and take from in front of it (else exit 3); a `delete` of a job inside it
+  exits 0 and leaves it: run it again once the writer is done. 0.2.15 lost the block's jobs.
+- A shell's `>>` now waits while a rewrite cuts the file, where nothing else has the store open (Linux, local disk, your file);
+  [else a row can still be lost](docs/limitations.md), but not by `tsvz append`.
+- Never write a list that workers take from with `>`: each `pop` can break a job ([limitations](docs/limitations.md)).
+- A `scrub`, or a `clear` of a store of one part, keeps an appending program's half line while it has the file open; a kill or failed write midway can still
+  cost that line, or leave a piece of it as a row. Stop the program first for every other write to the store, a `clear` of a loose file or of several parts,
+  and a `scrub` or `clear` of a [compressed store](docs/limitations.md): they still break the line or lose the block.
+- A `pop` or `popitem` in a list that fails, or that a Ctrl-C, SIGTERM or SIGHUP ends, names its job and says whether that can be out of the file.
+- A `scrub`, `pop` or `delete` refused for want of room changes nothing and says how much it takes.
+- A write that waits 5 s for a lock says so once (not with `-q` or under `ulimit -v`) and goes on waiting; on NFS without a lock service a failed write says
+  what ends that.
 
 ## Upgrading to 0.2.15 from 0.2.14
 

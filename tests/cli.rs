@@ -470,6 +470,125 @@ fn clear_and_scrub_from_the_command_line() {
     assert!(code == 1 && err.contains("damaged-"), "{err}");
 }
 
+/// `p` as a program has it open that appends to it.
+fn appends(p: &Path) -> fs::File {
+    fs::OpenOptions::new().append(true).open(p).unwrap()
+}
+
+/// Whether the file system of `p` gives leases, by which `tsvz` tells that nobody else has the file open.
+fn leases(p: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let file = fs::OpenOptions::new().read(true).write(true).open(p);
+        let fd = file.as_ref().unwrap().as_raw_fd();
+        // SAFETY: these calls only use the descriptor.
+        let given = unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK) } == 0;
+        let why = std::io::Error::last_os_error().raw_os_error();
+        // (given back at once: a child that another test starts has this descriptor too until it runs, the lease would stay, and the next open would end all the
+        // tests of this file with SIGIO)
+        unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK) };
+        given || why == Some(libc::EAGAIN)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = p;
+        false
+    }
+}
+
+/// `act` comes true, now or soon: a child that another test starts has every file that is open here open too until it runs, and `tsvz` finds one of those
+/// open elsewhere then. Not asked where there are no `leases`.
+fn soon(leases: bool, what: &str, mut act: impl FnMut() -> bool) {
+    let mut tries = 0;
+    while leases && !act() {
+        tries += 1;
+        assert!(tries < 100, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Half a line at the end of a store is dropped by a `scrub` or `clear` where nobody else has the file open: the program that wrote it is gone, and the
+/// next `>>` would be joined to it. A program that has the file open can be within that line: it stays, and is whole once that program ends it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_half_line_stays_only_while_a_program_has_the_file_open() {
+    use std::io::Write;
+    for op in ["scrub", "clear"] {
+        let d = store("#_version_#\t1\na\t1\nk9\tx");
+        let p = d.path().join("s.tsvz");
+        soon(leases(&p), op, || {
+            assert_eq!(records(d.path(), &[op, "s.tsvz"]).0, 0);
+            !file(d.path(), "s.tsvz").contains("k9")
+        });
+        if leases(&p) {
+            appends(&p).write_all(b"k1\tva\n").unwrap(); // (as `>>`)
+            let got = records(d.path(), &["get", "s.tsvz", "k1"]);
+            assert_eq!(got, (0, "k1\tva\n".into(), String::new()), "{op}");
+        }
+
+        let d = store("#_version_#\t1\na\t1\n");
+        let mut writes = appends(&d.path().join("s.tsvz"));
+        writes.write_all(b"k9\tx").unwrap();
+        assert_eq!(records(d.path(), &[op, "s.tsvz"]).0, 0);
+        writes.write_all(b"y\n").unwrap();
+        let got = records(d.path(), &["get", "s.tsvz", "k9"]);
+        assert_eq!(got, (0, "k9\txy\n".into(), String::new()), "{op}");
+    }
+}
+
+/// Zero bytes at the end of a store, as a crash leaves them, go at a `scrub` or `clear` also where something has the file open: they are no line that
+/// a program is within, and with a row behind them they are damage, at which a store under `stop` ends for every reader.
+#[test]
+fn zero_bytes_at_the_end_go_at_a_scrub_though_the_file_is_open_elsewhere() {
+    for (op, left) in [("scrub", "a\t1\nn\t7\n"), ("clear", "n\t7\n")] {
+        let d = store("#_version_#\t1\n#_on_corruption_#\tstop\na\t0\na\t1\n\0\0\0\0");
+        let p = d.path().join("s.tsvz");
+        let _reads = fs::File::open(&p).unwrap();
+        assert_eq!(records(d.path(), &[op, "s.tsvz"]).0, 0);
+        let mut text = fs::read(&p).unwrap();
+        text.extend(b"n\t7\n"); // (as `>>`)
+        fs::write(&p, text).unwrap();
+        let got = records(d.path(), &["read", "s.tsvz"]);
+        assert_eq!(got, (0, left.into(), String::new()), "{op}");
+    }
+}
+
+/// A list whose last line has no end (`printf 'a\nb' > list`), which nobody else has open: `popitem` gives that line, its last job. (The store that it read
+/// first had the list open itself.)
+#[cfg(target_os = "linux")]
+#[test]
+fn popitem_takes_a_last_line_without_its_end_from_a_list_that_nobody_else_has_open() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("jobs.tsv");
+    fs::write(&p, "job1\n").unwrap();
+    // (a child that another test starts has the file open until it runs: that is waited for)
+    soon(leases(&p), "job3", || {
+        fs::write(&p, "job1\njob2\njob3").unwrap();
+        records(d.path(), &["popitem", "jobs.tsv"]).1 == "job3\n"
+    });
+}
+
+/// A list whose last line has no end, which another program has open: that line is left to its program, but not where it reads as a key that is taken in any
+/// case. A `delete` of several jobs left it and exited 0, and a job that stood there a second time stayed behind a `delete` or `pop` of it.
+#[test]
+fn a_last_line_without_its_end_goes_with_the_other_keys_or_with_the_same_job_in_front() {
+    for (text, args, said) in [
+        ("a\nc\nb", &["delete", "jobs.tsv", "a", "b"][..], ""),
+        ("a\nc\na", &["delete", "jobs.tsv", "a"], ""),
+        ("a\nc\na", &["pop", "jobs.tsv", "a"], "a\n"),
+        ("c\na\na", &["popitem", "jobs.tsv"], "a\n"),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("jobs.tsv");
+        fs::write(&p, text).unwrap();
+        let _holds = appends(&p);
+        let got = records(d.path(), args);
+        assert_eq!((got.0, &got.1[..]), (0, said), "{text:?} {args:?}");
+        assert_eq!(file(d.path(), "jobs.tsv"), "c\n", "{text:?} {args:?}");
+    }
+}
+
 #[test]
 fn table_format_on_request() {
     let d = store("alpha\tA\t1\nbeta\tB<sep>x\t2\n");
@@ -1386,6 +1505,96 @@ fn a_one_column_delete_that_removes_no_line_writes_and_says_nothing() {
     assert_eq!(records(dir, &["keys", "c.tsv.gz"]).1, "b\n");
 }
 
+/// `gzip -c >> jobs.tsv.gz` in several pieces: a `pop` or `delete` took what was there of its block out of the list, and its jobs were gone.
+#[test]
+fn a_compressed_job_list_keeps_the_block_that_a_program_is_just_writing() {
+    use std::io::Write;
+    use tsvz::name::Codec;
+    for (ext, codec) in [
+        ("gz", Codec::Gzip),
+        ("bz2", Codec::Bzip2),
+        ("xz", Codec::Xz),
+        ("zst", Codec::Zstd),
+    ] {
+        let name = format!("jobs.tsv.{ext}");
+        let member = |t: &str| tsvz::codec::encode_member(codec, t.as_bytes()).unwrap();
+        let first = member("job0\njob1\njob2\n");
+        let late: String = (0..500).map(|i| format!("late{}\n", i * 7919)).collect();
+        let block = member(&late);
+        let (half, rest) = block.split_at(block.len() / 2);
+        for (args, given, left) in [
+            (&["popitem"][..], "job2\n", "job0\njob1\n"),
+            (&["popitem", "first"], "job0\n", "job1\njob2\n"),
+            (&["pop", "job1"], "job1\n", "job0\njob2\n"),
+            (&["delete", "job1", "late0"], "", "job0\njob2\n"),
+        ] {
+            let what = format!("{name} {args:?}");
+            let d = tempfile::tempdir().unwrap();
+            let (dir, p) = (d.path(), d.path().join(&name));
+            let command = [&args[..1], &[&name], &args[1..]].concat();
+            fs::write(&p, [&first, half].concat()).unwrap();
+            // (a `gzip -c >>` has the list open as long as it writes)
+            let mut file = appends(&p);
+            let (code, out, err) = records(dir, &command);
+            assert_eq!((code, out.as_str()), (0, given), "{what}: {err}");
+            assert!(fs::read(&p).unwrap().ends_with(half), "{what}");
+            assert_eq!(records(dir, &["verify", &name]).0, 1, "{what}");
+            file.write_all(rest).unwrap();
+            drop(file);
+            let (code, keys, err) = records(dir, &["keys", &name]);
+            assert!(keys == left.to_string() + &late, "{what}: {keys}");
+            assert_eq!((code, err.as_str()), (0, ""), "{what}");
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 1, "{what}: no copy");
+            // Nothing else in the list yet: no job is there.
+            for begun in [half.to_vec(), [&member("#h\n"), half].concat()] {
+                fs::write(&p, &begun).unwrap();
+                let _writes = appends(&p);
+                let (code, out, err) = records(dir, &command);
+                let none = if args[0] == "delete" { 0 } else { 3 };
+                assert_eq!((code, out.as_str()), (none, ""), "{what}: {err}");
+                assert!(fs::read(&p).unwrap() == begun, "{what}");
+            }
+            // Behind one that a killed program left another goes on: it is damage in the middle then, its whole lines are jobs, and a copy is kept.
+            fs::write(&p, [&first, half, &member("job9\n")].concat()).unwrap();
+            assert_eq!(records(dir, &["popitem", &name]).1, "job9\n", "{what}");
+            assert_eq!(records(dir, &["verify", &name]).0, 0, "{what}");
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 2, "{what}");
+            // So it is at the end, where nobody has the file open: a list of that block alone answered 3 for ever, though `keys` said its jobs.
+            // (by `cp`: a child that another test starts just then holds what this process has open)
+            let put = |begun: &[u8]| {
+                fs::write(dir.join("half"), begun).unwrap();
+                let cp = Command::new("cp")
+                    .current_dir(dir)
+                    .args(["half", &name])
+                    .status()
+                    .unwrap();
+                assert!(cp.success());
+                fs::remove_file(dir.join("half")).unwrap();
+            };
+            for begun in [half.to_vec(), [&first, half].concat()] {
+                put(&begun);
+                soon(leases(&p), &what, || {
+                    put(&begun);
+                    let jobs = records(dir, &["keys", &name]).1;
+                    let (code, out, _) = records(dir, &["popitem", &name]);
+                    let left = records(dir, &["keys", &name]).1;
+                    let none = jobs.is_empty(); // (no line of it can be read: nothing is written)
+                    let verified = records(dir, &["verify", &name]).0 == i32::from(none);
+                    verified && code == if none { 3 } else { 0 } && left + &out == jobs
+                });
+            }
+            // As `keys` does, `delete` sees the jobs of such a block: it answered 0 and left them.
+            if codec == Codec::Gzip {
+                soon(leases(&p), &what, || {
+                    put(&[&first, half].concat());
+                    records(dir, &["delete", &name, "late0"]).0 == 0
+                        && records(dir, &["has", &name, "late0"]).0 == 3
+                });
+            }
+        }
+    }
+}
+
 /// A delete of a key that is not there writes nothing in a damaged compressed file either: the
 /// rewrite that would drop the key's lines has none to drop, and would only leave a copy of the
 /// damaged bytes (`.damaged-`) and replace them by the recovered lines.
@@ -1607,37 +1816,35 @@ fn a_pop_that_cannot_print_puts_its_row_back() {
     }
 }
 
+/// Close `ours`, one end of a stream, until nobody has it any more: a child that another test starts has it too until it runs, and what a command writes into
+/// the other end meanwhile is taken: 381 of 2,200 `pop`s on a busy host printed their row so, and none of the 1,363 for which this end was closed.
+fn closed(ours: std::os::unix::net::UnixStream, mut theirs: &std::os::unix::net::UnixStream) {
+    use std::io::Read;
+    drop(ours);
+    let _ = theirs.read(&mut [0]); // (the end, or an error for what was left unread there: not before it is closed)
+}
+
 #[test]
 fn a_pop_into_a_closed_pipe_puts_its_row_back() {
     // `tsvz pop s.tsvz a | true`: a read of the store ends quietly there, as other Unix tools do;
     // a pop holds the row's only copy.
     use std::os::fd::OwnedFd;
     let d = store("a\t1\nb\t2\n");
-    'ops: for op in [&["pop", "s.tsvz", "a"][..], &["popitem", "s.tsvz"]] {
-        for _ in 0..20 {
-            let (theirs, ours) = std::os::unix::net::UnixStream::pair().unwrap();
-            drop(ours);
-            let out = tsvz()
-                .current_dir(d.path())
-                .args(["--format", "records"])
-                .args(op)
-                .stdout(OwnedFd::from(theirs))
-                .stderr(Stdio::piped())
-                .output()
-                .unwrap();
-            let err = String::from_utf8_lossy(&out.stderr);
-            // (A child that another test starts can hold the pipe's other end for a moment: then the
-            // row is printed there, and put back here for the next round.)
-            if out.status.code() == Some(0) {
-                records(d.path(), &["set", "s.tsvz", "a", "1"]);
-                continue;
-            }
-            assert_eq!(out.status.code(), Some(1), "{err}");
-            assert!(err.contains("it was put back"), "{err}");
-            assert_eq!(records(d.path(), &["get", "s.tsvz", "a"]).1, "a\t1\n");
-            continue 'ops;
-        }
-        panic!("{op:?}: the row was printed every time");
+    for op in [&["pop", "s.tsvz", "a"][..], &["popitem", "s.tsvz"]] {
+        let (theirs, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        closed(ours, &theirs);
+        let out = tsvz()
+            .current_dir(d.path())
+            .args(["--format", "records"])
+            .args(op)
+            .stdout(OwnedFd::from(theirs))
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{op:?}: {err}");
+        assert!(err.contains("it was put back"), "{err}");
+        assert_eq!(records(d.path(), &["get", "s.tsvz", "a"]).1, "a\t1\n");
     }
 }
 
@@ -1651,29 +1858,23 @@ fn a_pop_whose_warnings_go_into_the_same_closed_pipe_puts_its_row_back() {
     for content in [&b"x\xff\t1\na\t1\n"[..], b"x\xff\t1\na\t1\ncut"] {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("s.tsvz");
-        let put_back = (0..20).any(|_| {
-            fs::write(&p, content).unwrap();
-            let part = fs::OpenOptions::new().append(true).open(&p).unwrap();
-            let held = tsvz::lock::lock(&part).unwrap(); // the pop has read the store, and waits
-            let (theirs, mut ours) = std::os::unix::net::UnixStream::pair().unwrap();
-            let mut child = tsvz()
-                .current_dir(d.path())
-                .args(["--format", "records", "pop", "s.tsvz", "a"])
-                .stdin(Stdio::null())
-                .stdout(OwnedFd::from(theirs.try_clone().unwrap()))
-                .stderr(OwnedFd::from(theirs))
-                .spawn()
-                .unwrap();
-            assert!(ours.read(&mut [0; 4096]).unwrap() > 0, "no warning");
-            drop(ours);
-            drop(held);
-            let code = child.wait().unwrap().code();
-            let (_, now, _) = records(d.path(), &["get", "s.tsvz", "a"]);
-            // (printed: see the test above)
-            assert!(code == Some(0) || now == "a\t1\n", "{code:?} {now:?}");
-            code == Some(1)
-        });
-        assert!(put_back, "the row was printed every time");
+        fs::write(&p, content).unwrap();
+        let part = appends(&p);
+        let held = tsvz::lock::lock(&part).unwrap(); // the pop has read the store, and waits
+        let (theirs, mut ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut child = tsvz()
+            .current_dir(d.path())
+            .args(["--format", "records", "pop", "s.tsvz", "a"])
+            .stdin(Stdio::null())
+            .stdout(OwnedFd::from(theirs.try_clone().unwrap()))
+            .stderr(OwnedFd::from(theirs.try_clone().unwrap()))
+            .spawn()
+            .unwrap();
+        assert!(ours.read(&mut [0; 4096]).unwrap() > 0, "no warning");
+        closed(ours, &theirs);
+        drop(held);
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+        assert_eq!(records(d.path(), &["get", "s.tsvz", "a"]).1, "a\t1\n");
     }
 }
 
@@ -2009,6 +2210,63 @@ fn an_unreadable_part_exits_1_naming_it() {
         err.contains("s.tsvz.1") && err.contains("ermission") && !err.contains("panicked"),
         "{err}"
     );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_scrub_of_parts_whose_group_may_have_no_number_in_its_user_namespace_exits_1() {
+    use std::os::unix::fs::PermissionsExt;
+    // (what a group of a part may do counts only where all others may do something else)
+    for (modes, group, exits) in [
+        ([0o640, 0o660], 2, 1),
+        ([0o640, 0o640], 1, 1),
+        ([0o640, 0o640], 0, 1),
+        ([0o644, 0o666], 2, 0),
+        ([0o600, 0o600], 2, 0),
+    ] {
+        // (and once where /proc/sys, which says what number stands for all that have none, is not shown)
+        for (active, hides) in [
+            ("s.tsvz.3", ""),
+            ("s.tsvz.8", ""),
+            ("s.tsvz.3", "mount -t tmpfs none /proc/sys && "),
+        ] {
+            let d = store("a\t1\na\t2\n");
+            let at = |name: &str| d.path().join(name);
+            fs::write(at("s.tsvz.2"), "b\t1\nb\t2\n").unwrap();
+            fs::write(at(active), "c\t3\n").unwrap();
+            let parts = ["s.tsvz", "s.tsvz.2"];
+            for (i, name) in parts.into_iter().enumerate() {
+                fs::set_permissions(at(name), fs::Permissions::from_mode(modes[i])).unwrap();
+                let group = if i == 0 { 1 } else { group };
+                if std::os::unix::fs::chown(at(name), None, Some(group)).is_err() {
+                    eprintln!("skipped: only root can give files to other groups");
+                    return;
+                }
+            }
+            // (one that has a number for this user alone)
+            let within = |run: &str| {
+                let mut within = Command::new("unshare");
+                within.args(["-U", "-r", "-m", "sh", "-c", &format!("{hides}exec {run}")]);
+                within.arg(env!("CARGO_BIN_EXE_tsvz")).current_dir(d.path());
+                within.output()
+            };
+            if !within("true").is_ok_and(|done| done.status.success()) {
+                eprintln!("skipped: no user namespaces here, or no mounts in them");
+                continue;
+            }
+            let done = within("\"$0\" scrub s.tsvz").unwrap();
+            let err = String::from_utf8_lossy(&done.stderr);
+            assert_eq!(done.status.code(), Some(exits), "{modes:?} {active}: {err}");
+            if exits == 1 {
+                assert!(err.contains("no number in this user namespace"), "{err}");
+                assert!(err.trim_end().ends_with("nothing was written"), "{err}");
+                let texts = parts.map(|name| file(d.path(), name));
+                assert_eq!(texts, ["a\t1\na\t2\n", "b\t1\nb\t2\n"]);
+            }
+            let rows = records(d.path(), &["read", "s.tsvz"]).1;
+            assert_eq!(rows, "a\t2\nb\t2\nc\t3\n");
+        }
+    }
 }
 
 #[test]

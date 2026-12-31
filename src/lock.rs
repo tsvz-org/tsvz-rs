@@ -12,7 +12,8 @@ use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, mpsc};
+use std::time::Duration;
 
 /// The write lock on one file, held until dropped.
 pub struct Guard<'f> {
@@ -55,16 +56,66 @@ fn gate() -> (MutexGuard<'static, Held>, &'static Condvar) {
 pub fn lock(file: &File) -> io::Result<Guard<'_>> {
     #[cfg(test)]
     let _waiting = Waiting::on(file)?;
-    let guard = if own(file, true)? {
-        Guard {
+    let taken = match at_once(file) {
+        true => Ok(true),
+        false => told_of_a_wait(|| own(file, true)),
+    };
+    let guard = match taken {
+        Ok(true) => Ok(Guard {
             file,
             classic: None,
-        }
-    } else {
-        lock_classic(file)?
+        }),
+        Ok(false) => told_of_a_wait(|| lock_classic(file)),
+        Err(e) => Err(e),
     };
+    let guard = guard.map_err(|e| match e.raw_os_error() {
+        Some(libc::ENOLCK) => io::Error::new(e.kind(), format!("{e}: {NO_SERVICE}")),
+        _ => e,
+    })?;
     ask_for_its_end(file);
     Ok(guard)
+}
+
+/// What a lock that is refused with ENOLCK comes from, and what ends it (run on NFSv3 mounts of CentOS 7 and Rocky 8). On a disk of the host's own no lock is.
+const NO_SERVICE: &str = "on NFS the lock service of this host or of the server is not running: start it (`systemctl start rpc-statd`), or mount with `nolock` where one host alone writes";
+
+/// Called once by each thread that has waited [`LONG_WAIT`] for a lock, and goes on waiting. Set by the command, which says so: where an NFS server's lock service
+/// cannot be reached such a wait has no end. The library itself says nothing.
+pub(crate) static WAITS: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// How long a lock is waited for before that is said: up to 1 to 3 s were measured for one beside busy writers.
+pub(crate) const LONG_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether the lock on `file` was free, and is taken. Asked where [`WAITS`] is to be told, as the thread for that takes a quarter as long as a whole `set`; and on a disk
+/// of the host's own alone, where this cannot hang.
+fn at_once(file: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    if WAITS.get().is_some() && crate::parts::on_own_disk(file) {
+        let kind = libc::F_WRLCK as libc::c_int;
+        return fcntl(file.as_raw_fd(), F_OFD_SETLK, kind).is_ok();
+    }
+    let _ = file;
+    false
+}
+
+/// `wait`, of which [`WAITS`] is told where it takes long. (By a thread of its own, which ends by itself: a kernel that waits for a server runs no
+/// signal's handler, and hangs in a lock that is not to be waited for, too. It is not waited for: where nobody reads what it says it can stand still, and
+/// this program has the lock by then. Where no thread can be had, or there is no room for one ([`crate::codec::limited`]), nothing is told.)
+fn told_of_a_wait<T>(wait: impl FnOnce() -> T) -> T {
+    let Some(tell) = WAITS.get().filter(|_| !crate::codec::limited()) else {
+        return wait();
+    };
+    let (done, waits) = mpsc::channel::<()>();
+    let tells = move || {
+        if waits.recv_timeout(LONG_WAIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+            tell();
+        }
+    };
+    // (it takes no signal, as it can still be there as a part is rewritten: a Ctrl-C would end the program through it)
+    let _ = crate::maint::uninterrupted(|_| std::thread::Builder::new().spawn(tells));
+    let got = wait();
+    drop(done);
+    got
 }
 
 /// Linux's SMB client goes on for a second with the size and times it has of a file, under the lock
@@ -89,6 +140,51 @@ pub(crate) fn end(mut file: &File, _nfs: bool) -> io::Result<u64> {
         let _ = again(F_OFD_SETLK).or_else(|_| again(libc::F_SETLK));
     }
     file.seek(SeekFrom::End(0))
+}
+
+/// No other program has this file open, and who opens it, as a shell does for each `>>`, waits until this is dropped ([`alone`]).
+pub(crate) struct Alone<'f>(&'f File);
+
+/// Have `file`, on a disk of this host's own ([`crate::parts::local`]), for this process alone; None where anything else has it open, another descriptor of
+/// this process too, or it is another user's, or this program handles the signal of [`lease`] itself: its handler would be called each time somebody waits.
+pub(crate) fn alone(file: &File) -> Option<Alone<'_>> {
+    let free = [libc::SIG_DFL, libc::SIG_IGN].contains(&on_signal(libc::SIGURG));
+    (free && lease(file, true)).then(|| Alone(file))
+}
+
+/// What this program does on `signal`: SIG_DFL, SIG_IGN, or a handler of its own.
+pub(crate) fn on_signal(signal: libc::c_int) -> libc::sighandler_t {
+    // SAFETY: an all-zero sigaction is valid, and this call only reads the one in force.
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut now);
+        now.sa_sigaction
+    }
+}
+
+/// Take a lease of `file`, or give it back. (Whoever waits for one has the kernel send this process a signal: SIGIO, which ends it, unless another is named.
+/// This one, SIGURG, is passed over. Named each time: a lease that is given back sets it back.)
+#[cfg(target_os = "linux")]
+fn lease(file: &File, takes: bool) -> bool {
+    const F_SETSIG: libc::c_int = 10; // (the libc crate does not name it)
+    let fd = file.as_raw_fd();
+    let kind = if takes { libc::F_WRLCK } else { libc::F_UNLCK };
+    // SAFETY: both only use the descriptor.
+    unsafe {
+        libc::fcntl(fd, F_SETSIG, libc::SIGURG) == 0 && libc::fcntl(fd, libc::F_SETLEASE, kind) == 0
+    }
+}
+
+/// Not looked for elsewhere.
+#[cfg(not(target_os = "linux"))]
+fn lease(_file: &File, _takes: bool) -> bool {
+    false
+}
+
+impl Drop for Alone<'_> {
+    fn drop(&mut self) {
+        lease(self.0, false);
+    }
 }
 
 /// [`lock`] by a classic POSIX lock, behind the in-process gate.
