@@ -1579,6 +1579,10 @@ impl Store {
     /// again.
     #[cfg(feature = "cli")]
     pub(crate) fn refresh_upto(&mut self, end: u64) -> Result<(), Error> {
+        // (one that was let go of is opened again: what was read of it is compared then, not read and replayed anew)
+        if self.last.is_none() {
+            self.last = self.parts.last().and_then(|p| File::open(&p.path).ok());
+        }
         self.refresh()?;
         if self.last_look().is_none_or(|at| at.size != end) {
             let options = Options {
