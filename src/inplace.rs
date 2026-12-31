@@ -178,9 +178,9 @@ struct Rules {
 }
 
 impl Rules {
-    /// Of the content `text`, as far as its first row.
-    fn of(form: Form, text: &[u8]) -> Rules {
-        let mut row = 0;
+    /// Of the content `text`, as far as its first row behind the first `head` bytes.
+    fn of(form: Form, text: &[u8], head: usize) -> Rules {
+        let mut row = head;
         while row < text.len() && matches!(text[row], b'#' | b'\r' | b'\n') {
             row = end_of_line(text, row);
         }
@@ -244,7 +244,7 @@ impl New {
             new.head = new.bytes.len();
             let rest = codec::encode_members(codec, &content[head..], size)?;
             new.bytes.extend(rest);
-            let rules = Rules::of(form, &content);
+            let rules = Rules::of(form, &content, head);
             let mut first = match rules.one {
                 true => content[head..].into(),
                 false => form.without_undone(&content[head..]),
@@ -298,6 +298,7 @@ impl First {
                 } else {
                     b""
                 },
+                0,
             ),
         };
         let Some(codec) = form.codec else {
@@ -1831,11 +1832,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_killed_scrub_of_a_compressed_store_keeps_the_rules() {
+    fn a_killed_scrub_keeps_the_rules_that_stand_before_the_first_row() {
         // The first member of the copy says them anew: one that only takes them off, for the copy to set them again, left a store without its defaults where a kill ended the copy there.
         let rows = set_again(900, 900, "", "");
-        let first = "#_defaults_#\td1\td2\n#_fill_empty_with_default_#\ttrue\n";
-        for name in names("s.tsvz").into_iter().filter(|n| *n != "s.tsvz") {
+        // So it did still, up to 0.2.16, with a compressed table, whose rules stand behind line 1.
+        let store = "#_defaults_#\td1\td2\n#_fill_empty_with_default_#\ttrue\n";
+        let table = "id\ta\tb\n#_defaults_#\td1\td2\n";
+        let stores = names("s.tsvz").into_iter().map(|name| (name, store));
+        let tables = names("t.tsv").into_iter().map(|name| (name, table));
+        for (name, first) in stores.chain(tables) {
             let dir = tempfile::tempdir().unwrap();
             let (p, r) = (dir.path().join(&name), dir.path().join(format!("r{name}")));
             let mut begun = held(&name, &(first.to_string() + &rows), false);
