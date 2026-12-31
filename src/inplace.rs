@@ -482,7 +482,7 @@ fn lay(file: &File, form: Form, text: &[u8], open: usize, at: usize) -> io::Resu
         None => ([shown, b"#_rewriting_#", &[form.delimiter]].concat(), b'#'),
         Some(_) => (Vec::new(), 0),
     };
-    let last = ((text.len() - 1) / PAGE * PAGE).max(at);
+    let last = (text.len().saturating_sub(1) / PAGE * PAGE).max(at); // (no text: a `clear` beside a line that is still to end)
     // (all, where `tail` goes on into the next page)
     let hidden = if end <= last / PAGE * PAGE + PAGE {
         last
@@ -1389,6 +1389,17 @@ pub(crate) mod tests {
             None => "key5\tnew",
             Some(_) => "key5\tnew\nkey5\tnew",
         }
+    }
+
+    #[test]
+    fn a_clear_beside_the_beginning_of_a_line_of_more_than_a_page_keeps_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        let half = format!("b\t{}", "x".repeat(5000));
+        std::fs::write(&p, format!("a\t1\n{half}")).unwrap();
+        let _writer = File::options().append(true).open(&p).unwrap();
+        clear(&p, &Options::default()).unwrap();
+        assert!(std::fs::read_to_string(&p).unwrap() == half);
     }
 
     #[test]
