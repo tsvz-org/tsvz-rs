@@ -134,12 +134,9 @@ impl Form {
     /// what takes off that one's rules, and the rules that `text` sets before `at`. (In a file of one column a key alone is a row, as a line of defaults is.)
     fn says(self, text: &[u8], at: usize) -> Vec<u8> {
         let mut says = b"\n".to_vec();
-        let (counts, one) = self.count_line(text);
+        let one = self.count_line(text).1;
         // (in a compressed store always: another program can set a rule before the copy is made, and it stands in front of it too then)
         if !one && (self.codec.is_some() && self.strict || self.rules_in(text).next().is_some()) {
-            if self.codec.is_some() {
-                says.extend_from_slice(&text[..counts]); // (a kill can leave it as the first line that is read)
-            }
             says.extend_from_slice(self.rules().join("\n").as_bytes());
             says.push(b'\n');
             self.rules_in(&text[..at])
@@ -186,6 +183,9 @@ pub(crate) struct New {
     pub list: bool,
     /// Of a compressed part: the same for its first copy.
     first: Vec<u8>,
+    /// Of a compressed loose file of several columns: how long the member of line 1 is. It goes over the old content first and is in no copy, where a program
+    /// that is given it as the header (TSVZ.py) takes it for a row, for good after a kill.
+    head: usize,
 }
 
 /// A first copy, and where in it a `#` stands until it is whole, with what is to go there ([`New::copy`]).
@@ -194,14 +194,21 @@ type FirstCopy = (Vec<u8>, Vec<(usize, u8)>);
 impl New {
     /// `content`, whole lines but for a loose file's last one; in a compressed part in members of `size` bytes.
     pub(crate) fn of(content: Vec<u8>, form: Form, size: usize) -> io::Result<New> {
-        let (mut bytes, mut first) = (content, Vec::new());
+        let (mut bytes, mut first, mut head) = (content, Vec::new(), 0);
         if let Some(codec) = form.codec {
-            let held = codec::encode_members(codec, &bytes, size)?;
-            first = codec::encode_member(codec, &form.says(&bytes, 0))?;
-            match form.copied(&bytes, 0) {
-                Cow::Owned(rows) => first.extend(codec::encode_members(codec, &rows, size)?),
-                Cow::Borrowed(_) => first.extend_from_slice(&held),
+            let (mut line, one) = form.count_line(&bytes);
+            let mut held = codec::encode_members(codec, &bytes[..line], usize::MAX)?;
+            if one || held.len() > PAGE || !bytes[..line].ends_with(b"\n") {
+                (line, held) = (0, Vec::new()); // (a line 1 that a kill could cut in two, or that says nothing of the columns)
             }
+            head = held.len();
+            let rest = codec::encode_members(codec, &bytes[line..], size)?;
+            first = codec::encode_member(codec, &form.says(&bytes, 0))?;
+            match form.copied(&bytes, line) {
+                Cow::Owned(rows) => first.extend(codec::encode_members(codec, &rows, size)?),
+                Cow::Borrowed(_) => first.extend_from_slice(&rest),
+            }
+            held.extend(rest);
             bytes = held;
         }
         Ok(New {
@@ -209,6 +216,7 @@ impl New {
             bytes,
             list: false,
             first,
+            head,
         })
     }
 
@@ -454,7 +462,13 @@ fn twice(
     meanwhile("copied");
     now.keep(file)?;
     let (text, open) = new.bytes.split_at(form.whole(&new.bytes));
-    lay(file, form, text, open.len(), at)?;
+    // (a compressed table's line 1 first: without it what is left of the old content can read as a list, and each deleted key as a row)
+    let head = if text.len() > PAGE { new.head } else { 0 };
+    if head > 0 {
+        write_at(file, &text[..head], 0)?;
+        synced(file)?;
+    }
+    lay(file, form, text, open.len(), at.max(head))?;
     synced(file)
 }
 
@@ -1388,6 +1402,35 @@ pub(crate) mod tests {
         match crate::name::split_codec(name).1 {
             None => "key5\tnew",
             Some(_) => "key5\tnew\nkey5\tnew",
+        }
+    }
+
+    #[test]
+    fn a_killed_scrub_of_a_table_brings_no_deleted_key_back_nor_a_second_header() {
+        // The deletions stand behind where the new content ends. In a compressed table the first of them was line 1 while the new content went over the old one: a key alone, so that the
+        // file read as one of a single column, where each deleted key is a row. And line 1 was in the first copy, a row to who is given it as the header.
+        let rows = set_again(900, 900, "", "");
+        let gone: String = (100..140).map(|i| format!("key{i}\n")).collect();
+        for name in ["t.tsv", "s.tsvz"].into_iter().flat_map(names) {
+            let dir = tempfile::tempdir().unwrap();
+            let (p, r) = (dir.path().join(&name), dir.path().join(format!("r{name}")));
+            let mut begun = held(&name, &("id\ta\tb\n".to_string() + &rows), false);
+            begun.extend(held(&name, &gone, true));
+            std::fs::write(&p, &begun).unwrap();
+            let made = recorded(|| drop(scrub(&p, &Options::default()).unwrap()));
+            assert!(made.len() > 5, "{name}: not in one page");
+            let mut n = 0;
+            kills(&begun, &made, &mut |state| {
+                let got = read(&r, &r, &state);
+                assert!(!got.contains_key("key100"), "{name}: kill {n}");
+                if let Some(codec) = crate::name::split_codec(&name).1.filter(|_| name.starts_with('t')) {
+                    let text = codec::items(codec, &state).unwrap();
+                    let text: Vec<u8> = text.iter().filter_map(|item| match item { codec::Item::Data(data) => Some(&data[..]), _ => None }).collect::<Vec<_>>().concat();
+                    let headers = text.split_inclusive(|&b| b == b'\n').filter(|line| *line == b"id\ta\tb\n").count();
+                    assert_eq!(headers, 1, "{name}: kill {n}");
+                }
+                n += 1;
+            });
         }
     }
 
