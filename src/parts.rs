@@ -453,7 +453,6 @@ impl DirTrust {
 /// let a clock stepped back repeat a timestamp. There the directory is listed. An error when
 /// the directory cannot be opened as one (a FIFO there is not waited on).
 fn ask(store: &Path) -> std::io::Result<Option<DirStamp>> {
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     #[cfg(test)]
     ASKED.with(|n| n.set(n.get() + 1));
@@ -461,9 +460,7 @@ fn ask(store: &Path) -> std::io::Result<Option<DirStamp>> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
         .open(dir_of(store))?;
-    // SAFETY: fstatfs reads the open descriptor and writes the struct it is given.
-    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatfs(dir.as_raw_fd(), &mut fs) } != 0 || !kept(&fs) {
+    if !place(&dir).0 {
         return Ok(None);
     }
     #[cfg(test)]
@@ -513,38 +510,41 @@ fn kept(fs: &libc::statfs) -> bool {
     )
 }
 
+/// Whether the file system of `file` is a local kernel one ([`kept`]), and whether it is NFS. Asked once for each device in a process: a network mount asks its server each time.
+fn place(file: &std::fs::File) -> (bool, bool) {
+    use std::{collections::BTreeMap, os::fd::AsRawFd, sync::Mutex};
+    static KNOWN: Mutex<BTreeMap<u64, (bool, bool)>> = Mutex::new(BTreeMap::new());
+    let Ok(dev) = file.metadata().map(|m| m.dev()) else {
+        return (false, false);
+    };
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    *known.entry(dev).or_insert_with(|| {
+        // SAFETY: an all-zero statfs is valid, and fstatfs only writes to it.
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        let asked = unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } == 0;
+        let nfs = cfg!(target_os = "linux") && fs.f_type as u32 == 0x6969;
+        (asked && kept(&fs), asked && nfs)
+    })
+}
+
 /// Whether `file` is on a local kernel file system ([`kept`]).
 #[cfg(target_os = "linux")]
 pub(crate) fn on_own_disk(file: &std::fs::File) -> bool {
-    use std::os::fd::AsRawFd;
     #[cfg(test)]
     if ON_NFS.with(|on| on.get()) {
         return false;
     }
-    // SAFETY: an all-zero statfs is valid, and fstatfs only writes to it.
-    unsafe {
-        let mut fs: libc::statfs = std::mem::zeroed();
-        libc::fstatfs(file.as_raw_fd(), &mut fs) == 0 && kept(&fs)
-    }
+    place(file).0
 }
 
-/// Whether `file` is on an NFS mount, told by one call (on such a mount it asks the server): for who takes a lock, each time.
-pub(crate) fn by_nfs(_file: &std::fs::File) -> bool {
+/// Whether `file` is on an NFS mount of Linux: for who takes a lock, each time.
+pub(crate) fn by_nfs(file: &std::fs::File) -> bool {
     #[cfg(test)]
     if ON_NFS.with(|on| on.get()) {
         return true;
     }
-    #[cfg(target_os = "linux")]
-    // SAFETY: an all-zero statfs is valid, and fstatfs only writes to it.
-    unsafe {
-        use std::os::fd::AsRawFd;
-        let mut fs: libc::statfs = std::mem::zeroed();
-        libc::fstatfs(_file.as_raw_fd(), &mut fs) == 0 && fs.f_type as u32 == 0x6969
-    }
-    #[cfg(not(target_os = "linux"))]
-    false
+    place(file).1
 }
-
 #[cfg(target_vendor = "apple")]
 fn kept(fs: &libc::statfs) -> bool {
     // SAFETY: f_fstypename is a NUL-terminated name within its array.
