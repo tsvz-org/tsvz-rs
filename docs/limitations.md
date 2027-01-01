@@ -322,7 +322,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: deferred
 - What the operator sees: a `pop`, `popitem` or `setdefault` that `tsvz serve` answers from a store of several parts on NFS reads all parts again while it holds the lock, so that other writers wait: where the
   last part is small beside what was just added to it, or after a request that looked at the files without the lock (with 100 MB of text 0.8 to 1.1 s at each `popitem`, 0.2.17: none; run with a stand-in for NFS).
-  The handler then also takes half as much memory again as 0.2.17's (2,000,000 rows in two parts: 864 MiB for 559).
+  The handler built with glibc (`cargo install`) then also takes half as much memory again as 0.2.17's (2,000,000 rows in two parts: 864 MiB for 559); the static binary does not.
 - The way out: keep such a store in one plain part.
 - Why: what the server followed without the lock is not trusted under it, and the earlier parts cannot be compared, only read again.
 - Revisit when: the next version.
@@ -332,7 +332,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: deferred
 - What the operator sees: a client that read a page of the file as another host was appending to it can keep zero bytes where those rows are. Then `popitem` exits 3 (empty) and `pop` exits 3 (missing) while the
   rows are in the file, and `setdefault` of a key can give its older row, for as long as the client keeps that page. Nothing is written and no row is lost, but a worker that stops at "empty" ends early.
-  `tsvz serve` does the same, and so does 0.2.17. Run with a stand-in for such a client alone.
+  `get`, `read`, `keys` and `len` go by that page too. `tsvz serve` does the same, and so does 0.2.17. Run with a stand-in for such a client alone.
 - The way out: run the workers on the file server, or on the one host that adds the rows.
 - Why: "empty" and "missing" are said without the lock, by what the client keeps; only under the lock is the file read past its pages. To ask under the lock first, each such call on NFS would take the write
   lock (and read a compressed store, or one of several parts, whole under it).
