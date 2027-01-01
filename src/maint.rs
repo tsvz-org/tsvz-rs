@@ -8,7 +8,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "cli")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::escape;
 use crate::inplace::{self, Beside, Form, New};
@@ -2124,6 +2124,12 @@ fn list_end(file: &File, codec: Option<Codec>, again: bool) -> io::Result<Option
     Ok(Some((if left { open } else { size }, size)))
 }
 
+/// How long a list has to be still for its last line to be given the end that it lacks. `printf 'job ' >> list; date >> list` adds a job with two commands, between which nobody has
+/// the list open: with the end given at once a `popitem first` broke 90 of 300 such jobs in two, whose commands ran 2 ms apart. 30 ms is what 0.2.17's trials took for a program to start between the two
+/// (none of 1,005 broken), and no more, as each job that is taken counts as a write.
+#[cfg(feature = "cli")]
+const FINISHED: Duration = Duration::from_millis(30);
+
 /// Rewrite a loose file of one column without the lines of some keys (its `delete`, `pop` and
 /// `popitem`), read, planned and written under the file's lock ([`loose::WithoutPlan`]). `keys` gives
 /// the keys, as a reader names them, given how far the file goes ([`list_end`]): what a `pop` takes is what is there then, and a row that comes
@@ -2184,9 +2190,18 @@ pub(crate) fn take_out(
             Some(None) => return Ok(Some(LooseDelete::Nothing)), // no line is one of the keys
             Some(Some(kept)) => kept,
         };
-        let Some(content) = write_kept(store, options, kept, took)? else {
+        let Some(mut content) = write_kept(store, options, kept, took)? else {
             continue; // the file changed between the reads
         };
+        // A last line without its end gets it, so that what `>>` adds next is a job of its own. Not one that its program can be within: where another has the list
+        // open, or between two commands that write one job ([`FINISHED`]).
+        let written = file.metadata().and_then(|now| now.modified()).ok();
+        if content.last().is_some_and(|b| *b != b'\n')
+            && written.is_some_and(|at| at.elapsed().is_ok_and(|age| age >= FINISHED))
+            && matches!(inplace::alone_or_not(&file), Some(Some(_)))
+        {
+            content.push(b'\n');
+        }
         between();
         // A damaged file is backed up by the rewrite itself, under its lock: an attempt that finds the file
         // changed makes no copy (one that a program without the lock overtakes later has made it).
@@ -4203,6 +4218,55 @@ mod tests {
         take_out(&p, &opts(), &mut false, &mut keys, &|_| ()).unwrap();
         unlocked(&p, "again\n")();
         assert_eq!(fs::read_to_string(&p).unwrap(), "a\nb\nagain\n");
+        parts::LEASES.with(|leases| leases.set(false));
+    }
+
+    #[cfg(all(feature = "cli", target_os = "linux"))]
+    #[test]
+    fn a_list_s_last_line_gets_its_end_as_a_job_in_front_goes() {
+        // (`popitem first`, `pop a`, `delete a`) The line was left as it was, and the next `echo d >> list` was joined to it: one job `cd`.
+        parts::LEASES.with(|leases| leases.set(true));
+        let dir = tempfile::tempdir().unwrap();
+        let (old, now) = (Duration::from_secs(1), Duration::ZERO);
+        for (name, held, age, left) in [
+            ("a.tsv", false, old, "b\nc\nd\n"),
+            ("b.tsv.gz", false, old, "b\nc\nd\n"),
+            // (somebody else has it open, who can be within that line)
+            ("c.tsv", true, old, "b\ncd\n"),
+            // (as between `printf c >> list` and `echo d >> list`, which write one job)
+            ("d.tsv", false, now, "b\ncd\n"),
+        ] {
+            let p = dir.path().join(name);
+            let codec = parts::unnumbered(&p).unwrap().codec;
+            let packed = |text: &[u8]| match codec {
+                Some(codec) => codec::encode_member(codec, text).unwrap(),
+                None => text.to_vec(),
+            };
+            fs::write(&p, packed(b"a\nb\nc")).unwrap();
+            let file = OpenOptions::new().write(true).open(&p).unwrap();
+            file.set_modified(std::time::SystemTime::now() - age).unwrap();
+            drop(file);
+            let other = held.then(|| File::open(&p).unwrap());
+            let mut keys = |_| Ok(vec!["a".to_string()]);
+            take_out(&p, &opts(), &mut false, &mut keys, &|_| ()).unwrap();
+            drop(other);
+            let mut file = OpenOptions::new().append(true).open(&p).unwrap();
+            file.write_all(&packed(b"d\n")).unwrap();
+            let now = fs::read(&p).unwrap();
+            let text = match codec {
+                Some(codec) => codec::items(codec, &now).unwrap().iter().fold(
+                    Vec::new(),
+                    |mut text, item| {
+                        if let codec::Item::Data(data) = item {
+                            text.extend_from_slice(data);
+                        }
+                        text
+                    },
+                ),
+                None => now,
+            };
+            assert_eq!(String::from_utf8(text).unwrap(), left, "{name}");
+        }
         parts::LEASES.with(|leases| leases.set(false));
     }
 
