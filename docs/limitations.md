@@ -12,8 +12,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   the file, or before it is done where the new content is no shorter: nothing that the read looks at changes meanwhile. That is
   microseconds on a local disk, and longer where the write is held up. Since TSVZ.py 5.31 and tsvz-rs 0.2.15 the file says every row at
   each step of a rewrite, so this is left beside older ones, and where a disk has no room for a second copy.) Compatibility needs nothing on Linux:
-  tsvz-rs's whole-file write lock conflicts with every 5.3 lock (its appends now also wait for Python readers,
-  since byte 0 is inside its whole-file lock: slower, not wrong). On macOS tsvz-rs takes `flock` as 5.3 does (since
+  tsvz-rs's write lock conflicts with every 5.3 lock (its appends now also wait for Python readers,
+  since byte 0 is inside it: slower, not wrong). On macOS tsvz-rs takes `flock` as 5.3 does (since
   0.2.0), which also excludes 5.2's `lockf` (TSVZ's macOS CI job checked it, 2026-11-04), so it holds there too.
 - Why: tsvz-rs follows TSVZ.py; the change is a lock-layer change of its own:
   - Readers would take READ: byte 0 shared on Linux, through the gate (byte 2 shared, let go of once byte 0 is held);
@@ -96,7 +96,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   host alone uses the share, through one mount, mount it with `nobrl`: the locks then stay in that mount, and the
   handler is reached.
 - Why: such a client turns a lock into one that keeps others from reading the bytes it covers: the `flock` a handler
-  holds on its pointer file, and the append's (§18.6), which covers bytes every read reads (the whole file in tsvz-rs,
+  holds on its pointer file, and the append's (§18.6), which covers bytes every read reads (all of them in tsvz-rs,
   byte 1 in TSVZ.py). A handler that locks a byte nobody reads was built for 0.2.6 and taken out: commands reached it,
   and its own reads could then fail beside an append. Measured on Samba 4.17 (2026-11-23).
 - Revisit when: someone serves a store on such a mount, or the layout of the store's locks changes, in both tools.
@@ -272,6 +272,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: the next version.
 - Noted: 2026-12-29.
 
+### On NFS a row can be lost where two hosts write to one store at the same moment
+- Kind: deferred
+- What the operator sees: a row that `tsvz set` or `append` wrote on one host, and told as written, is gone without a word where another host wrote to the store within the same millisecond or so. A test
+  program that takes the lock as `tsvz` does, in four loops on a client beside four on the file server, lost 3 of 38,220 rows on NFSv4.1 and none of 40,190 on NFSv3; `tsvz` itself none of 118,970. TSVZ.py does the same (5.36: 1 of 44,932).
+  Up to 0.2.16 more were lost, under zero bytes (README, "Upgrading to 0.2.17").
+- The way out: let one host write to the store.
+- Why: an NFS client asks its server for the file's size as it gets the lock, but an older answer, to another program's look at the file, can come in behind that one. It then takes the file for shorter than it
+  is, and writes over the other host's row.
+- Revisit when: the next version, which is to ask the server in a way that no older answer can undo.
+- Noted: 2027-01-01.
+
 ### A command on a compressed file can lose a block that begins while it is at work
 - Kind: deferred
 - What the operator sees: a command that writes waits for a block that a program is just writing (0.2.17), but a block that begins while the command is at work can be cut in two: exit 0, and the
@@ -342,13 +353,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: somebody loses a job so. To undo, the user says: "a last line is a job at once, as in 0.2.15".
 
 ### A `popitem first`, `pop KEY` or `delete` leaves a list's last line without its end
-- Kind: deferred
+- Kind: known limitation (proposed, not approved yet)
 - What the operator sees: of a list whose last line has no end (`printf 'a\nb\nc' > jobs.tsv`) these take their job and leave that line as it is, also where nobody else has the list open. What the next `>>` adds
   is joined to it (`echo d >> jobs.tsv`: one job `cd`). 0.2.15 and 0.2.16 do the same; TSVZ.py gives the line its end.
 - The way out: end each line, or add jobs with `tsvz append`.
-- Why: the rewrite keeps each line as the file has it.
-- Revisit when: the next version, 0.2.18.
-- Noted: 2026-12-31.
+- Why: a line without its end can be one that a script is still writing. A form that ended it once the list had been still for 30 ms was built and taken out (2027-01-01): it cut each job in two that a script
+  writes with a pause of 0.2 s within (60 of 60; without it none).
+- Revisit when: somebody is hit by it.
+- Proposed: 2027-01-01. Undo: "the line gets its end".
 
 ### Rows that `cp` or `>` writes into a file during its rewrite can be lost
 - Kind: known limitation (proposed, not approved yet)
