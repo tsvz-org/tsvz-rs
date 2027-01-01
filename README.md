@@ -155,21 +155,27 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 
 ## Upgrading to 0.2.18 from 0.2.17
 
-Upgrade if programs add rows to a compressed store (`gzip -c rows >> store`, or with bgzip, pbzip2 or pzstd) while `tsvz` commands write to it or a `scrub` runs. The store
+Upgrade if programs add rows to a compressed store on a disk of the host's own (`gzip -c rows >> store`, or with bgzip, pbzip2 or pzstd) while `tsvz` commands write to it or a `scrub` runs. The store
 format, handler protocol and documented library API are as before. Restart a running `tsvz serve`.
 
-**Worse than in 0.2.17:**
+**Worse than in 0.2.17,** beside such a program:
 
-- Beside such a program commands wait more often: for a block that has begun since they first looked, and for the rest of a line that comes in the next block (`popitem`s of four
-  workers took half as many rows a second, and none of the program's was lost). So a command waits 1 s behind a block that was just written and whose last line has no end
-  (`printf 'k\tv' | gzip -c >> store`), and a `set` or `append` to a list beside a loop of `printf "\njob" | gzip -c >> list` for three of its blocks.
+- A `set` or `append` now waits for the rest of a line that comes in the next block, for as long as blocks that end within a line go on. Beside blocks without a line end each 0.1 or 0.7 s a `set` waited over 30 s
+  (0.2.17: 0.5 ms), beside bgzip-like blocks of rows of some 50 bytes each 0.1 s up to 13 s. pbzip2, pzstd and bgzip before 1.17 cut their blocks so. TSVZ.py 5.38 waits too
+  ([docs/limitations.md](docs/limitations.md)).
+- A `popitem`, `pop`, `setdefault`, `delete` or `append -` waits so, and again for a block that has begun since it looked, three times at the most: a `popitem` from 500,000 rows beside 64 KB blocks each 0.1 s took
+  26 to 36 s (0.2.17: 1 s). Four workers' `popitem`s took two thirds as many rows a second as in 0.2.17.
+- A command waits 1 s behind a block just written whose last line has no end (`printf 'k\tv' | gzip -c >> store`), and a `set` or `append` to a list beside a loop of `printf "\njob" | gzip -c >> list` for three of
+  its blocks.
 
 **Better:**
 
-- **A block that begins while a command is at work stays whole too.** Beside blocks of 20 to 600 rows, 0 to 30 ms apart, `set`s one after another lost 1,500 of 849,000
-  rows (0.2.17: 53,500 of 845,000), `popitem`s none (1 in 9). What is left are some microseconds, and what goes through `tsvz serve` or the library ([docs/limitations.md](docs/limitations.md)).
-- **A `scrub` beside such a program is no longer refused** (`the store kept changing`, exit 1, 1 in 9) and leaves no `.damaged-` copy of a block that is only half written.
-- **A row that goes on in the next block of bgzip, pbzip2 or pzstd is no longer cut in two:** `set`s without a pause lost none of 184,000 rows (0.2.17: 2,700 of 190,000).
+- **A block that begins while a command is at work is waited for too.** Beside blocks of 20 to 600 rows written in pieces, 0 to 30 ms apart, `set`s one after another lost 600 of 700,000 rows (0.2.17: 46,000 of
+  710,000), and `popitem`s, of one worker or four, 3,700 of 1,470,000 (0.2.17: 156,000 of 1,430,000). A command that has waited three times writes into a block that has begun, as 0.2.17 did; `tsvz serve` and
+  the library do not wait.
+- **One `scrub` beside such a program is no longer refused** (`the store kept changing`, exit 1; 0.2.17 refused 1 in 10 to 1 in 5) and leaves no `.damaged-` copy of a block that is only half written.
+- **A row that goes on in the next block of bgzip, pbzip2 or pzstd is now waited for:** `set`s and `popitem`s beside such blocks lost 2 of 1,160,000 rows (0.2.17: 6,000 of 1,110,000, and 520 rows that nobody
+  wrote came up).
 
 ## Upgrading to 0.2.17 from 0.2.16
 

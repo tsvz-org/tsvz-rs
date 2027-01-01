@@ -1035,3 +1035,11 @@ entries go last, in the same commit as the change:
   right, and sends them whole, also where it has not seen what another host has appended.
 - Original design was wrong because: it took the widest lock for the safest. What a lock covers also tells a network file system what it may do with what it keeps.
 - Lesson: the range of a lock also tells a network file system what it may do with what it keeps, and each file system reads it in its own way (AFS keeps any lock but one on the whole file on its own host): change it only where it was run, and run two hosts beside each other before a store on a share is called safe.
+
+## 2027-01-01 A command that goes back to a wait does so a set number of times
+- Changed: before 0.2.18 was released, a command that reads the store, or appends what standard input gave it, was given three go-backs to its wait for a block, and then writes; a block that came
+  whole while the batch was compressed stays in front of it.
+- Why we had to change: beside a program that writes blocks without a pause a `popitem`, which reads the store anew after each wait, did not end, nor did a large `append -` into a compressed file;
+  0.2.17 wrote at once.
+- Original design was wrong because: it took a second look for free. It is not where what one turn does takes longer than the pause that the look needs: then every look finds the next block.
+- Lesson: before a step is made to go back and wait, say how often, and what it does after the last time.

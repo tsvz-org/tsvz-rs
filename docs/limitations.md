@@ -289,14 +289,26 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A command on a compressed file can lose a block that begins in the instant of its write
 - Kind: known limitation (proposed, not approved yet)
-- What the operator sees: a `tsvz` command that appends looks for a block once more under the lock (0.2.18; not on a network mount, nor in an `.lzma` store, where no command waits). One that begins between that look and the write, some microseconds, is still cut in two: exit 0, and
-  the rows of that block are gone. Beside blocks of 20 to 600 rows in 2 to 21 pieces, 0 to 30 ms between the blocks, in `.tsvz.gz` and `.tsv.zst`, `set`s one after another lost 1,479 of 848,641 rows
-  (0.2.17: 53,536 of 844,544), those of four programs 5,055 of 964,806 (132,780 of 935,485), `popitem`s none of 775,444 (83,649 of 776,044), four workers none either. A `scrub` loses one that begins as the
-  file is cut (968 of 1,918,000 rows beside 5,982 `scrub`s; 0.2.17: 33,270, and 609 of 5,416 refused), and more where several `scrub`s of one store run at once (10,455 of 1,132,000; 46,594). A `clear` loses
-  a block that begins while it reads, as in 0.2.17.
+- What the operator sees: a `tsvz` command that appends looks for a block once more under the lock (0.2.18; not on a network mount, nor in an `.lzma` store, where no command waits). One that begins between that look
+  and the write, some microseconds, is still cut in two: exit 0, and the rows of that block are gone. A command that reads the store, or `append -`, waits again for a block that has begun since three times at
+  most, and then writes as 0.2.17 did: beside blocks that follow one another faster than it is done it can still cut one. Beside blocks of 20 to 600 rows in 2 to 20 pieces, 0 to 30 ms between the blocks, in
+  `.tsvz.gz` and `.tsv.zst`, `set`s one after another lost 600 of 695,000 rows (0.2.17: 46,000 of 713,000), `popitem`s of one worker or four 3,700 of 1,465,000 (0.2.17: 156,000 of 1,432,000). Several `scrub`s of one
+  store at once still lose more (10,455 of 1,132,000; 0.2.17: 46,594). A `clear` loses a block that begins while it reads, as in 0.2.17.
 - The way out: `... | tsvz append s.tsvz.gz -`.
-- Why: a program that takes no lock can begin at any moment.
+- Why: a program that takes no lock can begin at any moment, and a command that waited for each such block never ended beside one that writes without a pause.
 - Revisit when: somebody loses a block so.
+- Proposed: 2027-01-01. Undo: "a command waits for each block".
+
+### Beside a stream of compressed blocks a command can wait for as long as it goes on
+- Kind: known limitation (proposed, not approved yet)
+- What the operator sees: a command that writes to a compressed store waits for the rest of a line that comes in the next block (0.2.18). Few blocks of pbzip2, pzstd and bgzip before 1.17 end a line, so beside
+  one that never pauses for 1 s a `set` waits until a block happens to end one, or until that program is done: beside 64 KB blocks of rows of some 50 bytes each 0.1 s up to 13 s, with rows of some 150 bytes
+  and a block each 0.5 s over 60 s, and beside blocks without a line end (a loop of `printf 'k\tv' | gzip -c >>` each 0.1 or 0.7 s) over 30 s, where the run was stopped. It says once after 5 s that it waits,
+  and holds no lock; no row is lost. A `popitem`, `pop`, `setdefault`, `delete` or `append -` waits so too, and then for a block begun since it looked, three times at most.
+- The way out: `... | tsvz append s.tsvz.gz -`, or take rows once that program is done.
+- Why: an append between two such blocks cuts a row in two. TSVZ.py 5.38 waits so too.
+- Revisit when: somebody waits so.
+- Proposed: 2027-01-01. Undo: "go on at a whole block".
 
 ### Beside a program that appends in blocks a read can miss a row, or see one that nobody wrote, while a `scrub` cuts the file
 - Kind: known limitation (proposed, not approved yet)
@@ -320,7 +332,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: what is left of the old content begins at a block, and there within a line. Only in a `.gz` file could something that ends that line stand in front of it, and there in front of each step of the write;
   in the other three it reads as damage.
 - Revisit when: somebody has such a row.
-- Noted: 2026-12-31.
+- Noted: 2026-12-31. Undo: "a kill leaves no piece of a row".
 
 ### What a killed program left at the end of a file can stay there
 - Kind: known limitation (proposed, not approved yet)
