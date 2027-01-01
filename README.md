@@ -155,7 +155,8 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 
 ## Upgrading to 0.2.17 from 0.2.16
 
-Upgrade if programs on more than one host write to one store on an NFS share, the file server itself among them, or if programs add rows to a compressed store on a disk of the host's own with
+Upgrade if programs on more than one host write to one store on an NFS share, the file server itself among them, and do so on each host that writes: what goes wrong is done by the client that has an
+older version. Upgrade too if programs add rows to a compressed store on a disk of the host's own with
 `gzip -c rows >> store` while `tsvz` commands write to it. Job lists work as in 0.2.16, but
 where the system gives no leases (`fs.leases-enable=0`): there a last line without its end is a job at once, also behind another. The store format, handler protocol
 and documented library API are as before. Restart a running `tsvz serve`.
