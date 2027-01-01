@@ -517,6 +517,10 @@ fn kept(fs: &libc::statfs) -> bool {
 #[cfg(target_os = "linux")]
 pub(crate) fn on_own_disk(file: &std::fs::File) -> bool {
     use std::os::fd::AsRawFd;
+    #[cfg(test)]
+    if ON_NFS.with(|on| on.get()) {
+        return false;
+    }
     // SAFETY: an all-zero statfs is valid, and fstatfs only writes to it.
     unsafe {
         let mut fs: libc::statfs = std::mem::zeroed();
@@ -584,6 +588,17 @@ pub(crate) fn served(file: &std::fs::File) -> bool {
         Some("fuse.mergerfs") => branch(file).is_some_and(|kept| served(&kept)),
         kind => kind.is_some_and(|kind| SERVED.contains(&kind)),
     }
+}
+
+/// [`served`], for what asks at every command: a disk of the host's own is told by one call. (The mount's type takes two files of /proc, which made a `set` in
+/// a loop on a local disk about a third slower.)
+#[cfg(feature = "cli")]
+pub(crate) fn served_off_own_disk(file: &std::fs::File) -> bool {
+    #[cfg(target_os = "linux")]
+    if on_own_disk(file) {
+        return false;
+    }
+    served(file)
 }
 
 /// Whether a rewrite asks for room for what goes over the old content of `file` too, beside the copy's: on btrfs and ZFS, and in an overlay on

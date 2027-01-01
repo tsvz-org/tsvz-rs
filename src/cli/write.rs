@@ -30,7 +30,8 @@ const LOOKS: Duration = Duration::from_millis(1);
 /// waits: it holds rows that it has taken, and others wait for it.)
 ///
 /// The last member has to be whole, or the file at rest: a killed program left that. At rest is one that nothing has come to for [`inplace::LONGEST`], or, by its time,
-/// for twice that, as this can be a second old as it is set. Beside programs that keep writing whole blocks this goes at the third look that finds one, whatever has come since. Not waited for where lines are taken out of a file of one column: such a block stays where it is
+/// for twice that, as this can be a second old as it is set. Beside programs that keep writing whole blocks this goes at the third look that finds one, whatever has come since.
+/// Nothing is waited for where a server keeps the store. Not waited for where lines are taken out of a file of one column: such a block stays where it is
 /// ([`maint::take_out`]).
 pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
     let (reads, takes) = match ctx.args.op.as_str() {
@@ -42,6 +43,13 @@ pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
     };
     if reads {
         ctx.records = Some(given(ctx)?);
+    }
+    // Not where a server keeps the store ([`parts::served_off_own_disk`]: NFS, SMB, Lustre): there a command does not wait, as in 0.2.16, and nothing of the store is opened or listed
+    // before it is written to, as a look would do over the network, ahead of the lock.
+    if parts::unnumbered(&ctx.store).is_ok_and(|part| part.codec.is_some())
+        && File::open(parts::dir_of(&ctx.store)).is_ok_and(|dir| parts::served_off_own_disk(&dir))
+    {
+        return Ok(());
     }
     let rewrites = ctx.args.op == "scrub"; // (it writes the store's own file or an older part, never the newest of several)
     let begun = Instant::now();
@@ -578,6 +586,27 @@ mod tests {
         ready(&mut ctx).unwrap();
         crate::write::another_program(|_| ());
         assert_eq!(looks.get(), 6);
+    }
+
+    #[test]
+    fn nothing_of_a_store_is_looked_at_before_it_is_written_to_where_a_server_keeps_it() {
+        // (see `ready`)
+        let block = codec::encode_member(Codec::Gzip, b"a\t1\n").unwrap();
+        for op in [&["set", "b", "2"][..], &["scrub"]] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz.gz");
+            let mut argv = vec![op[0], p.to_str().unwrap()];
+            argv.extend(&op[1..]);
+            let mut ctx = command(&argv);
+            std::fs::write(&p, &block[..block.len() / 2]).unwrap(); // (a look would wait a second for its rest)
+            let listed = parts::listings();
+            parts::ON_NFS.with(|on| on.set(true));
+            crate::write::another_program(|at| panic!("{at}"));
+            ready(&mut ctx).unwrap();
+            crate::write::another_program(|_| ());
+            parts::ON_NFS.with(|on| on.set(false));
+            assert_eq!(parts::listings(), listed, "{argv:?}");
+        }
     }
 
     #[test]
