@@ -164,6 +164,8 @@ pub(crate) struct Ctx {
     pub out: BufWriter<StdoutLock<'static>>,
     /// The records of a `set`, `append` or `delete`, once they are read ([`write::given`]).
     pub records: Option<Vec<Record>>,
+    /// How long the store's last compressed part was as the wait for a block ended ([`write::ready`]).
+    pub rest: u64,
 }
 
 impl Ctx {
@@ -217,6 +219,7 @@ impl Ctx {
             warn,
             out: BufWriter::with_capacity(1 << 16, std::io::stdout().lock()),
             records: None,
+            rest: 0,
         })
     }
 

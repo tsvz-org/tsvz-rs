@@ -463,7 +463,12 @@ pub struct Writer {
     fsync: bool,
     warn: Option<WarnFn>,
     dirs: parts::DirTrust,
+    /// Of a command: how long the active compressed part was as its wait for a block ended, and that wait ([`Writer::behind`]).
+    rest: Option<(u64, Box<Rest>)>,
 }
+
+/// Waits for a block that another program is writing into a store: how long the part was as that ended.
+type Rest = dyn Fn() -> u64 + Send + Sync;
 
 impl Writer {
     pub fn open(store: impl AsRef<Path>) -> Result<Writer, Error> {
@@ -476,7 +481,16 @@ impl Writer {
             fsync: false,
             warn: None,
             dirs: parts::DirTrust::default(),
+            rest: None,
         })
+    }
+
+    /// Have `wait` go on, which found the active compressed part at rest as it was `rest` bytes long, where a block has begun since. (Neither this library nor a server waits:
+    /// others stand behind them.)
+    #[cfg(feature = "cli")]
+    pub(crate) fn behind(mut self, rest: u64, wait: Box<Rest>) -> Writer {
+        self.rest = Some((rest, wait));
+        self
     }
 
     /// What an earlier writer of the store learnt of its directory ([`Writer::dirs_known`]),
@@ -581,7 +595,7 @@ impl Writer {
         // before found it, a name that opens another file than it names). So an append waits as long as
         // others go on, as it does for the lock. Only a store with no part yet is created: a part's name
         // is never made anew once it has gone.
-        let mut unsettled: Option<End> = None;
+        let mut unsettled: Option<End> = self.rest.as_ref().map(|(rest, _)| (*rest, None));
         // Where the name did not lead to the file that it opened: the stamps of that file and of what the
         // name led to, and since when they have been so.
         let mut elsewhere: Option<([Option<parts::Stamp>; 2], Instant)> = None;
@@ -734,14 +748,23 @@ impl Writer {
                     }
                 } else {
                     let size = file.metadata().map_err(io)?.len();
-                    let open = match part.codec {
-                        // Looked at, not taken for open: the newline would count in a checksum segment
-                        // that goes on over the appends (§15.4). Taken so where it cannot be read.
-                        Some(codec) if self.format.strict && !batch.payload.is_empty() => {
+                    let looks = self.format.strict && !batch.payload.is_empty();
+                    let since = self.rest.is_some() && unsettled != Some((size, None));
+                    let within = match part.codec {
+                        Some(codec) if looks || since => {
                             codec::ends_within_line(codec, &file, size)
-                                .map_or(true, |within| within == Some(true))
                         }
-                        _ => size > 0,
+                        _ => Ok(Some(size > 0)),
+                    };
+                    // (a block that has come since the command looked for one: an append would break it, or the line that goes on in the next)
+                    if since && matches!(within, Ok(None | Some(true))) {
+                        return Ok(Turn::Unsettled((size, None)));
+                    }
+                    // Looked at, not taken for open: the newline would count in a checksum segment
+                    // that goes on over the appends (§15.4). Taken so where it cannot be read.
+                    let open = match looks {
+                        true => within.map_or(true, |within| within == Some(true)),
+                        false => size > 0,
                     };
                     (size, open)
                 };
@@ -777,6 +800,12 @@ impl Writer {
                         stored(text, batch, &part)?
                     }
                 };
+                // (one that began during that look, which takes as long as the last block is large)
+                meanwhile("encoded");
+                let begun = || file.metadata().is_ok_and(|now| now.len() != start);
+                if self.rest.is_some() && part.codec.is_some() && begun() {
+                    return Ok(Turn::Unsettled((start, None)));
+                }
                 let ask = !guard.classic(); // (closing a copy of the descriptor would let go of that lock)
                 Writer::write_batch(&file, path, &bytes, start, batch.fsync, ask)?;
                 // The part's stamp is this append's only where the part grew by that and nothing else:
@@ -812,9 +841,14 @@ impl Writer {
                 }
                 Turn::Nothing => return Ok(None),
                 Turn::Unsettled(end) => {
-                    unsettled = Some(end);
                     meanwhile("waited");
-                    std::thread::sleep(HOLD_STILL);
+                    unsettled = Some(match &self.rest {
+                        Some((_, wait)) if part.codec.is_some() => (wait(), None),
+                        _ => {
+                            std::thread::sleep(HOLD_STILL);
+                            end
+                        }
+                    });
                 }
             }
         }
@@ -878,7 +912,7 @@ pub(crate) fn another_program(act: impl FnMut(&str) + 'static) {
 }
 
 /// Where another program can come between two steps of an append, for a test ([`MEANWHILE`]): once the
-/// parts are `listed`, the part `opened`, or found `gone`, its size `sized`, the last member of a block that is waited for `decoded`, and while a file that did not
+/// parts are `listed`, the part `opened`, or found `gone`, its size `sized`, the last member of a block that is waited for `decoded`, what is to be written `encoded`, and while a file that did not
 /// hold still is `waited` for. And of a rewrite ([`crate::inplace`]): as it looks whether another program appends (`waits`) and has the
 /// server asked (`asks`), once its room is `tried` and its end `looked` at, as it `places` the first copy, that `copied` and the content `written`,
 /// without room the old content `kept` before it is written over, and, before each look for what came, as it `cuts` the file, as it waits for

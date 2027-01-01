@@ -9,15 +9,19 @@ use std::time::{Duration, Instant};
 use crate::cli::output::Printer;
 use crate::cli::{Ctx, NoSigpipe};
 use crate::escape::is_marker_key;
+use crate::name::Format;
 use crate::ops::{self, Out, Plan};
 use crate::store::first_count;
 use crate::write::{Record, Writer, encode_record};
-use crate::{Error, Scope, Store, Warning, codec, inplace, lock, maint, parts};
+use crate::{Error, Scope, Store, WarnFn, Warning, codec, inplace, lock, maint, parts};
 
 fn writer(ctx: &Ctx) -> Result<Writer, Error> {
+    let (store, op) = (ctx.store.clone(), ctx.args.op.clone());
+    let (format, warn) = (ctx.format, ctx.warn.clone());
     Ok(Writer::open(&ctx.store)?
         .warnings(Some(ctx.warn.clone()))
-        .delimiter(ctx.args.delimiter))
+        .delimiter(ctx.args.delimiter)
+        .behind(ctx.rest, Box::new(move || rest(&store, &op, format, &warn))))
 }
 
 /// How long [`ready`] waits before it looks again. (A `popitem` that rewrites a `.zst` list looks like a block that comes: with 10 ms between the looks two `append`s in a loop
@@ -33,41 +37,45 @@ const LOOKS: Duration = Duration::from_millis(1);
 /// for twice that, as this can be a second old as it is set. Not waited for where lines are taken out of a file of one column: such a block stays where it is
 /// ([`maint::take_out`]).
 pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
-    let (reads, takes) = match ctx.args.op.as_str() {
-        "set" | "append" => (true, false),
-        "delete" => (true, true),
-        "pop" | "popitem" => (false, true),
-        "setdefault" | "scrub" | "clear" => (false, false),
-        _ => return Ok(()),
-    };
-    if reads {
+    if ["set", "append", "delete"].contains(&ctx.args.op.as_str()) {
         ctx.records = Some(given(ctx)?);
     }
-    let rewrites = ctx.args.op == "scrub"; // (it writes the store's own file or an older part, never the newest of several)
+    ctx.rest = rest(&ctx.store, &ctx.args.op, ctx.format, &ctx.warn);
+    Ok(())
+}
+
+/// The wait of [`ready`] for a command `op` on `store`: how long the compressed part was as it ended, 0 where there is none.
+fn rest(store: &Path, op: &str, format: Format, warn: &WarnFn) -> u64 {
+    let takes = match op {
+        "delete" | "pop" | "popitem" => true,
+        "set" | "append" | "setdefault" | "scrub" | "clear" => false,
+        _ => return 0,
+    };
+    let rewrites = op == "scrub"; // (it writes the store's own file or an older part, never the newest of several)
     let begun = Instant::now();
     let (mut size, mut since, mut told) = (None, begun, false);
     loop {
         // (what cannot be looked at here fails as it is written to, which says so. A compressed store's folder is listed for an append, whose newest part can be a
         // numbered one beside the store's own file, as it is for a store without that file: a plain one is not listed, which in a folder of 20,000 files would about
         // double a `set`)
-        let named = parts::unnumbered(&ctx.store).ok();
+        let named = parts::unnumbered(store).ok();
         let last = named
             .filter(|part| (rewrites || part.codec.is_none()) && part.path.is_file())
-            .or_else(|| parts::list(&ctx.store).ok()?.pop());
+            .or_else(|| parts::list(store).ok()?.pop());
         let Some((path, codec)) = last.and_then(|part| Some((part.path, part.codec?))) else {
-            return Ok(());
+            return 0;
         };
         let file = File::open(&path).and_then(|file| Ok((file.metadata()?, file)));
         let Ok((now, file)) = file else {
-            return Ok(());
+            return 0;
         };
         let age = now.modified().ok().and_then(|at| at.elapsed().ok());
         let mut rests = age.is_some_and(|age| age >= 2 * inplace::LONGEST);
         let mut again = false;
         if !rests && size != Some(now.len()) {
             size = Some(now.len());
-            let cells = || first_count(&file, now.len(), Some(codec), ctx.format.delimiter, false);
-            rests = takes && !ctx.format.strict && matches!(cells(), Ok(None | Some(1))) || {
+            let cells = || first_count(&file, now.len(), Some(codec), format.delimiter, false);
+            rests = takes && !format.strict && matches!(cells(), Ok(None | Some(1))) || {
                 let end = codec::ends_within_line(codec, &file, now.len());
                 crate::write::meanwhile("decoded");
                 // (a whole member counts only if nothing has come since: another block can have begun while a large one was looked at)
@@ -79,13 +87,13 @@ pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
             since = Instant::now(); // (from here on: the look at a large member takes longer than the second)
         }
         if rests || since.elapsed() >= inplace::LONGEST {
-            return Ok(());
+            return now.len();
         }
         if !told && begun.elapsed() >= lock::LONG_WAIT {
             told = true;
             NoSigpipe::for_good(); // (else this would end the write that waits, where standard error's reader has gone)
             let seconds = lock::LONG_WAIT.as_secs();
-            (ctx.warn)(&Warning {
+            warn(&Warning {
                 part: path,
                 offset: None,
                 message: format!(
@@ -138,7 +146,7 @@ pub(crate) fn delete(ctx: &mut Ctx) -> Result<i32, Error> {
             })
             .collect();
         let options = ctx.options(Scope::All);
-        match maint::delete_loose(&ctx.store, &options, &keys)? {
+        match maint::delete_loose(writer(ctx)?, &ctx.store, &options, &keys)? {
             maint::LooseDelete::Appended(n) => ctx.info(&format!("appended {n} tombstones")),
             maint::LooseDelete::Rewrote => {
                 ctx.info("rewrote the file without the lines of those keys")
@@ -539,6 +547,54 @@ mod tests {
         assert!(std::fs::metadata(&p).unwrap().len() > 1000);
     }
 
+    #[test]
+    fn a_block_that_begins_while_a_command_is_at_work_stays_whole() {
+        // A `popitem` reads the store first, and a `scrub` all of it: a program begins a block meanwhile, of which the look before that says nothing.
+        let block = |rows: &str| codec::encode_member(Codec::Gzip, rows.as_bytes()).unwrap();
+        let whole = block("a\t1\nb\t2\n");
+        let next = block(&(0..9).map(|i| format!("k{i}\tv\n")).collect::<String>());
+        for (args, begins, goes_on, rows) in [
+            (&["set", "x", "1"][..], "opened", "waited", 12),
+            (&["set", "x", "1"], "encoded", "waited", 12),
+            (&["setdefault", "x", "1"], "opened", "waited", 12),
+            (&["delete", "a"], "opened", "waited", 10),
+            (&["pop", "a"], "opened", "waited", 10),
+            (&["popitem", "first"], "encoded", "waited", 10),
+            (&["scrub"], "", "written", 11),
+            (&["scrub"], "kept", "written", 11),
+        ] {
+            for name in ["s.tsvz.gz", "s.tsv.gz"] {
+                let dir = tempfile::tempdir().unwrap();
+                let p = dir.path().join(name);
+                let all = [&args[..1], &[p.to_str().unwrap()], &args[1..]].concat();
+                let mut ctx = command(&all);
+                std::fs::write(&p, [&whole[..], &block("a\t0\na\t1\n")].concat()).unwrap();
+                ready(&mut ctx).unwrap();
+                let add = {
+                    let p = p.clone();
+                    move |piece: &[u8]| {
+                        let mut file = File::options().append(true).open(&p).unwrap();
+                        std::io::Write::write_all(&mut file, piece).unwrap();
+                    }
+                };
+                let mut pieces = vec![next[9..].to_vec(), next[..9].to_vec()];
+                if begins.is_empty() {
+                    add(&pieces.pop().unwrap());
+                }
+                crate::write::another_program(move |at| {
+                    if at == begins && pieces.len() == 2 || at == goes_on && pieces.len() == 1 {
+                        add(&pieces.pop().unwrap());
+                    }
+                });
+                assert_eq!(ctx.on_files().unwrap(), 0, "{all:?}");
+                crate::write::another_program(|_| ());
+                let store = Store::open(&p, crate::Options::default()).unwrap();
+                let damaged = store.incomplete() || store.lossy().is_some();
+                assert_eq!((store.len(), damaged), (rows, false), "{all:?} {begins}");
+                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1); // (no copy of damage)
+            }
+        }
+    }
     #[test]
     fn a_scrub_and_a_clear_wait_for_a_block_that_is_being_written() {
         // One between two pieces of a block lost the rest of the block's rows.

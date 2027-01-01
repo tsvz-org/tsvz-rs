@@ -324,11 +324,12 @@ impl Took {
     /// where it is to be read again: it does not begin with the bytes that were read; it, or what was read, ends
     /// within a line or a member; or it was written to and is no longer, as where a program that takes no lock copies
     /// another file over it; or a rewrite was killed there, before it went over what was read: its first copy ([`crate::inplace`]) stands behind that then, and says the
-    /// same rows again.
+    /// same rows again. `keep`: it all stays behind the new content as it is, in a compressed part also a member that is not all there yet, or that ends within a line.
     pub(crate) fn appended<'b>(
         &self,
         stamp: &Stamp,
         now: &'b [u8],
+        keep: bool,
     ) -> std::io::Result<Option<Cow<'b, [u8]>>> {
         let size = usize::try_from(self.stamp.size).unwrap_or(usize::MAX);
         let Some((read, rest)) = now.split_at_checked(size) else {
@@ -344,18 +345,26 @@ impl Took {
         }
         // (behind a part that held nothing, the header that another program began it with would be a comment)
         let (mut text, mut whole) = (Cow::Borrowed(rest), !self.open && size > 0);
+        let mut cut = false;
         if let Some(codec) = self.codec {
             let mut lines = Vec::new();
             codec::read_items(codec, rest, &mut |item| {
                 match item {
-                    Item::Data(out) => lines.extend_from_slice(&out),
+                    Item::Data(out) if !cut => lines.extend_from_slice(&out),
+                    // (not the zero bytes of a place for a copy)
+                    Item::CutShort { offset, out } if keep && !cut && rest[offset] != 0 => {
+                        cut = true;
+                        lines.extend_from_slice(&out);
+                    }
+                    Item::Break if cut => {}
                     _ => whole = false,
                 }
                 whole
             })?;
             text = lines.into();
         }
-        whole &= text.ends_with(b"\n");
+        let goes_on = cut || self.codec.is_some() && !text.is_empty();
+        whole &= text.ends_with(b"\n") || keep && goes_on;
         // (a page of empty lines stands behind such a copy, or, but for a row that came in between, before one of TSVZ.py's; in a compressed part of
         // zero bytes, behind ours alone)
         let blank = if self.codec.is_some() { 0 } else { b'\n' };
