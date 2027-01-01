@@ -161,8 +161,8 @@ with `>>` while `tsvz` commands write to it or a `scrub` runs. The store format,
 **Worse than in 0.2.17:**
 
 - On NFS a `pop`, `popitem` or `setdefault` reads the store from the server once more, under the lock: with 100 MB it holds that for 0.3 s (0.2.17: 0.02), with 1 MB as long as before. A compressed
-  store, or one of several parts, is read whole under the lock: 1 to 1.3 s for 100 MB of text, and a `popitem` there takes twice as long (2.6 s, 0.2.17: 1.3; run with a stand-in for NFS). `tsvz serve`
-  holds the lock so at each `popitem` from a compressed store, and can from one of several parts (0.2.17: not at all).
+  store, or one of several parts, is read whole under the lock: a `popitem` from a `.tsvz.gz` with 100 MB of text holds it 1.2 s and takes 2.3 s (0.2.17: 0.05 s and 1.2 s), from two parts 0.9 s and
+  2.3 s (run with a stand-in for NFS). `tsvz serve` holds the lock so at each `popitem` from a compressed store, and can from one of several parts (0.2.17: not at all).
 - In a compressed store of two or more columns a command waits for up to 1 s where the last block ends within a line, for the block that ends it: beside bgzip before 1.17 and pbzip2, where 0.2.17 cut
   that line in two, and also where a script writes its blocks without a line end or with it in front, where 0.2.17 cut none (`printf "\nk\tv" | gzip -c >> store`; beside such a loop without a pause four
   workers' `popitem`s took 7 rows a second, 0.2.17: 90). End each block with its line end (`printf "k\tv\n" | gzip -c >> store`), and no command waits so. Nor does one in a list of one column.
