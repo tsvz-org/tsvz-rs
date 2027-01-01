@@ -275,8 +275,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### On NFS a row can be lost where two hosts write to one store at the same moment
 - Kind: deferred
 - What the operator sees: a row that `tsvz set` or `append` wrote on one host, and told as written, is gone without a word where another host wrote to the store within the same millisecond or so. A test
-  program that takes the lock as `tsvz` does, in four loops on a client beside four on the file server, lost 3 of 38,220 rows on NFSv4.1 and none of 40,190 on NFSv3; `tsvz` itself none of 118,970. TSVZ.py does the same (5.36: 1 of 44,932).
+  program that takes the lock as `tsvz` does, in four loops on a client beside four on the file server, lost 3 of 38,220 rows on NFSv4.1 and none of 40,190 on NFSv3; `tsvz set` itself none of 118,970. TSVZ.py does the same (5.36: 1 of 44,932).
   So can the deletion that a `delete`, `pop` or `popitem` wrote: the row is there again, and another worker can be given it a second time (by the code, not run).
+  And beside a `popitem`, `pop` or `delete` that takes rows from the store on another host: of the jobs that `tsvz append` added to a list on the file server while a client's `popitem`s took from it 4 of 14,251 were gone on NFSv3 (2 with 0.2.16, 2 with
+  0.2.17), none of 24,417 on NFSv4.1; TSVZ.py 5.36 and 5.38 lost none of 83,575 so.
   Up to 0.2.16 more were lost, under zero bytes (README, "Upgrading to 0.2.17").
 - The way out: let one host write to the store.
 - Why: an NFS client asks its server for the file's size as it gets the lock, but an older answer, to another program's look at the file, can come in behind that one. It then takes the file for shorter than it
