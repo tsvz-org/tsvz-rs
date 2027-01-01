@@ -11,7 +11,7 @@ use crate::cli::{Ctx, NoSigpipe};
 use crate::escape::is_marker_key;
 use crate::name::Format;
 use crate::ops::{self, Out, Plan};
-use crate::store::first_count;
+use crate::store::is_list;
 use crate::write::{Record, Writer, encode_record};
 use crate::{Error, Scope, Store, WarnFn, Warning, codec, inplace, lock, maint, parts};
 
@@ -21,53 +21,45 @@ fn writer(ctx: &Ctx) -> Result<Writer, Error> {
     let writer = Writer::open(&ctx.store)?
         .warnings(Some(ctx.warn.clone()))
         .delimiter(ctx.args.delimiter);
-    // A command that reads the store, or appends what standard input gave it, takes long before it writes, and a program without a pause has begun its next block by then: it
-    // goes back so often and no more. One row is written at once, and finds a moment between two blocks.
-    let long = !matches!(op.as_str(), "set" | "append") || ctx.args.args == ["-"];
-    let times = if long { GO_BACKS } else { u32::MAX };
     Ok(match ctx.rest {
-        Some(found) => writer.behind(
-            found,
-            times,
-            Box::new(move || rest(&store, &op, format, &warn)),
-        ),
+        Some((found, lines)) => {
+            let wait = move || rest(&store, &op, format, &warn, lines);
+            writer.behind(found, lines, Box::new(wait))
+        }
         None => writer,
     })
 }
 
-/// How many times in all such a command goes back to its wait for a block, before it writes as the part is then, as 0.2.17 does at once: beside a program whose blocks end within lines
-/// without a pause a `popitem`, which reads the store anew each time, never ended, nor did a large `append -` beside one that writes the line end first. Three, as the wait takes three looks
-/// and three such blocks.
-const GO_BACKS: u32 = 3;
-
 /// How long [`ready`] waits before it looks again. (A `popitem` that rewrites a `.zst` list looks like a block that comes: with 10 ms between the looks two `append`s in a loop
 /// beside one `popitem` wrote 212 jobs a second, with 1 ms 600; 0.2.16 691.)
 const LOOKS: Duration = Duration::from_millis(1);
-
-/// After how many blocks in a row that begin with a line end, each behind one that ends within a line, their program is taken to write the line end first (`printf "\njob" | gzip -c >>`):
-/// each line is whole then. Text that is cut at a count of bytes does so by chance: TSVZ.py measured that 3 of 1,500 waits ended so within a row of 20 bytes, none of 500 within one of 50.
-const ENDS_FIRST: u32 = 3;
 
 /// Before anything of a command that appends, or rewrites the store, is opened, locked or asked of a handler: read what a `set`, `append` or `delete` is given, and wait for a block that
 /// another program is just writing to the end of a compressed store (`gzip -c rows >> store`, in pieces), which an append or a rewrite between two of them would break, and all
 /// its rows with it. A Ctrl-C or a kill meanwhile leaves everything as it was, and a file that is put in this one's place is the one written to. (A handler never
 /// waits: it holds rows that it has taken, and others wait for it.)
 ///
-/// The last member has to be whole and end a line (bgzip, pbzip2 and pzstd end one anywhere, and the rest of that line comes in the next), or the file at rest: a killed program left that. At rest is one that nothing has come to for [`inplace::LONGEST`], or, by its time,
+/// The last member has to be whole, or the file at rest: a killed program left that. At rest is one that nothing has come to for [`inplace::LONGEST`], or, by its time,
 /// for twice that, as this can be a second old as it is set. Beside programs that keep writing whole blocks this goes at the third look that finds one, whatever has come since.
+/// Where its text ends within a line (bgzip before 1.17, pbzip2 and pzstd end a block anywhere, and the rest of that line comes in the next), the next one is waited for, under the lock too
+/// ([`Writer::behind`]), but no more once [`inplace::LONGEST`] has passed since the command began; nor in a job list, whose last line often has no end, and stays so with each `popitem` that
+/// writes the list anew. (Beside a bgzip that is fed as fast as it writes, one block in some 50 ends a line, by chance, and one comes each 5 ms: most such waits end well within the second. Without
+/// that end a command waited for as long as such a program wrote on.)
 /// Nothing is waited for where a server keeps the store, nor in an `.lzma` one. Not waited for where lines are taken out of a file of one column: such a block stays where it is
 /// ([`maint::take_out`]).
 pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
     if ["set", "append", "delete"].contains(&ctx.args.op.as_str()) {
         ctx.records = Some(given(ctx)?);
     }
-    ctx.rest = rest(&ctx.store, &ctx.args.op, ctx.format, &ctx.warn);
+    let lines = Instant::now() + inplace::LONGEST;
+    let found = rest(&ctx.store, &ctx.args.op, ctx.format, &ctx.warn, lines);
+    ctx.rest = found.map(|found| (found, lines));
     Ok(())
 }
 
 /// The wait of [`ready`] for a command `op` on `store`: how long the compressed part was as it ended, 0 where there is no part yet. None where nothing is waited for: a store
-/// that a server keeps, an `.lzma` part, a plain one. The command then looks for no block, also under the lock ([`Writer::behind`]).
-fn rest(store: &Path, op: &str, format: Format, warn: &WarnFn) -> Option<u64> {
+/// that a server keeps, an `.lzma` part, a plain one. The command then looks for no block, also under the lock ([`Writer::behind`]). `lines`: until when the rest of a line is waited for.
+fn rest(store: &Path, op: &str, format: Format, warn: &WarnFn, lines: Instant) -> Option<u64> {
     let takes = match op {
         "delete" | "pop" | "popitem" => true,
         "set" | "append" | "setdefault" | "scrub" | "clear" => false,
@@ -84,8 +76,7 @@ fn rest(store: &Path, op: &str, format: Format, warn: &WarnFn) -> Option<u64> {
     let begun = Instant::now();
     let (mut size, mut since, mut told) = (None, begun, false);
     let mut behind = 0; // the looks in a row that found a whole member with something come behind it
-    // Where the last whole block that ends within a line ends, and how many in a row begin with a line end.
-    let (mut within, mut firsts) = (None, 0);
+    let mut whole = false; // (at the last look, whether its text ends a line or not)
     loop {
         // (what cannot be looked at here fails as it is written to, which says so. A compressed store's folder is listed for an append, whose newest part can be a
         // numbered one beside the store's own file, as it is for a store without that file: a plain one is not listed, which in a folder of 20,000 files would about
@@ -117,34 +108,23 @@ fn rest(store: &Path, op: &str, format: Format, warn: &WarnFn) -> Option<u64> {
         let mut again = false;
         if !rests && size != Some(now.len()) {
             size = Some(now.len());
-            let cells = || first_count(&file, now.len(), Some(codec), format.delimiter, false);
-            rests = takes && !format.strict && matches!(cells(), Ok(None | Some(1))) || {
+            let list = || is_list(&file, now.len(), codec, format);
+            rests = takes && list() || {
                 let end = codec::ends_within_line(codec, &file, now.len());
                 crate::write::meanwhile("decoded");
                 // (a whole member counts if nothing has come since: another block can have begun while a large one was looked at. Not for ever: where others write whole blocks faster
                 // than a look takes, as on a slow mount, no look has nothing behind it, and this waited for as long as they wrote. So it counts all the same at the third such look in
                 // a row: a program that writes a block in pieces is seldom found whole three times running)
-                let whole = match end {
-                    Ok(Some(true)) => {
-                        let first = |at| codec::begins_a_line(codec, &file, at).unwrap_or(false);
-                        firsts = if within.is_some_and(first) {
-                            firsts + 1
-                        } else {
-                            0
-                        };
-                        within = Some(now.len());
-                        firsts >= ENDS_FIRST
-                    }
-                    end => !matches!(end, Ok(None)),
-                };
+                whole = !matches!(end, Ok(None));
                 let same = file.metadata().is_ok_and(|after| after.len() == now.len());
                 behind = if whole && !same { behind + 1 } else { 0 };
                 again = behind > 0;
-                whole && (same || behind == 3)
+                whole &= same || behind >= 3;
+                whole && (!matches!(end, Ok(Some(true))) || list())
             };
             since = Instant::now(); // (from here on: the look at a large member takes longer than the second)
         }
-        if rests || since.elapsed() >= inplace::LONGEST {
+        if rests || since.elapsed() >= inplace::LONGEST || whole && Instant::now() >= lines {
             return Some(now.len());
         }
         if !told && begun.elapsed() >= lock::LONG_WAIT {
@@ -747,13 +727,8 @@ mod tests {
                 &["a\t1\nb\t", "22\nc", "\t3\n"],
                 "a\t1\nb\t22\nc\t3\n",
             ),
-            // (`printf "\njob" | gzip -c >>`: none of its blocks ends a line, and the fourth is not waited for)
-            (
-                &["set", "x"],
-                "jobs.tsv.gz",
-                &["a", "\nb", "\nc", "\nd", "\ne"],
-                "a\nb\nc\nd\nx\n",
-            ),
+            // (not in a job list, whose last line often has no end)
+            (&["set", "x"], "jobs.tsv.gz", &["a\nb", "\nc"], "a\nb\nx\n"),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join(name);
@@ -784,6 +759,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_rest_of_a_line_is_waited_for_a_second_at_most() {
+        // Beside a program that writes on, and whose blocks end within a line, a command waited until one happened to end one: for as long as that program went on.
+        let block = |rows: &str| codec::encode_member(Codec::Gzip, rows.as_bytes()).unwrap();
+        for op in [&["set", "x", "1"][..], &["popitem"], &["scrub"], &["clear"]] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz.gz");
+            let mut ctx = command(&[&op[..1], &[p.to_str().unwrap()], &op[1..]].concat());
+            std::fs::write(&p, block("a\t1\nb")).unwrap();
+            let (file, more, begun) = (p.clone(), block("b"), Instant::now());
+            // (also as the command is about to write)
+            crate::write::another_program(move |at| {
+                let comes = ["waits", "encoded"].contains(&at);
+                if comes && begun.elapsed() < 20 * inplace::LONGEST {
+                    std::thread::sleep(Duration::from_millis(50));
+                    adds(&file, &more);
+                }
+            });
+            ready(&mut ctx).unwrap();
+            if ["set", "popitem"].contains(&op[0]) {
+                assert_eq!(ctx.on_files().unwrap(), 0, "{op:?}");
+            }
+            crate::write::another_program(|_| ());
+            let took = begun.elapsed();
+            assert!(
+                took >= inplace::LONGEST && took < 10 * inplace::LONGEST,
+                "{op:?}: {took:?}"
+            );
+        }
+    }
+
     /// Add `bytes` to the file at `path`, as a program that takes no lock does.
     fn adds(path: &Path, bytes: &[u8]) {
         let mut file = File::options().append(true).open(path).unwrap();
@@ -791,14 +797,21 @@ mod tests {
     }
 
     /// Run the command `args` (its store `p` behind the operation) beside a program that does `comes` at each step that it is told of: how often the command went back for a block.
-    /// (`-` stands for a standard input that gave the row `x 1`.)
-    fn beside(args: &[&str], p: &Path, mut comes: impl FnMut(&str) + 'static) -> usize {
+    /// (`-` stands for a standard input that gave the row `x 1`.) The second for the rest of a line has passed by then, or lasts for a minute, with `early`.
+    fn beside(
+        args: &[&str],
+        p: &Path,
+        early: bool,
+        mut comes: impl FnMut(&str) + 'static,
+    ) -> usize {
         let all = [&args[..1], &[p.to_str().unwrap()], &args[1..]].concat();
         let mut ctx = command(&all);
         if args.ends_with(&["-"]) {
             ctx.records = Some(vec![Record::from_args("x", &["1".into()])]);
         }
         ready(&mut ctx).unwrap();
+        let lines = Instant::now() + 60 * u32::from(early) * inplace::LONGEST;
+        ctx.rest = ctx.rest.map(|(rest, _)| (rest, lines));
         let waited = Rc::new(Cell::new(0));
         let seen = waited.clone();
         crate::write::another_program(move |at| {
@@ -827,22 +840,21 @@ mod tests {
             let p = dir.path().join("s.tsvz");
             std::fs::write(&p, "a\t1\n").unwrap();
             std::fs::write(dir.path().join("s.tsvz.7.gz"), &part).unwrap();
-            assert_eq!(beside(args, &p, |_| ()), 0, "{args:?}");
+            assert_eq!(beside(args, &p, true, |_| ()), 0, "{args:?}");
         }
     }
 
     #[test]
-    fn a_command_that_takes_long_goes_back_for_a_block_three_times_at_most() {
-        // Beside a program whose next line had begun each time the command came it went back for ever: a `popitem` read the store anew each time, and met the next one.
+    fn a_command_goes_back_for_a_block_three_times_at_most() {
+        // Beside a program whose next block had begun each time the command came it went back for ever: a `popitem` read the store anew each time, and met the next one.
         let block = |rows: &str| codec::encode_member(Codec::Gzip, rows.as_bytes()).unwrap();
-        for (args, times) in [
-            (&["popitem", "first"][..], 3),
-            (&["pop", "a"], 3),
-            (&["setdefault", "x", "1"], 3),
-            (&["delete", "a"], 3),
-            (&["append", "-"], 3),
-            // (one row is written at once, and waits for as long as it takes)
-            (&["set", "x", "1"], 5),
+        for args in [
+            &["popitem", "first"][..],
+            &["pop", "a"],
+            &["setdefault", "x", "1"],
+            &["delete", "a"],
+            &["append", "-"],
+            &["set", "x", "1"],
         ] {
             for name in ["s.tsvz.gz", "s.tsv.gz"] {
                 let dir = tempfile::tempdir().unwrap();
@@ -850,21 +862,21 @@ mod tests {
                 std::fs::write(&p, block("a\t1\n")).unwrap();
                 let came = Rc::new(Cell::new(0));
                 let (file, count, mut half) = (p.clone(), came.clone(), false);
-                // The beginning of a line has come as each turn opens the part, and its end comes as the command waits for it.
-                let waited = beside(args, &p, move |at| match at {
+                // Half a block has come as each turn opens the part, and its rest comes as the command waits for it.
+                let waited = beside(args, &p, true, move |at| match at {
                     "opened" if !half && count.get() < 5 => {
                         half = true;
                         count.set(count.get() + 1);
-                        adds(&file, &block(&format!("k{}\tv", count.get())));
+                        adds(&file, &block(&format!("k{}\tv\n", count.get()))[..9]);
                     }
                     "waits" if half => {
                         half = false;
-                        adds(&file, &block("\n"));
+                        adds(&file, &block(&format!("k{}\tv\n", count.get()))[9..]);
                     }
                     _ => {}
                 });
-                assert_eq!(waited, times, "{args:?} {name}");
-                // (no line of the program's is cut: the last write has a line end in front)
+                assert_eq!(waited, 3, "{args:?} {name}");
+                // (the three that it waited for are whole)
                 let mut text = Vec::new();
                 for item in codec::items(Codec::Gzip, &std::fs::read(&p).unwrap()).unwrap() {
                     if let codec::Item::Data(data) = item {
@@ -873,8 +885,7 @@ mod tests {
                 }
                 let text = String::from_utf8(text).unwrap();
                 assert!(
-                    came.get() >= 4
-                        && (1..=came.get()).all(|n| text.contains(&format!("k{n}\tv\n"))),
+                    came.get() >= 4 && (1..=3).all(|n| text.contains(&format!("k{n}\tv\n"))),
                     "{args:?} {name}: {text:?}"
                 );
             }
@@ -886,26 +897,30 @@ mod tests {
         // A large batch into a loose compressed file was compressed anew, under the lock, for each small block that came meanwhile: beside a program that added one every few
         // milliseconds it never ended.
         let block = |rows: &str| codec::encode_member(Codec::Gzip, rows.as_bytes()).unwrap();
-        for (name, comes, turns, rows) in [
-            ("s.tsv.gz", "k\tv\n", 0, 3),
-            ("s.tsvz.gz", "k\tv\n", 0, 3),
-            // (the line end first, as `printf "\njob" | gzip -c >>` writes it: a loose file's batch begins with one too)
-            ("s.tsv.gz", "\nk\tv", 0, 3),
-            // (a strict store's begins with none here, and behind this block it would be joined to its line)
-            ("s.tsvz.gz", "\nk\tv", 1, 3),
-            // (a block that ends within a line and does not begin with one, as bgzip cuts them: its line goes on in the next, and the batch would cut it)
-            ("s.tsv.gz", "k\tv\nm\t", 1, 4),
+        for (name, comes, early, turns) in [
+            ("s.tsv.gz", "k\tv\n", true, 0),
+            ("s.tsvz.gz", "k\tv\n", true, 0),
+            // (a block that ends within a line, as bgzip cuts them: the rest of that line comes as the command waits for it)
+            ("s.tsv.gz", "k\tv\nm\t", true, 1),
+            ("s.tsvz.gz", "k\tv\nm\t", true, 1),
+            // (after its first second it waits for no such rest: a loose file's batch begins with a line end, a strict store's is made anew with one)
+            ("s.tsv.gz", "\nk\tv", false, 0),
+            ("s.tsvz.gz", "\nk\tv", false, 1),
+            // (not in a job list: `printf "\njob" | gzip -c >>` writes the line end first)
+            ("jobs.tsv.gz", "k\nm", true, 0),
+            ("jobs.tsv.gz", "\nk", true, 0),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join(name);
-            std::fs::write(&p, block("a\t1\n")).unwrap();
+            let list = name.starts_with("jobs");
+            std::fs::write(&p, block(if list { "a\n" } else { "a\t1\n" })).unwrap();
             let (file, mut came, mut rest) = (p.clone(), false, comes.ends_with('\t'));
-            let waited = beside(&["set", "x", "1"], &p, move |at| match at {
+            let set = &["set", "x", "1"][..if list { 2 } else { 3 }];
+            let waited = beside(set, &p, early, move |at| match at {
                 "encoded" if !came => {
                     came = true;
                     adds(&file, &block(comes));
                 }
-                // (the rest of that line, as the command waits for it)
                 "waits" if came && rest => {
                     rest = false;
                     adds(&file, &block("7\n"));
@@ -915,7 +930,35 @@ mod tests {
             assert_eq!(waited, turns, "{name} {comes:?}");
             let store = Store::open(&p, crate::Options::default()).unwrap();
             let damaged = store.incomplete() || store.lossy().is_some();
+            let rows = if comes.contains('m') { 4 } else { 3 };
             assert_eq!((store.len(), damaged), (rows, false), "{name} {comes:?}");
+        }
+    }
+
+    #[test]
+    fn a_block_that_begins_during_the_last_look_before_the_write_stays_whole() {
+        // That look takes as long as the block that came before is large.
+        let block = |rows: &str| codec::encode_member(Codec::Gzip, rows.as_bytes()).unwrap();
+        let (whole, next) = (block("k\tv\n"), block("m\tw\nn\tw\n"));
+        for name in ["s.tsvz.gz", "s.tsv.gz"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(name);
+            std::fs::write(&p, block("a\t1\n")).unwrap();
+            let steps = [
+                ("encoded", whole.clone()),
+                ("decoded", next[..9].to_vec()),
+                ("waited", next[9..].to_vec()),
+            ];
+            let (file, mut steps) = (p.clone(), steps.into_iter().peekable());
+            let waited = beside(&["set", "x", "1"], &p, true, move |at| {
+                if let Some((_, bytes)) = steps.next_if(|(step, _)| *step == at) {
+                    adds(&file, &bytes);
+                }
+            });
+            assert_eq!(waited, 1, "{name}");
+            let store = Store::open(&p, crate::Options::default()).unwrap();
+            let damaged = store.incomplete() || store.lossy().is_some();
+            assert_eq!((store.len(), damaged), (5, false), "{name}");
         }
     }
 
@@ -923,7 +966,7 @@ mod tests {
     fn a_row_that_could_not_be_printed_is_put_back_without_a_wait() {
         // It went behind the block that the command's own wait waits for, and was in no file until that ended.
         let mut ctx = command(&["pop", "s.tsvz.gz", "a"]);
-        ctx.rest = Some(5);
+        ctx.rest = Some((5, Instant::now()));
         assert!(print_taken(&mut ctx, |_| Err(Error::Refused("closed".into()))).is_err());
         assert_eq!(ctx.rest, None);
     }

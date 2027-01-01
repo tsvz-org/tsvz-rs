@@ -693,6 +693,12 @@ pub(crate) fn first_count(
     Ok(cells.or_else(|| count(&last, framer.tail_after_bom())))
 }
 
+/// Whether the compressed part `file` is a job list: a loose file of one column, or with no line yet, as far as its first `size` bytes say.
+pub(crate) fn is_list(file: &File, size: u64, codec: Codec, format: Format) -> bool {
+    let cells = || first_count(file, size, Some(codec), format.delimiter, false);
+    !format.strict && matches!(cells(), Ok(None | Some(1)))
+}
+
 /// Whether the first lines of `part` look like a snapshot part's (§19.10.1): its first committed
 /// line, or its second after a comment, is `#_snapshot_#` without a value. Only the start of the
 /// part is read, a page at a time, until those lines say yes or no (a compressed one's before its

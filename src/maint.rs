@@ -846,7 +846,7 @@ fn attempt(
     );
     between();
     // As far as the command found the only part whole, where that waited for a block ([`Options::upto`]): one that has begun since is no damage, and stays as a row that comes does.
-    let upto = options.upto.filter(|_| !multi).or(Some(u64::MAX));
+    let upto = options.upto.or(Some(u64::MAX));
     let as_far = |options| Options { upto, ..options };
     // A loose file is planned in this read, and written in a second (`write_kept`).
     let plan =
@@ -3240,6 +3240,13 @@ mod tests {
                 "s.tsvz.gz",
                 gz("a\t1\nb"),
                 [gz("a\t1\nb"), gz("\t2\n")].concat(),
+                false,
+            ),
+            // a member that is not whole with another behind it, which a killed program left
+            (
+                "s.tsvz.gz",
+                gz("a\t1\n"),
+                [gz("a\t1\n"), half.clone(), gz("c\t3\n")].concat(),
                 false,
             ),
         ] {
