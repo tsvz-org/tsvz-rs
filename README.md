@@ -155,8 +155,8 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 
 ## Upgrading to 0.2.17 from 0.2.16
 
-Upgrade if programs add rows to a compressed store with `gzip -c rows >> store` while `tsvz` commands write to it, or if a script writes each job into a list
-with two commands while workers keep the list empty. The store format, handler protocol and documented library API are as before. Restart a running `tsvz serve`.
+Upgrade if programs add rows to a compressed store with `gzip -c rows >> store` while `tsvz` commands write to it. Job lists work as in 0.2.16. The store format,
+handler protocol and documented library API are as before. Restart a running `tsvz serve`.
 
 **Worse than in 0.2.16:**
 
@@ -164,8 +164,6 @@ with two commands while workers keep the list empty. The store format, handler p
   it (it says so once after 5 s; killed meanwhile, it has written nothing), and 1 s behind a block that a killed program has just left. In a list of one column a
   `pop`, `popitem` or `delete` does not. A command within 2 s of a large block also reads that block (4.6 s for 250 MB of text in `.bz2`).
   A `set`, `append`, `delete`, `setdefault`, `pop` or `popitem` in a compressed store now lists its folder: some 2 ms more for each in a folder of 20,000 files.
-- On Linux, on a local disk, a `popitem` for a list's only job, or a `pop` of its last one, waits where that job has no line end (`printf job > jobs.tsv`) until the list has been
-  still for 30 ms, 1 s at most. 0.2.16 took the job at once.
 - A `tsvz serve` that runs as a container's own `nobody` (user 65534), where the container has numbers for only some users, serves that user alone: others read and
   write the files themselves, with a message.
 
@@ -176,9 +174,6 @@ with two commands while workers keep the list empty. The store format, handler p
   `scrub` is at work as long as it reads the store: beside a program that wrote a block each 2 to 30 ms, `set`s without a pause lost 12,000 of 227,000 rows (0.2.16: 142,000 of
   245,000), `popitem`s 12,000 of 207,000 (17,600 of 206,000). A `tsvz` command waits also where a `tsvz serve` has the store; a program that uses the library does not
   ([what is left](docs/limitations.md)): give your rows to `tsvz append` too (`... | tsvz append STORE -`).
-- **On Linux, on a local disk, a list's only job is hardly ever taken half any more where a script writes it with two commands** (`printf 'job ' >> jobs.tsv; date >> jobs.tsv`):
-  of a list that workers emptied as fast as it was filled one worker lost 1 of 823 such jobs and four 4 of 502 (0.2.16: 25 of 832 and 103 of 814), each given as two.
-  Where another job stands in front of it, such a job can be taken half as before: write it with one command (`echo "job $(date)" >> jobs.tsv`).
 - On a compressed list of many small blocks (one `gzip -c >>` for each job) a `popitem`, `pop` or `delete` takes no more processor time than with 0.2.15 again
   (0.2.16: about 40% more); and from a plain list whose last line has no end (`printf "\nJOB" >>`), while another program holds it open, a `popitem` takes 20 to
   40% less than with 0.2.16.

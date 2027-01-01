@@ -213,10 +213,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. (This sentence too is
   proposed, not approved yet.)
 
-  A job that a script writes with two commands (`printf 'job ' >> jobs.tsv; date >> jobs.tsv`) can be taken half, as nobody has the list open between the two. From 0.2.17 on a list's only job is
-  waited for, on a disk of the machine's own, until the list has been still for 30 ms, 1 s at most: of lists that workers emptied as fast as a bash script filled them one worker lost 1 of 823 such jobs, four 4 of 502 (0.2.16: 25 of 832 and 103 of 814).
-  As before such a job can be taken half where another stands in front of it, where more than 30 ms pass between the two commands, where it is longer than 4 KiB, and on ext3, whose file times are whole
-  seconds; and a `tsvz set` or `append` that comes between the two ends the line (proposed, not approved yet).
+  A job that a script writes with two commands (`printf 'job ' >> jobs.tsv; date >> jobs.tsv`) can be taken half, as nobody has the list open between the two: of lists that workers
+  kept empty one worker lost 25 of 832 such jobs and four 103 of 814, each given as two (0.2.16). The way out: one command for a job (`echo "job $(date)" >> jobs.tsv`), or `tsvz append`
+  (proposed, not approved yet). To undo, the user says: "tsvz waits for each last line as TSVZ.py does".
 
   The rows of a compressed block that such a program is writing in pieces (`gzip -c rows >> store`) are lost to an append, a `scrub` or a `clear` that comes between two of them:
   from 0.2.17 on only where a `tsvz serve` or a program that uses the library appends, where its program pauses for more than 1 s, on a share whose clock is 2 s behind, or in a compressed numbered part
@@ -337,7 +336,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation (proposed, not approved yet)
 - What the operator sees: on Linux, on a local disk, a `popitem` leaves a last line that has no end to another program that has the list open, a `tail -f` too, and gives the job in front of it. What the next `>>` adds
   is joined to that line, and two jobs become one that nobody wrote: with lists written by `'\n'.join(jobs)` and a worker that puts a failed job back with `echo "$job" >> jobs.tsv`, in all of 96 lists beside a
-  `tail -f`, in none of 96 without one. 0.2.16 does the same (and did so in 1 of 96 without one); 0.2.15 took that line first.
+  `tail -f`, in 1 of 96 without one (0.2.16, whose rule this is; 0.2.15 took that line first).
 - The way out: end each line, a list's last one too (`echo "$job" >> jobs.tsv`), or add jobs with `tsvz append`.
 - Why: a program that is within its line, and a finished list that somebody only reads, look the same.
 - Revisit when: somebody loses a job so. To undo, the user says: "a last line is a job at once, as in 0.2.15".
