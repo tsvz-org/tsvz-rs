@@ -1012,8 +1012,11 @@ entries go last, in the same commit as the change:
 - Why there and not under the lock: TSVZ.py's first form waited where the rows were already taken, and a kill or a file put in this one's place meanwhile lost them. A wait that holds nothing needs no guard.
 - Lesson: wait before you hold, open or promise anything; who already holds others' work does not wait.
 
-## 2026-12-31 A job line without its end is a job once the file is still
-- Changed: on a disk of the machine's own, the last line of a list that has no end is a job once the file has been still for 30 ms where nobody has it open (waited for where there is no other job, also where another worker has the list open); where nothing tells who has it open it is left while there is another job. A line of more than 4 KiB is taken as it stands.
-- Why we had to change: a shell that writes a job with two commands has the file open for neither of the gap, and the job was taken half.
+## 2026-12-31 A list's only job is waited for where it has no line end
+- Changed: on a disk of the machine's own, a `popitem` for a list's only job, or a `pop` of its last one, waits where that job has no line end until the list has been still for 30 ms, 1 s at most, also where another worker has the list open. A job of more than 4 KiB is taken as it stands.
+- Why we had to change: a shell that writes a job with two commands has the file open for neither of them in the gap, and of a list that workers keep empty the job was taken half.
 - Original design was wrong because: it took "nobody has it open" for "nothing more comes".
-- Lesson: that no program has a file open does not say that the writing is over: a writer can be between two commands.
+- What was tried and went back before it was released: the same wait for a last line behind other jobs, which was left there for 30 ms after each write. A `popitem` is a write too, so the line stayed for as long as workers took jobs without a pause, and a job
+  that one of them put back with `echo "$job" >>` was joined to it, both lost: in 32 of 96 lists written by `'\n'.join(jobs)`, where 0.2.16 lost two jobs in one and this none.
+- Lesson: that no program has a file open does not say that the writing is over: a writer can be between two commands. But a rule that is made for one script is run against every other that works today, beside the released version, before it is built: write
+  that table first. And what one's own writes set back is no clock.

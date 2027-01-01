@@ -201,23 +201,22 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   or `gzip -c >>` one worker lost none of 30,400. Several workers hold the list open for each other, so that no shell can be kept waiting: beside one that adds a job every 6 ms
   four lost 5 of 76,000 (0.2.15: 7 of 76,000). `tsvz append` loses none. Of a line that a shell writes in two pieces (bash's `printf "\nJOB"`: the line
   end first) the first can go alone, and two jobs then stand on one line, seldom: with four workers 1 pair in 76,000 such jobs (0.2.15: 1 as well; 7 in 60,000 on another
-  machine; proposed, not approved yet). On a share or a Mac, where nothing tells whether a program is within the last line, that line is a job as it
+  machine; proposed, not approved yet). On a share, a Mac or another user's file, where nothing tells whether a program is within the last line, that line is a job as it
   stands, as in 0.2.15: beside a program that writes each line in two halves, 1 ms apart, one worker lost 195 of 6,720 jobs so (0.2.15: 282 of 5,420), four 2,727 of 17,901
-  (2,662 of 17,641; proposed, not approved yet). On a disk of the machine's own, from 0.2.17 on, such a line is a job once the file has been still for 30 ms where nobody has it
-  open (a job that a script writes with two commands, `printf 'job ' >> jobs.tsv; date >> jobs.tsv`, can be taken half where more than that passes between them, where it is longer than 4 KiB, which is taken as before, or, seldom, where several workers take from the list: of one that
-  they emptied as fast as a bash script filled it one worker lost none of 1,005 such jobs, four 6 of 993; 0.2.16 144 of 1,005 and 410 of 995; where both commands are the shell's own, `printf` and `echo`, none
-  of 3,600 in either. A `tsvz set` or `append` that comes
-  between the two commands ends the line, and on ext3, whose file times are whole seconds, such a job is taken half, both as before), and in
-  another user's file, where that cannot be told, it is left while there is another job to take (proposed, not approved yet). There a `pop`, `popitem` or `delete` also goes on where 0.2.15 gave up (exit 1), as a job had come meanwhile. On NFS
+  (2,662 of 17,641; proposed, not approved yet). There a `pop`, `popitem` or `delete` also goes on where 0.2.15 gave up (exit 1), as a job had come meanwhile. On NFS
   (v3 and v4.1, CentOS 7, the shell on the same client, `echo JOB >>` and `printf "\nJOB" >>`, one worker and four) 10 of 3,684 jobs were lost, six of them as three joined pairs
   (0.2.15: 12 of 3,701, two pairs, and 6,402 calls refused); in another user's list beside `printf "\nJOB" >>` four workers lost 8 of 13,321 (0.2.15: 2 of 13,276, 54 calls refused;
   proposed, not approved yet). **On NFSv4.1 with CentOS 7 as the client several workers on one list can hang for minutes,** or end with `Bad file descriptor` or `Input/output error`
   (0.2.15 too): its kernel then fails to give back what the server had left to it (`nfs4_handle_delegation_recall_error` in its log). The way out: mount it as
   NFSv3 (none hung in five runs). `sysctl fs.leases-enable=0` on the server, before the share is mounted, ended it too (one run), but it takes the leases from every program of
-  that host: `tsvz` on its own disks then cuts a file as on a share; what a killed program left at the end stays there, and a last job without a line end is left while there is
-  another (proposed, not approved yet). In the instant of the cut (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
+  that host: `tsvz` on its own disks then cuts a file as on a share, and what a killed program left at the end stays there (proposed, not approved yet). In the instant of the cut (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
   a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. (This sentence too is
   proposed, not approved yet.)
+
+  A job that a script writes with two commands (`printf 'job ' >> jobs.tsv; date >> jobs.tsv`) can be taken half, as nobody has the list open between the two. From 0.2.17 on a list's only job is
+  waited for, on a disk of the machine's own, until the list has been still for 30 ms, 1 s at most: of lists that workers emptied as fast as a bash script filled them one worker lost 1 of 823 such jobs, four 4 of 502 (0.2.16: 25 of 832 and 103 of 814).
+  As before such a job can be taken half where another stands in front of it, where more than 30 ms pass between the two commands, where it is longer than 4 KiB, and on ext3, whose file times are whole
+  seconds; and a `tsvz set` or `append` that comes between the two ends the line (proposed, not approved yet).
 
   The rows of a compressed block that such a program is writing in pieces (`gzip -c rows >> store`) are lost to an append, a `scrub` or a `clear` that comes between two of them:
   from 0.2.17 on only where a `tsvz serve` or a program that uses the library appends, where its program pauses for more than 1 s, on a share whose clock is 2 s behind, or in a compressed numbered part
@@ -334,13 +333,23 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a program without `O_APPEND` writes at a place of its own, which a rewrite of the file does not move.
 - Revisit when: somebody loses a job so.
 
-### A `pop` or `popitem` makes a list's last job without a line end young again
+### Beside a program that has a list open, a job that `>>` adds can be joined to a last line without its end
 - Kind: known limitation (proposed, not approved yet)
-- What the operator sees: on Linux, on a local disk, such a job is left for 30 ms after the list was last written, and the rewrite of a `pop` or `popitem` is a write too. A loop of `popitem`s
-  without a pause takes it last (of `printf 'a\nb\nc' > jobs.tsv`: b, a, c; 0.2.16: c, b, a), a job that `>>` adds meanwhile is joined to it (`cd`), and a killed command of that loop can lose it.
-- The way out: end each line (`printf 'job\n'`, `echo`).
-- Why: the time of the file is all that says when its program last wrote. To tell a rewrite of its own apart, `tsvz` would have to keep state beside the list.
-- Revisit when: somebody loses a job so.
+- What the operator sees: on Linux, on a local disk, a `popitem` leaves a last line that has no end to another program that has the list open, a `tail -f` too, and gives the job in front of it. What the next `>>` adds
+  is joined to that line, and two jobs become one that nobody wrote: with lists written by `'\n'.join(jobs)` and a worker that puts a failed job back with `echo "$job" >> jobs.tsv`, in all of 96 lists beside a
+  `tail -f`, in none of 96 without one. 0.2.16 does the same (and did so in 1 of 96 without one); 0.2.15 took that line first.
+- The way out: end each line, a list's last one too (`echo "$job" >> jobs.tsv`), or add jobs with `tsvz append`.
+- Why: a program that is within its line, and a finished list that somebody only reads, look the same.
+- Revisit when: somebody loses a job so. To undo, the user says: "a last line is a job at once, as in 0.2.15".
+
+### A `popitem first`, `pop KEY` or `delete` leaves a list's last line without its end
+- Kind: deferred
+- What the operator sees: of a list whose last line has no end (`printf 'a\nb\nc' > jobs.tsv`) these take their job and leave that line as it is, also where nobody else has the list open. What the next `>>` adds
+  is joined to it (`echo d >> jobs.tsv`: one job `cd`). 0.2.15 and 0.2.16 do the same; TSVZ.py gives the line its end.
+- The way out: end each line, or add jobs with `tsvz append`.
+- Why: the rewrite keeps each line as the file has it.
+- Revisit when: the next version, 0.2.18.
+- Noted: 2026-12-31.
 
 ### Rows that `cp` or `>` writes into a file during its rewrite can be lost
 - Kind: known limitation (proposed, not approved yet)
@@ -364,9 +373,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: with room for the new content twice, a kill in a `scrub`, or in a `delete` or `pop` in a file of one column, leaves no
   other row missing, but for a job that another program is just adding (proposed, not approved yet): one written in two writes that part within its
   name (`find`, awk or Python through a buffer, a block of `gzip -c >>`) is lost, and its pieces are jobs; seldom, one at the end or the
-  start of a 4 KiB page of the file is lost or cut (in a model at 4 of 21,457 places of a kill; 0.2.15 at 74 of 22,027; from 0.2.17 on also where that job was
-  written within the last 30 ms without its line end: beside a program that writes the line end first, of 1,000 `popitem`s of six workers that were killed in their first 6 ms 39 lost a job, their own or
-  this one; 0.2.16 29), and in a compressed list
+  start of a 4 KiB page of the file is lost or cut (in a model at 4 of 21,457 places of a kill; 0.2.15 at 74 of 22,027), and in a compressed list
   that such a program writes line end first the job in front of the one being added can be lost with it (0.2.15 too). The job that a killed `pop` was taking is gone where it was out of
   the file and not yet printed: a moment on a local disk, some 1 s on a network mount beside a program that appends (0.2.16: 187 of 200 kills on NFSv3; proposed, not approved yet). In rare shapes a kill
   or a power cut can leave a row too many (a `.tsv.gz` job list whose last line has no end: `job1job1`), a
