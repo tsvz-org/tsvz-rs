@@ -467,8 +467,8 @@ pub struct Writer {
     rest: Option<(u64, Box<Rest>)>,
 }
 
-/// Waits for a block that another program is writing into a store: how long the part was as that ended.
-type Rest = dyn Fn() -> u64 + Send + Sync;
+/// Waits for a block that another program is writing into a store: how long the part was as that ended; None where nothing is waited for any more.
+type Rest = dyn Fn() -> Option<u64> + Send + Sync;
 
 impl Writer {
     pub fn open(store: impl AsRef<Path>) -> Result<Writer, Error> {
@@ -842,9 +842,18 @@ impl Writer {
                 Turn::Nothing => return Ok(None),
                 Turn::Unsettled(end) => {
                     meanwhile("waited");
-                    unsettled = Some(match &self.rest {
-                        Some((_, wait)) if part.codec.is_some() => (wait(), None),
-                        _ => {
+                    let found = match &self.rest {
+                        Some((_, wait)) if part.codec.is_some() => Some(wait()),
+                        _ => None,
+                    };
+                    unsettled = Some(match found {
+                        Some(Some(rest)) => (rest, None),
+                        // (nothing is waited for there any more: written as the next look finds it)
+                        Some(None) => {
+                            self.rest = None;
+                            end
+                        }
+                        None => {
                             std::thread::sleep(HOLD_STILL);
                             end
                         }

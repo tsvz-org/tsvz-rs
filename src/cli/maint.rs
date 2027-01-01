@@ -6,7 +6,7 @@ use crate::{Error, Scope};
 
 pub(crate) fn run(ctx: &mut Ctx, clear: bool) -> Result<i32, Error> {
     let mut options = ctx.options(Scope::All);
-    options.upto = Some(ctx.rest).filter(|rest| *rest > 0);
+    options.upto = ctx.rest.filter(|rest| *rest > 0);
     let outcome = if clear {
         maint::clear(&ctx.store, &options)?
     } else {
