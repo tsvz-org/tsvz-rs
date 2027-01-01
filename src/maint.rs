@@ -241,7 +241,7 @@ fn stamp(path: &Path) -> Result<Stamp, Error> {
 /// would be in the way: a classic one goes with the first close of a read, and one on an SMB share of
 /// an older Linux client keeps the reads out. The part is then locked to be written only.
 fn lock_to_read<'f>(file: &'f File, path: &Path) -> Result<Option<lock::Guard<'f>>, Error> {
-    let held = lock::lock_to_rewrite(file).map_err(|e| Error::io(path, e))?;
+    let held = lock::lock(file).map_err(|e| Error::io(path, e))?;
     Ok(Some(held).filter(|held| !held.classic() && readable(path)))
 }
 
@@ -346,7 +346,7 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
         Some(held) => held,
         None => {
             opened = open_to_rewrite(path)?;
-            lock::lock_to_rewrite(&opened).map_err(io)?
+            lock::lock(&opened).map_err(io)?
         }
     };
     let file = held.file();
@@ -520,7 +520,7 @@ fn backup(
         Some(held) => (held.file(), None),
         None => {
             opened = open_to_rewrite(path)?;
-            (&opened, Some(lock::lock_to_rewrite(&opened).map_err(io)?))
+            (&opened, Some(lock::lock(&opened).map_err(io)?))
         }
     };
     let Some(now) = held_now(path, file, took, false, true)? else {

@@ -98,24 +98,11 @@ fn gate() -> (MutexGuard<'static, Held>, &'static Condvar) {
 /// until the first guard is dropped. Nothing in the crate does either; each caller opens its own
 /// `File`.
 pub fn lock(file: &File) -> io::Result<Guard<'_>> {
-    taken(file, false)
-}
-
-/// [`lock`], for who reads the file and then writes over it. An NFS client can have read its last page by an old size meanwhile, for another program: zero bytes stand there for
-/// the rows that came since, and a new size drops no page while the file is open to be written. Taken once more, now that the size is right, the lock drops them ([`end`]).
-pub(crate) fn lock_to_rewrite(file: &File) -> io::Result<Guard<'_>> {
-    taken(file, true)
-}
-
-fn taken(mut file: &File, rewrites: bool) -> io::Result<Guard<'_>> {
     #[cfg(test)]
     let _waiting = Waiting::on(file)?;
-    let free = at_once(file);
-    // (asked before the lock: behind it an NFS client has forgotten what it knew of the file, and asks its server for that too)
-    let len = if free { 0 } else { range(file) };
-    let taken = match free {
+    let taken = match at_once(file) {
         true => Ok(true),
-        false => told_of_a_wait(|| own(file, Some(len))),
+        false => told_of_a_wait(|| own(file, true)),
     };
     let guard = match taken {
         Ok(true) => Ok(Guard {
@@ -130,13 +117,7 @@ fn taken(mut file: &File, rewrites: bool) -> io::Result<Guard<'_>> {
         Some(libc::ENOLCK) => io::Error::new(e.kind(), format!("{e}: {NO_SERVICE}")),
         _ => e,
     })?;
-    if let Ok(at) = file.stream_position() {
-        ask_for_its_end(file, len != 0);
-        if rewrites && len != 0 {
-            let _ = end(file, true);
-        }
-        let _ = file.seek(SeekFrom::Start(at));
-    }
+    ask_for_its_end(file);
     Ok(guard)
 }
 
@@ -186,45 +167,15 @@ fn told_of_a_wait<T>(wait: impl FnOnce() -> T) -> T {
     got
 }
 
-/// Have the client of a network mount look at the end of `file`, which is locked now, as its server has it, so that all that the lock's holder looks at and writes goes by that.
-///
 /// Linux's SMB client goes on for a second with the size and times it has of a file, under the lock
 /// too: a look finds nothing new, and an append is written over another host's. Asked for the file's
 /// end, it asks the server (`cifs_llseek`): a longer file shows; a shorter one does not while this
-/// host has it open for writing (`is_size_safe_to_change`).
-///
-/// An NFS client forgets the size as it takes a lock. But the answer to another program's open() or stat(), which the server gave before, can come behind the lock: the size in it then
-/// counts, and an append goes over the rows that another host has added since. Not once the client has looked [`past_the_cache`].
-fn ask_for_its_end(mut file: &File, nfs: bool) {
-    let _ = past_the_cache(file, nfs, || file.seek(SeekFrom::End(0)));
-}
-
-/// `look` at `file`, on NFS with O_DIRECT set on it: the client then asks the server at each look at the end, whatever it knows, takes no older answer from then on, and reads nothing out
-/// of its pages (`nfs_revalidate_file_size`, `nfs_inode_attrs_need_update`).
-pub(crate) fn past_the_cache<T>(file: &File, _nfs: bool, look: impl FnOnce() -> T) -> T {
-    #[cfg(target_os = "linux")]
-    if _nfs {
-        #[cfg(test)]
-        PAST.set(PAST.get() + 1);
-        // SAFETY: both calls read and set the flags of the open file that `file` keeps.
-        let set =
-            |flags: libc::c_int| unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags) };
-        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-        // (without O_APPEND, which NFS refuses beside it. Where O_DIRECT is refused the look is a plain one)
-        if flags >= 0 && set(flags & !libc::O_APPEND | libc::O_DIRECT) >= 0 {
-            let seen = look();
-            set(flags);
-            return seen;
-        }
+/// host has it open for writing (`is_size_safe_to_change`). The file's position stays as it was.
+fn ask_for_its_end(mut file: &File) {
+    if let Ok(at) = file.stream_position() {
+        let _ = file.seek(SeekFrom::End(0));
+        let _ = file.seek(SeekFrom::Start(at));
     }
-    let _ = file;
-    look()
-}
-
-#[cfg(test)]
-thread_local! {
-    /// How many looks of this thread went past the cache: for tests.
-    static PAST: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Where `file`, which this process has locked, ends now, also where another host has appended to it. An NFS client (`_nfs`: [`crate::parts::on_nfs`])
@@ -337,7 +288,7 @@ pub(crate) fn lock_classic(file: &File) -> io::Result<Guard<'_>> {
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
         let Some(id) = self.classic else {
-            let _ = own(self.file, None);
+            let _ = own(self.file, false);
             return;
         };
         let _ = fcntl(
@@ -357,18 +308,19 @@ const F_OFD_SETLK: libc::c_int = 37;
 #[cfg(target_os = "linux")]
 const F_OFD_SETLKW: libc::c_int = 38;
 
-/// Lock `len` bytes of the file (0: all), or unlock (None) by its open file description: an open file description
+/// Lock (`on`) or unlock the file by its open file description: an open file description
 /// lock on Linux, `flock` elsewhere. Ok(false) when the kernel or file system has no such lock.
-fn own(file: &File, len: Option<libc::off_t>) -> io::Result<bool> {
+fn own(file: &File, on: bool) -> io::Result<bool> {
     #[cfg(test)]
     if CLASSIC.with(|c| c.get()) {
         return Ok(false);
     }
     #[cfg(target_os = "linux")]
     {
-        let (cmd, kind, len) = match len {
-            Some(len) => (F_OFD_SETLKW, libc::F_WRLCK as libc::c_int, len),
-            None => (F_OFD_SETLK, libc::F_UNLCK as libc::c_int, 0),
+        let (cmd, kind, len) = if on {
+            (F_OFD_SETLKW, libc::F_WRLCK as libc::c_int, range(file))
+        } else {
+            (F_OFD_SETLK, libc::F_UNLCK as libc::c_int, 0)
         };
         match fcntl(file.as_raw_fd(), cmd, kind, len) {
             Ok(()) => Ok(true),
@@ -378,7 +330,7 @@ fn own(file: &File, len: Option<libc::off_t>) -> io::Result<bool> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let op = len.map_or(libc::LOCK_UN, |_| libc::LOCK_EX);
+        let op = if on { libc::LOCK_EX } else { libc::LOCK_UN };
         loop {
             // SAFETY: flock only operates on the descriptor, which `file` keeps open.
             if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
@@ -603,52 +555,6 @@ mod tests {
         let first = OpenOptions::new().append(true).open(&path).unwrap();
         let guard = lock(&first).unwrap();
         assert_eq!(excludes(guard, &path, lock), ["first", "second"]);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn on_nfs_alone_the_look_behind_a_lock_goes_past_the_cache() {
-        // An answer that the server gave before another host's append can come behind the lock, and its size counted: 3 of 38,220 rows were written over so. With O_DIRECT the client
-        // asks at the look itself, and takes no older answer from then on. (No stand-in for the client: that the look is made so is all that is to be seen here.)
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.tsvz");
-        std::fs::write(&path, "a\t1\n").unwrap();
-        let file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(&path)
-            .unwrap();
-        // SAFETY: both calls read or set the flags of the open file that `file` keeps.
-        let flags = || unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-        let before = flags();
-        let takes = unsafe {
-            libc::fcntl(
-                file.as_raw_fd(),
-                libc::F_SETFL,
-                before & !libc::O_APPEND | libc::O_DIRECT,
-            )
-        } == 0;
-        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, before) };
-        for on_nfs in [true, false] {
-            crate::parts::ON_NFS.with(|on| on.set(on_nfs));
-            let seen = past_the_cache(&file, on_nfs, flags);
-            crate::parts::ON_NFS.with(|on| on.set(false));
-            let direct = on_nfs && takes; // (some file systems refuse it: then the look is a plain one)
-            assert_eq!(
-                (seen & libc::O_DIRECT != 0, seen & libc::O_APPEND != 0),
-                (direct, !direct)
-            );
-            assert_eq!(flags(), before);
-        }
-        crate::parts::ON_NFS.with(|on| on.set(true));
-        PAST.set(0);
-        let mut at = &file;
-        at.seek(SeekFrom::Start(2)).unwrap();
-        drop(lock(&file).unwrap());
-        assert_eq!((PAST.get(), at.stream_position().unwrap()), (1, 2));
-        drop(lock_to_rewrite(&file).unwrap());
-        assert_eq!((PAST.get(), at.stream_position().unwrap()), (2, 2));
-        crate::parts::ON_NFS.with(|on| on.set(false));
     }
 
     #[cfg(target_os = "linux")]
