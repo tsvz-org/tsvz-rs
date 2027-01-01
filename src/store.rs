@@ -1658,6 +1658,12 @@ impl Store {
         Ok(())
     }
 
+    /// Let go of the rows before a [`Store::reload`] whose error ends the work on them: until then there is room for them once, not twice. What is left reads as torn.
+    pub(crate) fn empty(&mut self) {
+        self.table = Table::default();
+        self.torn = true;
+    }
+
     pub(crate) fn reload(&mut self) -> Result<Refreshed, Error> {
         *self = Store::open_limited(&self.path, self.options.clone(), self.limit, self.dirs)?;
         Ok(Refreshed::Reloaded)
@@ -3523,6 +3529,20 @@ mod tests {
         assert_eq!(s.refresh().unwrap(), Refreshed::Reloaded);
         assert!(!s.incomplete());
         assert_eq!(s.refresh().unwrap(), Refreshed::Unchanged);
+    }
+
+    #[test]
+    fn a_store_that_let_go_of_its_rows_is_read_again_though_nothing_changed() {
+        // As where a `settle` lets go of them and its reload then fails: `tsvz serve` keeps the store, and would answer "empty" from it.
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(dir.path(), "s.tsvz", b"a\t1\n");
+        write(dir.path(), "s.tsvz.1", b"b\t2\n");
+        let mut s = Store::open(&p, Options::default()).unwrap();
+        s.empty();
+        assert!(s.incomplete() && s.is_empty());
+        assert_eq!(s.refresh().unwrap(), Refreshed::Reloaded);
+        assert!(!s.incomplete());
+        assert_eq!(keys(&s), ["a", "b"]);
     }
 
     #[test]

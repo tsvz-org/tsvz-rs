@@ -289,6 +289,7 @@ pub(crate) fn settle(
                 if !(again || whole && crate::lock::on_nfs()) || lock.classic() {
                     return Ok(None);
                 }
+                store.empty();
                 store.reload()?;
                 if !store.ends_in(lock.file())? {
                     return Ok(None);

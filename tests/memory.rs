@@ -10,15 +10,23 @@ use std::process::{Command, Stdio};
 
 /// Peak RSS in KiB of `tsvz ARGS` run in `dir`, and its exit status, read with wait4 so no other
 /// child counts.
-#[allow(clippy::zombie_processes)] // reaped by wait4 below, which also reads its peak RSS
 fn peak_rss_kib(dir: &Path, args: &[&str]) -> (i32, i64) {
-    let child = Command::new(env!("CARGO_BIN_EXE_tsvz"))
+    peak_rss_preloading(dir, args, None)
+}
+
+/// [`peak_rss_kib`], with `preload` as the child's `LD_PRELOAD`.
+#[allow(clippy::zombie_processes)] // reaped by wait4 below, which also reads its peak RSS
+fn peak_rss_preloading(dir: &Path, args: &[&str], preload: Option<&Path>) -> (i32, i64) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tsvz"));
+    command
         .current_dir(dir)
         .args(args)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::null());
+    if let Some(preload) = preload {
+        command.env("LD_PRELOAD", preload);
+    }
+    let child = command.spawn().unwrap();
     let mut status = 0;
     // SAFETY: an all-zero rusage is valid; wait4 reaps exactly this child and fills it.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -74,6 +82,57 @@ fn a_compressed_loose_delete_holds_no_more_of_a_large_member_than_its_default_si
     assert!(
         kib - base < 4 * 1024,
         "a delete in {text} KiB of text in one member peaked at {kib} KiB, {base} KiB for a len of one row"
+    );
+}
+
+/// For `LD_PRELOAD`: every file system says it is NFS, and no file is read past its pages, as a disk of this host takes only reads of whole blocks so.
+#[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
+const AS_NFS: &str = r#"#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdarg.h>
+#include <sys/syscall.h>
+#include <sys/vfs.h>
+#include <unistd.h>
+int fstatfs64(int fd, struct statfs64 *s) {
+	int answer = syscall(SYS_fstatfs, fd, s);
+	if (!answer) s->f_type = 0x6969;
+	return answer;
+}
+int fstatfs(int fd, struct statfs *s) { return fstatfs64(fd, (struct statfs64 *)s); }
+int fcntl(int fd, int cmd, ...) {
+	va_list more;
+	va_start(more, cmd);
+	long with = va_arg(more, long);
+	va_end(more);
+	if (cmd == F_SETFL) with &= ~(long)O_DIRECT;
+	return syscall(SYS_fcntl, fd, cmd, with);
+}
+"#;
+
+/// On NFS a `popitem` from a compressed store reads it again under the lock, and lets go of the rows of the first read before that. 0.2.17 held them once;
+/// 0.2.18 as first written held both reads, and under `ulimit -v` aborted where 0.2.17 gave the row. On 200,000 rows (12 MiB of text), its test build
+/// peaked at 1.7 times the same `popitem` off NFS (2027-01-01); the test allows 1.25.
+#[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
+#[test]
+fn a_popitem_on_nfs_holds_the_rows_of_a_compressed_store_once() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let (c, so) = (dir.join("nfs.c"), dir.join("nfs.so"));
+    std::fs::write(&c, AS_NFS).unwrap();
+    let built = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .args([&so, &c])
+        .status()
+        .expect("cc");
+    assert!(built.success());
+    one_gzip_member(&dir.join("s.tsvz.gz"), 200_000);
+    let (code, own) = peak_rss_kib(dir, &["popitem", "s.tsvz.gz"]);
+    assert_eq!(code, 0);
+    let (code, kib) = peak_rss_preloading(dir, &["popitem", "s.tsvz.gz"], Some(&so));
+    assert_eq!(code, 0);
+    assert!(
+        kib < own * 5 / 4,
+        "a popitem on NFS peaked at {kib} KiB, off it at {own} KiB"
     );
 }
 
