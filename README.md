@@ -160,9 +160,9 @@ with `>>` while `tsvz` commands write to it or a `scrub` runs. The store format,
 
 **Worse than in 0.2.17:**
 
-- On NFS a `pop`, `popitem` or `setdefault` reads the store from the server once more, under the lock: with 100 MB it holds that for 0.3 s (0.2.17: 0.02), with 1 MB as long as before. A compressed
-  store, or one of several parts, is read whole under the lock: a `popitem` from a `.tsvz.gz` with 100 MB of text holds it 1.2 s and takes 2.3 s (0.2.17: 0.05 s and 1.2 s), from two parts 0.9 s and
-  2.3 s (0 and 1.3 s; run with a stand-in for NFS): keep a store that several hosts take from in one plain file. `tsvz serve` holds the lock so at each `popitem` from a compressed store, and can from one of
+- On NFS a `pop`, `popitem` or `setdefault` reads the store from the server once more, under the lock: with 100 MB it holds that for 0.1 to 0.3 s (0.2.17: 0.02), with 1 MB as long as before. A compressed
+  store, or one of several parts, is read whole under the lock: a `popitem` from a `.tsvz.gz` with 100 MB of text holds it 1.3 s and takes 2.5 s (0.2.17: 0.03 s and 1.2 s), from two parts 1.2 s and
+  2.8 s (0.01 and 1.6 s; over NFSv3 from CentOS 7 and Rocky 8): keep a store that several hosts take from in one plain file. `tsvz serve` holds the lock so at each `popitem` from a compressed store, and can from one of
   several parts (0.2.17: not at all), where it can then also take half as much memory again.
 - In a compressed store of two or more columns on a disk of the host's own a command waits for up to 1 s where the last block ends within a line, for the block that ends it: beside bgzip before 1.17 and pbzip2, where 0.2.17 cut
   that line in two, and also where a script writes its blocks without a line end or with it in front, where 0.2.17 cut none (`printf "\nk\tv" | gzip -c >> store`; beside such a loop without a pause four
