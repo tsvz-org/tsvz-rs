@@ -2796,13 +2796,18 @@ pub(crate) mod tests {
             act();
             lock::ASKED.get() - before
         };
-        // (it looks at the end again and again for 30 ms, and asks no more often than it is not answered)
-        let looks = std::rc::Rc::new(std::cell::Cell::new(0));
-        let look = looks.clone();
-        crate::write::another_program(move |at| look.set(look.get() + usize::from(at == "waits")));
+        // (it looks at the end again and again for 30 ms, and asks no more often than it is not answered: a server that takes 3 ms is asked at the first look and then 6 ms
+        // apart at the closest, however busy the machine is. Looks that asked would be thousands.)
+        crate::write::another_program(|at| {
+            if at == "asks" {
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        });
+        let began = Instant::now();
         let asks = asked(&mut || assert!(who_appends(&file).unwrap() == Some(Beside::Nobody)));
+        let most = began.elapsed().as_millis() as usize / 6 + 2;
         crate::write::another_program(|_| ());
-        assert!(asks < looks.get(), "{asks} {}", looks.get());
+        assert!(asks <= most, "{asks} {most}");
         let asks = asked(&mut || cut(&file, form, 4, 100, Beside::Here).unwrap());
         drop(held);
         parts::ON_NFS.with(|on| on.set(false));
