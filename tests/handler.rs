@@ -3301,6 +3301,39 @@ int close(int fd) {
 }
 "#;
 
+#[test]
+fn a_write_that_waits_long_for_a_block_and_cannot_say_so_writes_all_the_same() {
+    // It said so itself: on a standard error that is full and that nobody reads it stood there, with the block long whole.
+    let dir = tempfile::tempdir().unwrap();
+    let s = dir.path().join("s.tsvz.gz");
+    let member = |text: &str| {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        gz.write_all(text.as_bytes()).unwrap();
+        gz.finish().unwrap()
+    };
+    let block = member(&format!("c\t{}\n", "3".repeat(200)));
+    fs::write(&s, [&member("a\t1\n")[..], &block[..40]].concat()).unwrap();
+    let (_unread, to) = full_pipe();
+    let mut set = tsvz();
+    set.arg("set").arg(&s).args(["b", "2"]).stderr(to);
+    let mut waits = set.spawn().unwrap();
+    // (a byte of the block each 100 ms for 6 s, so that the command goes on waiting, and says so after 5)
+    let mut grows = fs::File::options().append(true).open(&s).unwrap();
+    for byte in &block[40..100] {
+        std::thread::sleep(Duration::from_millis(100));
+        grows.write_all(&[*byte]).unwrap();
+    }
+    assert!(waits.try_wait().unwrap().is_none(), "it did not wait");
+    grows.write_all(&block[100..]).unwrap();
+    assert!(
+        ends_within(&mut waits, Duration::from_secs(30)),
+        "it stood at its message"
+    );
+    assert!(waits.wait().unwrap().success());
+    let (code, rows, said) = cli(dir.path(), &["get", "s.tsvz.gz", "b"], b"");
+    assert_eq!((code, rows.as_str(), said.as_str()), (0, "b\t2\n", ""));
+}
+
 /// A shim for `LD_PRELOAD`: the first write to `FULL_FILE` gets half of its bytes in, behind those of `FULL_ROW`, which another program adds just then; no later one finds room.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const FULL_DISK: &str = r#"#define _GNU_SOURCE

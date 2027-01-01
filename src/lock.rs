@@ -235,23 +235,29 @@ fn at_once(file: &File) -> bool {
 }
 
 /// `wait`, of which [`WAITS`] is told where it takes long. (By a thread of its own, which ends by itself: a kernel that waits for a server runs no
-/// signal's handler, and hangs in a lock that is not to be waited for, too. It is not waited for: where nobody reads what it says it can stand still, and
-/// this program has the lock by then. Where no thread can be had, or there is no room for one ([`crate::codec::limited`]), nothing is told.)
+/// signal's handler, and hangs in a lock that is not to be waited for, too.)
 fn told_of_a_wait<T>(wait: impl FnOnce() -> T) -> T {
-    let Some(tell) = WAITS.get().filter(|_| !crate::codec::limited()) else {
+    let Some(tell) = WAITS.get() else {
         return wait();
     };
     let (done, waits) = mpsc::channel::<()>();
-    let tells = move || {
+    aside(move || {
         if waits.recv_timeout(LONG_WAIT) == Err(mpsc::RecvTimeoutError::Timeout) {
             tell();
         }
-    };
-    // (it takes no signal, as it can still be there as a part is rewritten: a Ctrl-C would end the program through it)
-    let _ = crate::maint::uninterrupted(|_| std::thread::Builder::new().spawn(tells));
+    });
     let got = wait();
     drop(done);
     got
+}
+
+/// Run `tell`, which says something of a wait, on a thread of its own, which is not waited for: where nobody reads standard error it can stand still there, and who waits goes on all
+/// the same; and what this thread holds its warnings back for ([`Quiet`]) is not in its way. It takes no signal, as it can still be there as a part is rewritten: a Ctrl-C would end
+/// the program through it. Where no thread can be had, or there is no room for one ([`crate::codec::limited`]), nothing is told.
+pub(crate) fn aside(tell: impl FnOnce() + Send + 'static) {
+    if !crate::codec::limited() {
+        let _ = crate::maint::uninterrupted(|_| std::thread::Builder::new().spawn(tell));
+    }
 }
 
 /// Linux's SMB client goes on for a second with the size and times it has of a file, under the lock

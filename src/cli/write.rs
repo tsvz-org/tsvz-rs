@@ -131,13 +131,16 @@ fn rest(store: &Path, op: &str, format: Format, warn: &WarnFn, lines: Instant) -
             told = true;
             NoSigpipe::for_good(); // (else this would end the write that waits, where standard error's reader has gone)
             let seconds = lock::LONG_WAIT.as_secs();
-            warn(&Warning {
+            let waits = Warning {
                 part: path,
                 offset: None,
                 message: format!(
                     "waiting for the end of a compressed block for {seconds} s now, and still waiting: a program that takes no lock is writing it"
                 ),
-            });
+            };
+            let warn = warn.clone();
+            // (said as the lock's wait is: the command goes on where nobody reads it, and a `pop`, which holds its warnings back and has taken no row yet, says it now)
+            lock::aside(move || warn(&waits));
         }
         if !again {
             crate::write::meanwhile("waits");
@@ -960,6 +963,48 @@ mod tests {
             let damaged = store.incomplete() || store.lossy().is_some();
             assert_eq!((store.len(), damaged), (5, false), "{name}");
         }
+    }
+
+    #[test]
+    fn a_pop_that_goes_back_to_its_wait_says_so_while_it_waits() {
+        // It holds what it warns of until its row is printed, and said "still waiting" once the wait was over, 17 s later.
+        let block = |rows: &str| codec::encode_member(Codec::Gzip, rows.as_bytes()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz.gz");
+        let mut ctx = command(&["pop", p.to_str().unwrap(), "a"]);
+        std::fs::write(&p, block("a\t1\n")).unwrap();
+        let (say, said) = std::sync::mpsc::channel();
+        ctx.warn = std::sync::Arc::new(move |w: &Warning| {
+            let (say, message) = (say.clone(), w.message.clone());
+            lock::say(move || say.send(message).unwrap()); // (as the command's own `warn`)
+        });
+        ready(&mut ctx).unwrap();
+        // Half a block comes right before the write, and grows a byte at a time as the command waits, until it has said that it does (or too long).
+        let rows: String = (0..300).map(|i| format!("k{i}\t{}\n", i * 7919)).collect();
+        let (file, half) = (p.clone(), block(&rows));
+        let (mut at, mut last, mut began) = (9, Instant::now(), None::<Instant>);
+        let heard = Rc::new(Cell::new(false));
+        let hears = heard.clone();
+        crate::write::another_program(move |step| match (step, began) {
+            ("encoded", None) => {
+                adds(&file, &half[..at]);
+                began = Some(Instant::now());
+            }
+            ("waits", Some(began)) if at < half.len() => {
+                hears.set(hears.get() || said.try_recv().is_ok());
+                if hears.get() || began.elapsed() > 3 * lock::LONG_WAIT {
+                    adds(&file, &half[at..]);
+                    at = half.len();
+                } else if last.elapsed() >= inplace::LONGEST / 10 {
+                    adds(&file, &half[at..at + 1]);
+                    (at, last) = (at + 1, Instant::now());
+                }
+            }
+            _ => {}
+        });
+        assert_eq!(ctx.on_files().unwrap(), 0);
+        crate::write::another_program(|_| ());
+        assert!(heard.get(), "it was said once the wait was over");
     }
 
     #[test]
