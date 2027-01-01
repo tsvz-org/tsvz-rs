@@ -3301,6 +3301,44 @@ int close(int fd) {
 }
 "#;
 
+/// A shim for `LD_PRELOAD`: the first write to `FULL_FILE` gets half of its bytes in, behind those of `FULL_ROW`, which another program adds just then; no later one finds room.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const FULL_DISK: &str = r#"#define _GNU_SOURCE
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+ssize_t write(int fd, const void *b, size_t n) {
+	static int calls;
+	struct stat it, now;
+	if (fd > 2 && !stat(getenv("FULL_FILE"), &it) && !fstat(fd, &now) && it.st_ino == now.st_ino && it.st_dev == now.st_dev) {
+		const char *row = getenv("FULL_ROW");
+		if (calls++) { errno = ENOSPC; return -1; }
+		if (syscall(SYS_write, fd, row, strlen(row)) < 0) return -1;
+		n /= 2;
+	}
+	return syscall(SYS_write, fd, b, n);
+}
+"#;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn an_append_on_a_full_disk_cuts_off_its_own_bytes_alone() {
+    // It cut the part back to where it was before the write: what a program that takes no lock had added just then went with it.
+    let dir = tempfile::tempdir().unwrap();
+    let so = shim(dir.path(), FULL_DISK);
+    let s = store(dir.path(), "a\t1\n");
+    let mut command = tsvz();
+    command.arg("set").arg(&s).args(["mine", "22222222"]);
+    command.env("LD_PRELOAD", &so).env("FULL_FILE", &s);
+    let out = command.env("FULL_ROW", "w\t1\n").output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let left = fs::read_to_string(&s).unwrap();
+    assert_eq!(left, "a\t1\nw\t1\n", "{}", text(&out.stderr));
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn an_old_refusal_of_a_network_share_fails_no_later_write() {

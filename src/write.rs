@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -718,9 +718,8 @@ impl Writer {
                         None => return Ok(Turn::Nothing),
                     },
                 };
-                // Where the batch goes, which is what a failed write is cut back to, and whether it goes behind
-                // bytes that may end no line. As a last look finds it, not `before`: a program that takes no
-                // lock can have appended while a pop decided.
+                // Where the batch goes, and whether it goes behind bytes that may end no line. As a last look
+                // finds it, not `before`: a program that takes no lock can have appended while a pop decided.
                 let (start, open) = if part.codec.is_none() {
                     let now = last_line(&file).map_err(io)?;
                     let (size, line) = now;
@@ -823,12 +822,30 @@ impl Writer {
                     }
                 }
                 let ask = !guard.classic(); // (closing a copy of the descriptor would let go of that lock)
-                Writer::write_batch(&file, path, &bytes, start, batch.fsync, ask)?;
+                Writer::write_batch(&file, path, &bytes, batch.fsync, ask)?;
                 // The part's stamp is this append's only where the part grew by that and nothing else:
                 // a program that takes no lock (`cp` over it) can come in the time a sync takes. Else,
                 // as where this look fails, the one before, which the next look finds moved.
                 let grown = before.size + bytes.len() as u64;
                 let after = stamp(&file).ok().filter(|now| now.size == grown);
+                // Such a program that writes in blocks (`prog >> store &`) can have come between the look at the end and the write, too, with one that ends
+                // within a line: the first row went on in that line, told as written, and was gone. So the batch goes in once more, behind a line end; two
+                // lines that say the same are one to a reader.
+                if after.is_none() && !open {
+                    let at = (&file).stream_position().unwrap_or(0); // (a device has none)
+                    let at = at.saturating_sub(bytes.len() as u64);
+                    let ends_line = |at: u64| match part.codec {
+                        None => matches!(bytes_at(&file, at - 1, 1), Ok(Some(b)) if b == b"\n"),
+                        Some(codec) => {
+                            matches!(codec::ends_within_line(codec, &file, at), Ok(Some(false)))
+                        }
+                    };
+                    if at > start && !ends_line(at) {
+                        let line = stored(Cow::Borrowed(&b"\n"[..]), batch, &part)?;
+                        let again = [&line[..], &bytes].concat();
+                        Writer::write_batch(&file, path, &again, batch.fsync, ask)?;
+                    }
+                }
                 let after = after.unwrap_or(before);
                 Ok::<_, Error>(Turn::Written(before, after, batch.fsync))
             })();
@@ -875,15 +892,15 @@ impl Writer {
         }
     }
 
-    /// Write `bytes` at the end of `file` (which ends at `start`), synced with `fsync`, all or
+    /// Write `bytes` at the end of `file`, which is open to append, synced with `fsync`, all or
     /// nothing: a batch that fails part-way (a full disk, a size limit, a failed sync; with `ask`, what [`taken`] says) is cut
-    /// back to `start` before the error is returned, so that a write answered as failed is not
-    /// partly made. When even that fails, the error says the part may hold part of the batch.
+    /// off again before the error is returned, so that a write answered as failed is not
+    /// partly made. The cut begins where the batch does: what another program has added before it stays. When even that fails, the
+    /// error says the part may hold part of the batch.
     fn write_batch(
         file: &File,
         path: &Path,
         bytes: &[u8],
-        start: u64,
         fsync: bool,
         ask: bool,
     ) -> Result<(), Error> {
@@ -892,15 +909,38 @@ impl Writer {
             false if ask => taken(file),
             false => Ok(()),
         };
-        let put = || lock::by_pages(file, true, || (&*file).write_all(bytes)).and_then(synced);
-        let mut done = put();
-        if done.is_err() && ask && !fsync && file.set_len(start).and_then(synced).is_ok() {
-            done = put(); // (what an old write was refused for is told no more: see `taken`)
+        let put = |wrote: &mut usize| {
+            *wrote = 0;
+            lock::by_pages(file, true, || {
+                while *wrote < bytes.len() {
+                    match (&*file).write(&bytes[*wrote..]) {
+                        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                        Ok(n) => *wrote += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            })
+            .and_then(synced)
+        };
+        // Cut off what of the batch is in: it ends where the file's position is. (Nothing is cut where none got in.)
+        let cut = |wrote: usize| {
+            if wrote > 0 {
+                let end = (&*file).stream_position()?;
+                file.set_len(end.saturating_sub(wrote as u64))?;
+            }
+            synced(())
+        };
+        let mut wrote = 0;
+        let mut done = put(&mut wrote);
+        if done.is_err() && ask && !fsync && cut(wrote).is_ok() {
+            done = put(&mut wrote); // (what an old write was refused for is told no more: see `taken`)
         }
         let Err(e) = done else {
             return Ok(());
         };
-        let undone = file.set_len(start).and_then(synced);
+        let undone = cut(wrote);
         Err(Error::io(
             path,
             match undone {
@@ -2057,6 +2097,54 @@ mod tests {
             .append(&[Record::from_args("c", &["3".into()])])
             .unwrap();
         assert_eq!(fs::read(&p).unwrap(), b"a\t1\nb\t2\nc\t3\n");
+    }
+
+    #[test]
+    fn a_row_stays_though_a_block_that_ends_within_a_line_comes_right_before_it() {
+        // `prog >> store &` writes in blocks: the row went on in the block's last line, told as written, and was gone.
+        for name in ["s.tsvz", "s.tsv", "s.tsvz.gz", "s.tsvz.zst"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(name);
+            let codec = name::split_codec(name).1;
+            let put = move |text: &str| match codec {
+                Some(codec) => codec::encode_member(codec, text.as_bytes()).unwrap(),
+                None => text.into(),
+            };
+            fs::write(&p, put("a\t1\n")).unwrap();
+            let mut w = Writer::open(&p).unwrap();
+            for (block, empty_behind, read) in [
+                (
+                    "w1\t1\nw2\tva",
+                    false,
+                    "w1\t1\nw2\tvak\t5\nm\t6\n\nk\t5\nm\t6\n",
+                ),
+                // (an empty member behind it, as `bgzip` ends each of its outputs with one, ends no line)
+                (
+                    "x1\t1\nx2\tva",
+                    true,
+                    "x1\t1\nx2\tvak\t5\nm\t6\n\nk\t5\nm\t6\n",
+                ),
+                ("w3\t3\n", false, "w3\t3\nk\t5\nm\t6\n"), // (written once behind whole lines)
+            ] {
+                let (at, mut came) = (p.clone(), false);
+                let before = text_at(&p);
+                let mut block = put(block);
+                if empty_behind {
+                    block.extend(put(""));
+                }
+                another_program(move |step| {
+                    if step == "encoded" && !came {
+                        came = true;
+                        let mut f = OpenOptions::new().append(true).open(&at).unwrap();
+                        f.write_all(&block).unwrap();
+                    }
+                });
+                let done = w.append_at(b"k\t5\nm\t6\n", DEFAULT_MEMBER_SIZE).unwrap();
+                another_program(|_| {});
+                assert_eq!(text_at(&p), before + read, "{name}");
+                assert!(done.after == done.before, "{name}: taken for its own alone");
+            }
+        }
     }
 
     /// What the file at `p` holds, decompressed.
