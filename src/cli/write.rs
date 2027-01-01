@@ -271,6 +271,7 @@ pub(crate) fn print_taken(
     if printed.is_err() {
         let unwritten = std::mem::replace(&mut ctx.out, BufWriter::new(std::io::stdout().lock()));
         let _ = unwritten.into_parts();
+        ctx.rest = None; // (it is put back at once: behind a long block it was in no file until that ended)
     }
     printed
 }
@@ -888,6 +889,15 @@ mod tests {
             let damaged = store.incomplete() || store.lossy().is_some();
             assert_eq!((store.len(), damaged), (3, false), "{name} {comes:?}");
         }
+    }
+
+    #[test]
+    fn a_row_that_could_not_be_printed_is_put_back_without_a_wait() {
+        // It went behind the block that the command's own wait waits for, and was in no file until that ended.
+        let mut ctx = command(&["pop", "s.tsvz.gz", "a"]);
+        ctx.rest = Some(5);
+        assert!(print_taken(&mut ctx, |_| Err(Error::Refused("closed".into()))).is_err());
+        assert_eq!(ctx.rest, None);
     }
 
     #[test]

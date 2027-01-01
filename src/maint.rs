@@ -3948,6 +3948,32 @@ mod tests {
 
     #[test]
     #[cfg(feature = "cli")]
+    fn a_scrub_tried_again_reads_the_file_to_its_end() {
+        // A command's `scrub` reads as far as its wait found the part whole. A file written anew since ends a block elsewhere: read no further than that, each try found
+        // one cut short.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz.gz");
+        let found = bytes_of("s.tsvz.gz", "a\t1\n");
+        fs::write(&p, &found).unwrap();
+        let rows_anew: String = (0..40).map(|i| format!("k{i}\tv{i}\n")).collect();
+        let anew = bytes_of("s.tsvz.gz", &("k0\told\n".to_string() + &rows_anew));
+        assert!(anew.len() > found.len());
+        let q = p.clone();
+        meanwhile(vec![
+            nothing(),
+            Box::new(move || fs::write(q, anew).unwrap()),
+        ]);
+        let options = Options {
+            upto: Some(found.len() as u64),
+            ..opts()
+        };
+        assert_eq!(scrub(&p, &options).unwrap(), Outcome::Written);
+        assert_eq!(rows(&p).len(), 40);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1); // (no copy of damage)
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
     fn a_loose_delete_that_loses_its_race_backs_the_damaged_file_up_once() {
         // A damaged one-column file whose rewrite is overtaken by another writer's append: that stays, behind what is left, and there is one
         // `.damaged-` copy, of what was rewritten (0.2.1 made one for each attempt, and said the damage twice).
