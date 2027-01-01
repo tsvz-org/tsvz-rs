@@ -415,7 +415,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   other row missing, but for a job that another program is just adding: one written in two writes that part within its
   name (`find`, awk or Python through a buffer, a block of `gzip -c >>`) is lost, and its pieces are jobs; seldom, one at the end or the
   start of a 4 KiB page of the file is lost or cut (in a model at 4 of 21,457 places of a kill; 0.2.15 at 74 of 22,027), and in a compressed list
-  that such a program writes line end first the job in front of the one being added can be lost with it (0.2.15 too). The job that a killed `pop` was taking is gone where it was out of
+  that such a program writes line end first the job in front of the one being added can be lost with it (0.2.15 too). On NFS such a killed `pop`, `popitem` or `delete` can also cost the last job of a `.bz2`, `.xz` or `.zst` list whose last line has no end,
+  and a job that is being added line end first is lost there, or stands in a plain list with zero bytes behind it (0.2.17 too; proposed, not approved yet). The job that a killed `pop` was taking is gone where it was out of
   the file and not yet printed: a moment on a local disk, some 1 s on a network mount beside a program that appends (0.2.16: 187 of 200 kills on NFSv3). In rare shapes a kill
   or a power cut can leave a row too many (a `.tsv.gz` job list whose last line has no end: `job1job1`), a
   deleted row again, an older value or a changed cell, and a power cut in a compressed part can lose a row. TSVZ.py since 5.31 does the same.
