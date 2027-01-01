@@ -558,7 +558,7 @@ mod tests {
         const F_OFD_GETLK: libc::c_int = 36;
         let got = unsafe { libc::fcntl(other.as_raw_fd(), F_OFD_GETLK, &mut fl) };
         assert_eq!(got, 0);
-        assert_eq!((fl.l_type as i32, fl.l_start), (libc::F_WRLCK as i32, 0));
+        assert_eq!((fl.l_type, fl.l_start), (libc::F_WRLCK as _, 0));
         assert_eq!(fl.l_len, libc::off_t::MAX); // (0 would be the whole file)
     }
 

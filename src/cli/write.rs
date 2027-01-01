@@ -46,7 +46,7 @@ pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
     }
     // Not where a server keeps the store ([`parts::served_off_own_disk`]: NFS, SMB, Lustre): there a command does not wait, as in 0.2.16, and nothing of the store is opened or listed
     // before it is written to, as a look would do over the network, ahead of the lock.
-    if parts::unnumbered(&ctx.store).is_ok_and(|part| part.codec.is_some())
+    if parts::unnumbered(&ctx.store).is_ok_and(|part| part.codec.is_some() || !part.path.is_file())
         && File::open(parts::dir_of(&ctx.store)).is_ok_and(|dir| parts::served_off_own_disk(&dir))
     {
         return Ok(());
@@ -66,6 +66,13 @@ pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
         let Some((path, codec)) = last.and_then(|part| Some((part.path, part.codec?))) else {
             return Ok(());
         };
+        // (`lzma -c >>` writes the older format, in which nothing tells, from the end, where a member begins: beside such a program no look finds a whole one)
+        if path
+            .extension()
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case("lzma"))
+        {
+            return Ok(());
+        }
         let file = File::open(&path).and_then(|file| Ok((file.metadata()?, file)));
         let Ok((now, file)) = file else {
             return Ok(());
@@ -590,15 +597,19 @@ mod tests {
 
     #[test]
     fn nothing_of_a_store_is_looked_at_before_it_is_written_to_where_a_server_keeps_it() {
-        // (see `ready`)
+        // (see `ready`. In the third case the store has no file of its own name: its one part was waited for all the same)
         let block = codec::encode_member(Codec::Gzip, b"a\t1\n").unwrap();
-        for op in [&["set", "b", "2"][..], &["scrub"]] {
+        for (op, store, part) in [
+            (&["set", "b", "2"][..], "s.tsvz.gz", "s.tsvz.gz"),
+            (&["scrub"], "s.tsvz.gz", "s.tsvz.gz"),
+            (&["set", "b", "2"], "s.tsvz", "s.tsvz.7.gz"),
+        ] {
             let dir = tempfile::tempdir().unwrap();
-            let p = dir.path().join("s.tsvz.gz");
+            let p = dir.path().join(store);
             let mut argv = vec![op[0], p.to_str().unwrap()];
             argv.extend(&op[1..]);
             let mut ctx = command(&argv);
-            std::fs::write(&p, &block[..block.len() / 2]).unwrap(); // (a look would wait a second for its rest)
+            std::fs::write(dir.path().join(part), &block[..block.len() / 2]).unwrap(); // (a look would wait a second for its rest)
             let listed = parts::listings();
             parts::ON_NFS.with(|on| on.set(true));
             crate::write::another_program(|at| panic!("{at}"));
@@ -606,6 +617,20 @@ mod tests {
             crate::write::another_program(|_| ());
             parts::ON_NFS.with(|on| on.set(false));
             assert_eq!(parts::listings(), listed, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_waited_for_in_an_lzma_store() {
+        // (a `set` beside an `lzma -c >>` each 100 ms never ended; 0.2.16's took milliseconds)
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["s.tsvz.lzma", "t.tsv.LZMA"] {
+            let p = dir.path().join(name);
+            let mut ctx = command(&["set", p.to_str().unwrap(), "b", "2"]);
+            std::fs::write(&p, b"]\0\0\x80\0").unwrap(); // (how the older format begins)
+            crate::write::another_program(|at| panic!("{at}"));
+            ready(&mut ctx).unwrap();
+            crate::write::another_program(|_| ());
         }
     }
 
