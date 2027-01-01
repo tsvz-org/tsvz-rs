@@ -892,7 +892,7 @@ impl Writer {
             false if ask => taken(file),
             false => Ok(()),
         };
-        let put = || (&*file).write_all(bytes).and_then(synced);
+        let put = || lock::by_pages(file, true, || (&*file).write_all(bytes)).and_then(synced);
         let mut done = put();
         if done.is_err() && ask && !fsync && file.set_len(start).and_then(synced).is_ok() {
             done = put(); // (what an old write was refused for is told no more: see `taken`)

@@ -13,6 +13,7 @@ use hashbrown::HashMap;
 use crate::codec::{self, Item};
 use crate::escape;
 use crate::frame::{Framer, Line};
+use crate::lock;
 use crate::loose;
 use crate::name::{self, Codec, Format};
 use crate::parts::{self, Stamp};
@@ -399,6 +400,8 @@ pub(crate) struct Follow {
     /// one of the same size can have the same stamp, or it left its compare to the next: that one
     /// compares, whatever the stamp says.
     pub racy: bool,
+    /// All that was read was read, or compared since, under the lock of a file on NFS ([`lock::on_nfs`]).
+    pub past: bool,
 }
 
 /// What an attempt to read a store says, held while the attempt may still be thrown away: one that
@@ -706,7 +709,7 @@ pub(crate) fn is_list(file: &File, size: u64, codec: Codec, format: Format) -> b
 /// only chooses where a read begins: the read of that part confirms it (`Store::marked`), and says
 /// what keeps this one from reading it.
 fn looks_marked(part: &parts::Part, format: Format) -> bool {
-    let Ok(file) = File::open(&part.path) else {
+    let Ok(file) = lock::open(&part.path) else {
         return false;
     };
     if part.codec.is_none() {
@@ -1135,7 +1138,7 @@ impl Store {
         last: bool,
         judge: Option<&mut SnapshotLines>,
     ) -> Result<(), Error> {
-        let file = File::open(&part.path).map_err(|e| Error::io(&part.path, e))?;
+        let file = lock::open(&part.path).map_err(|e| Error::io(&part.path, e))?;
         let meta = file.metadata().map_err(|e| Error::io(&part.path, e))?;
         if meta.is_dir() {
             return Err(Error::io(
@@ -1301,6 +1304,7 @@ impl Store {
             self.follow.known = known;
             self.last = (!takes).then_some(file);
         }
+        self.follow.past = lock::on_nfs();
         Ok(())
     }
 
@@ -1562,7 +1566,10 @@ impl Store {
     /// Linux client lets nothing else read it then, this process's other descriptors neither.
     pub(crate) fn catch_up(&mut self, locked: Option<&File>) -> Result<Option<Refreshed>, Error> {
         let own = self.follow.own.take();
-        if self.torn || !self.same_parts()? {
+        // (what was read by the pages of an NFS client can be wrong behind a right stamp: [`lock::Guard::past`])
+        let doubt = lock::on_nfs() && !self.follow.past;
+        self.follow.racy |= doubt;
+        if self.torn || doubt && self.parts.len() > 1 || !self.same_parts()? {
             return Ok(None);
         }
         for i in 0..self.parts.len() {
@@ -1608,7 +1615,7 @@ impl Store {
         if self.last_look().is_some_and(|at| at.size <= end) {
             // (one that was let go of is opened again: what was read of it is compared then, not read and replayed anew)
             if self.last.is_none() {
-                self.last = self.parts.last().and_then(|p| File::open(&p.path).ok());
+                self.last = self.parts.last().and_then(|p| lock::open(&p.path).ok());
             }
             self.refresh()?;
         }
@@ -1620,7 +1627,7 @@ impl Store {
         };
         if let (Some(known), Some(part)) = (known, self.parts.last()) {
             let io = |e| Error::io(&part.path, e);
-            if begins_with(&File::open(&part.path).map_err(io)?, read, &known).map_err(io)? {
+            if begins_with(&lock::open(&part.path).map_err(io)?, read, &known).map_err(io)? {
                 let row = self.table.slots.last().and_then(Option::as_ref);
                 let key = row.map(|slot| slot.key.clone());
                 key.iter().for_each(|key| self.table.delete(key));
@@ -1756,6 +1763,7 @@ impl Store {
         }
         self.follow.stamps[last] = Some(Stamp { size, ..stamp });
         self.follow.racy = if between { compare } else { racy && !own };
+        self.follow.past = lock::on_nfs() && (self.follow.past || compare && !between);
         if new.is_empty() {
             return Ok(Some(Refreshed::Unchanged));
         }
@@ -1959,6 +1967,45 @@ mod tests {
         assert_eq!(parts::asked(), before, "not asked again");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn on_nfs_what_was_read_without_the_lock_is_compared_under_it_once() {
+        // A page that the client had read by an older size has zero bytes for rows, behind a right stamp. (Each comparison reads the store from the server while others wait.)
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(dir.path(), "s.tsvz", b"a\t1\nb\t2\n");
+        std::thread::sleep(std::time::Duration::from_millis(20)); // (written just now it is compared once anyway: `Stamp::recent`)
+        let mut store = Store::open(&p, Options::default()).unwrap();
+        let file = fs::OpenOptions::new().read(true).append(true).open(&p);
+        let file = file.unwrap();
+        // (how often it is compared, and whether it is to be read again)
+        let looks = |store: &mut Store, file: &File, on_nfs: bool| {
+            parts::ON_NFS.with(|on| on.set(on_nfs));
+            let guard = lock::lock(file).unwrap();
+            parts::ON_NFS.with(|on| on.set(false));
+            let before = COMPARED.with(|n| n.get());
+            let done = store.catch_up(Some(guard.file())).unwrap();
+            if done.is_none() {
+                store.reload().unwrap();
+            }
+            (COMPARED.with(|n| n.get()) - before, done.is_none())
+        };
+        let all = [false, true, true].map(|on_nfs| looks(&mut store, &file, on_nfs));
+        assert_eq!(all, [(0, false), (1, false), (0, false)]);
+        (&file).write_all(b"c\t3\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(store.refresh().unwrap(), Refreshed::Followed); // (by the pages)
+        let all = [true, true].map(|on_nfs| looks(&mut store, &file, on_nfs));
+        assert_eq!(all, [(1, false), (0, false)]);
+        // Of several parts all are read again, once.
+        let p = write(dir.path(), "s.tsvz.7", b"d\t4\n");
+        let last = fs::OpenOptions::new().read(true).append(true).open(p);
+        let last = last.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        store.refresh().unwrap();
+        let all = [true, true].map(|on_nfs| looks(&mut store, &last, on_nfs).1);
+        assert_eq!((all, store.len()), ([true, false], 4));
+    }
+
     #[test]
     fn following_appends_keeps_a_classic_lock() {
         // A handler follows the files while its writer holds the lock. Where the lock is a
@@ -1968,7 +2015,7 @@ mod tests {
         let p = write(dir.path(), "s.tsvz", b"a\t1\n");
         let mut store = Store::open(&p, Options::default()).unwrap();
         let file = fs::OpenOptions::new().append(true).open(&p).unwrap();
-        let guard = crate::lock::lock_classic(&file).unwrap();
+        let guard = crate::lock::lock_classic(&file, 0).unwrap();
         for i in 0..3 {
             (&file).write_all(format!("k{i}\tv\n").as_bytes()).unwrap();
             assert_eq!(store.refresh().unwrap(), Refreshed::Followed);

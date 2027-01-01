@@ -296,7 +296,8 @@ fn held_now(
         true => (took.stamp, took.stamp.size),
         false => (Stamp::of(&file.metadata().map_err(io)?), u64::MAX),
     };
-    let mut bytes = Vec::new();
+    // (at once: piece by piece from 32 bytes on, each of which an NFS server is asked for, it took seven reads for 2 KB)
+    let mut bytes = Vec::with_capacity(stamp.size as usize + 1);
     if !crate::write::names(path, file) {
         return Ok(None);
     }

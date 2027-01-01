@@ -1,7 +1,7 @@
 //! A real `tsvz serve`, driven over its socket and through the command line (§20.8, §21).
 
 use std::fs;
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -2202,7 +2202,7 @@ fn a_rewrite_on_a_share_is_refused_before_it_touches_a_file_that_may_not_grow() 
 }
 
 /// A shim for `LD_PRELOAD`: the file `HOST_FILE` is on an NFS mount. The process goes by the length that it last saw of it, for its appends too, until it
-/// takes a lock on it, and a cut to that length does nothing. Another host appends what the file `HOST_ROW` holds, which is gone then, just before the
+/// takes a lock on it or asks for its end past the pages (`O_DIRECT`), as it reads it then, and a cut to that length does nothing. Another host appends what the file `HOST_ROW` holds, which is gone then, just before the
 /// call for it that has the number `HOST_AT` from the read under the lock on; it makes `HOST_SAID` where that is a cut. The mounts are those of the list `HOST_MOUNTS`.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const ANOTHER_HOST: &str = r#"#define _GNU_SOURCE
@@ -2215,19 +2215,26 @@ const ANOTHER_HOST: &str = r#"#define _GNU_SOURCE
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 static long seen = -1, calls, locked; // (1: read once more next)
+static char past[1024]; // (the descriptors with O_DIRECT: kept here alone, as a local disk takes no read with it that does not begin and end where a block does)
 static off64_t seek(int fd, off64_t at, int whence) { return syscall(SYS_lseek, fd, at, whence); }
 static long asked(int fd) {
 	if (seen < 0) { off64_t at = seek(fd, 0, SEEK_CUR); seen = seek(fd, 0, SEEK_END); seek(fd, at, SEEK_SET); }
 	return seen;
 }
-static int is_it(int fd, int cuts) {
-	char at[64], to[4096], row[4096];
+static int named(int fd, char *to) {
+	char at[64];
 	sprintf(at, "/proc/self/fd/%d", fd);
-	ssize_t n = readlink(at, to, sizeof to - 1);
+	ssize_t n = readlink(at, to, 4095);
 	to[n > 0 ? n : 0] = 0;
-	if (fd < 3 || strcmp(to, getenv("HOST_FILE"))) return 0;
+	return fd > 2 && !strcmp(to, getenv("HOST_FILE"));
+}
+static int is_it(int fd, int cuts) {
+	char to[4096], row[4096];
+	ssize_t n;
+	if (!named(fd, to)) return 0;
 	if (locked < 2 || ++calls != atol(getenv("HOST_AT"))) return 1;
 	int from = syscall(SYS_openat, AT_FDCWD, getenv("HOST_ROW"), O_RDONLY, 0), other = syscall(SYS_openat, AT_FDCWD, to, O_WRONLY | O_APPEND, 0);
 	n = syscall(SYS_read, from, row, sizeof row);
@@ -2242,13 +2249,25 @@ int fcntl(int fd, int cmd, ...) {
 	va_start(more, cmd);
 	void *with = va_arg(more, void *);
 	va_end(more);
+	char to[4096];
+	if (cmd == F_SETFL && named(fd, to)) { past[fd] = !!((long)with & O_DIRECT); with = (void *)((long)with & ~O_DIRECT); }
+	if (cmd == F_GETFL) return syscall(SYS_fcntl, fd, cmd) | (fd > 2 && past[fd] ? O_DIRECT : 0);
 	int lock = (cmd == 37 || cmd == 38) && is_it(fd, 0); // (F_OFD_SETLK, F_OFD_SETLKW)
 	int answer = syscall(SYS_fcntl, fd, cmd, with);
 	if (lock) { seen = -1; locked += !locked; }
 	return answer;
 }
+int fstatfs64(int fd, struct statfs64 *s) {
+	char to[4096];
+	int answer = syscall(SYS_fstatfs, fd, s);
+	if (!answer && named(fd, to)) s->f_type = 0x6969;
+	return answer;
+}
+int fstatfs(int fd, struct statfs *s) { return fstatfs64(fd, (struct statfs64 *)s); }
 off64_t lseek64(int fd, off64_t at, int whence) {
-	return whence == SEEK_END && is_it(fd, 0) ? seek(fd, asked(fd) + at, SEEK_SET) : seek(fd, at, whence);
+	if (whence != SEEK_END || !is_it(fd, 0)) return seek(fd, at, whence);
+	if (past[fd]) seen = -1;
+	return seek(fd, asked(fd) + at, SEEK_SET);
 }
 // (struct statx by its fields' places: the size is in the bytes from 40 on)
 int statx(int dir, const char *p, int flags, unsigned mask, char *s) {
@@ -2265,7 +2284,7 @@ int __fxstat64(int ver, int fd, char *s) {
 	if (!answer && is_it(fd, 0)) { long long size = asked(fd); memcpy(s + 48, &size, 8); }
 	return answer;
 }
-static size_t upto(int fd, size_t n, off64_t at) { return at >= asked(fd) ? 0 : at + (off64_t)n > asked(fd) ? (size_t)(asked(fd) - at) : n; }
+static size_t upto(int fd, size_t n, off64_t at) { return past[fd] ? n : at >= asked(fd) ? 0 : at + (off64_t)n > asked(fd) ? (size_t)(asked(fd) - at) : n; }
 ssize_t read(int fd, void *b, size_t n) {
 	if (is_it(fd, 0)) { n = upto(fd, n, seek(fd, 0, SEEK_CUR)); locked += locked == 1; }
 	return syscall(SYS_read, fd, b, n);
@@ -2297,7 +2316,9 @@ int open64(const char *p, int flags, ...) {
 	va_start(more, flags);
 	int mode = va_arg(more, int);
 	va_end(more);
-	return syscall(SYS_openat, AT_FDCWD, strcmp(p, "/proc/self/mountinfo") ? p : getenv("HOST_MOUNTS"), flags, mode);
+	int fd = syscall(SYS_openat, AT_FDCWD, strcmp(p, "/proc/self/mountinfo") ? p : getenv("HOST_MOUNTS"), flags, mode);
+	if (fd > 2) past[fd] = 0;
+	return fd;
 }
 "#;
 
@@ -2352,7 +2373,7 @@ fn a_row_that_another_host_appends_to_a_store_on_a_share_is_lost_in_the_cut_alon
             assert_eq!(read.lines().count(), keys + usize::from(stays), "{what}");
             cut.extend(said.exists().then_some(at));
             if !came {
-                assert!(at > 8, "{what}");
+                assert!(at > 6, "{what}"); // (so many calls are made for the file at the least)
                 break;
             }
         }
@@ -2392,7 +2413,7 @@ int open64(const char *p, int flags, ...) {
 
 #[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
 #[test]
-fn the_lock_is_taken_once_but_on_nfs() {
+fn the_lock_is_taken_once() {
     // An SMB client keeps each lock that it is asked for, and hands all of them to the server once another host opens the file. The server refuses the
     // second, and takes back the first: both hosts had the lock then.
     let tools = tempfile::tempdir().unwrap();
@@ -2410,8 +2431,295 @@ fn the_lock_is_taken_once_but_on_nfs() {
         assert!(out.status.success(), "{kind}: {}", text(&out.stderr));
         fs::metadata(&locks).unwrap().len()
     };
-    assert_eq!(["cifs", "smb3", "ext4"].map(taken), [1; 3]);
-    assert!(taken("nfs4") > 3);
+    assert_eq!(["cifs", "smb3", "nfs4", "ext4"].map(taken), [1; 4]);
+}
+
+/// A shim for `LD_PRELOAD`: the file `PAGES_FILE` is on an NFS mount. Another host's command `PAGES_OTHER` runs just before this process gets its first lock on the file, and what
+/// it has appended reads as zero bytes from then on, wherever it is not read past the client's pages (`O_DIRECT`): another program of this host had read the page by the size from
+/// before, and no lock drops it, as where the server has left the file to this client. With `PAGES_FROM` it is what the file has from there on, before the first lock too. And a lock on the
+/// whole file ends this process: under one such a client writes whole old pages. So does a question for the file's length between its lock and a look at its end past the pages: the answer
+/// to another program's question, from before that append, can have come behind the lock. And so does a write past the pages, which a server takes to its disk a page at a time.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const OLD_PAGES: &str = r#"#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <sys/vfs.h>
+#include <unistd.h>
+static long from = -1, to;
+static int unasked;
+static char past[1024];
+static int is_it(int fd) {
+	struct stat it, now;
+	return fd > 2 && !stat(getenv("PAGES_FILE"), &it) && !fstat(fd, &now) && it.st_ino == now.st_ino && it.st_dev == now.st_dev;
+}
+static long size(int fd) { struct stat now; fstat(fd, &now); return now.st_size; }
+int fstatfs64(int fd, struct statfs64 *s) {
+	int answer = syscall(SYS_fstatfs, fd, s);
+	if (!answer && is_it(fd)) s->f_type = 0x6969;
+	return answer;
+}
+int fstatfs(int fd, struct statfs *s) { return fstatfs64(fd, (struct statfs64 *)s); }
+int fcntl(int fd, int cmd, ...) {
+	va_list more;
+	va_start(more, cmd);
+	long with = va_arg(more, long);
+	va_end(more);
+	if (cmd == F_GETFL) return syscall(SYS_fcntl, fd, cmd) | (fd > 2 && past[fd] ? O_DIRECT : 0);
+	if (cmd == F_SETFL && is_it(fd)) {
+		if (with & O_DIRECT && with & O_APPEND) { errno = EINVAL; return -1; }
+		past[fd] = !!(with & O_DIRECT);
+		with &= ~O_DIRECT; // (a local disk takes no read with it that does not begin and end where a block does)
+	}
+	if ((cmd == 37 || cmd == 38) && ((struct flock *)with)->l_type == F_WRLCK && is_it(fd)) { // (F_OFD_SETLK, F_OFD_SETLKW)
+		if (!((struct flock *)with)->l_len) abort();
+		unasked = 1;
+		if (from < 0 && getenv("PAGES_OTHER")) {
+			from = size(fd);
+			unsetenv("LD_PRELOAD");
+			if (system(getenv("PAGES_OTHER"))) abort();
+			to = size(fd);
+		}
+	}
+	return syscall(SYS_fcntl, fd, cmd, with);
+}
+off64_t lseek64(int fd, off64_t at, int whence) {
+	if (whence == SEEK_END && fd > 2 && past[fd]) unasked = 0;
+	return syscall(SYS_lseek, fd, at, whence);
+}
+int statx(int dir, const char *p, int flags, unsigned mask, struct statx *s) {
+	if (unasked && p && !*p && is_it(dir)) abort();
+	return syscall(SYS_statx, dir, p, flags, mask, s);
+}
+static ssize_t old(int fd, char *b, ssize_t n, off64_t at) {
+	if (from < 0 && getenv("PAGES_FROM") && is_it(fd)) { from = atol(getenv("PAGES_FROM")); to = (from / 4096 + 1) * 4096; }
+	if (from >= 0 && fd > 2 && !past[fd] && is_it(fd))
+		for (ssize_t i = 0; i < n; i++) if (at + i >= from && at + i < to) b[i] = 0;
+	return n;
+}
+ssize_t read(int fd, void *b, size_t n) {
+	off64_t at = fd > 2 ? syscall(SYS_lseek, fd, 0, SEEK_CUR) : 0;
+	return old(fd, b, syscall(SYS_read, fd, b, n), at);
+}
+ssize_t pread64(int fd, void *b, size_t n, off64_t at) { return old(fd, b, syscall(SYS_pread64, fd, b, n, at), at); }
+static void by_pages(int fd) { if (fd > 2 && past[fd]) abort(); }
+ssize_t write(int fd, const void *b, size_t n) { by_pages(fd); return syscall(SYS_write, fd, b, n); }
+ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) { by_pages(fd); return syscall(SYS_pwrite64, fd, b, n, at); }
+ssize_t writev(int fd, const struct iovec *v, int c) { by_pages(fd); return syscall(SYS_writev, fd, v, c); }
+int open64(const char *p, int flags, ...) {
+	va_list more;
+	va_start(more, flags);
+	int mode = va_arg(more, int);
+	va_end(more);
+	int fd = syscall(SYS_openat, AT_FDCWD, p, flags, mode);
+	if (fd > 2) past[fd] = 0;
+	return fd;
+}
+"#;
+
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+#[test]
+fn what_an_nfs_client_keeps_of_a_store_decides_nothing_under_the_lock() {
+    // A `popitem` moved up zero bytes in the place of the jobs that another host had just appended, and two hosts got the same row, or both won a `setdefault`.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), OLD_PAGES);
+    let long = "x".repeat(9000);
+    for (name, begun, other, mine, said, left) in [
+        (
+            "s.tsvz",
+            "k\t1\nj\t2\n",
+            "pop S k",
+            "pop S k",
+            "",
+            "k\t1\nj\t2\nk\n",
+        ),
+        (
+            "s.tsv",
+            "k\t1\nj\t2\n",
+            "popitem S first",
+            "popitem S first",
+            "j\t2\n",
+            "k\t1\nj\t2\nk\nj\n",
+        ),
+        (
+            "s.tsvz",
+            "j\t2\n",
+            "setdefault S key a",
+            "setdefault S key b",
+            "key\ta\n",
+            "j\t2\nkey\ta\n",
+        ),
+        (
+            "s.tsv",
+            "j1\nj2\n",
+            "append S j3",
+            "popitem S first",
+            "j1\n",
+            "j2\nj3\n",
+        ),
+        (
+            "s.tsv",
+            "j1\nj2\n",
+            "append S j3",
+            "delete S j2",
+            "",
+            "j1\nj3\n",
+        ),
+        (
+            "s.tsvz",
+            "k\t1\n",
+            "set S a 5",
+            "set S b 6",
+            "",
+            "k\t1\na\t5\nb\t6\n",
+        ),
+        (
+            "s.tsvz",
+            "k\t1\nk\t2\n",
+            "set S a 5",
+            "scrub S",
+            "",
+            "#_version_#\t1\nk\t2\na\t5\n",
+        ),
+        // (a compressed store: what the other host appended is a member of its own)
+        (
+            "s.tsvz.gz",
+            "k\t1\nj\t2\n",
+            "pop S k",
+            "pop S k",
+            "",
+            "k\t1\nj\t2\nk\n",
+        ),
+        (
+            "s.tsvz.gz",
+            "k\t1\nj\t2\n",
+            "popitem S first",
+            "popitem S first",
+            "j\t2\n",
+            "k\t1\nj\t2\nk\nj\n",
+        ),
+        (
+            "s.tsvz.gz",
+            "j\t2\n",
+            "setdefault S key a",
+            "setdefault S key b",
+            "key\ta\n",
+            "j\t2\nkey\ta\n",
+        ),
+        (
+            "s.tsvz.gz",
+            "k\t1\nk\t2\n",
+            "set S a 5",
+            "scrub S",
+            "",
+            "#_version_#\t1\nk\t2\na\t5\n",
+        ),
+    ] {
+        for more in ["", &format!("#{long}\n")] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(name);
+            let packed = name.ends_with(".gz");
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all((more.to_string() + begun).as_bytes()).unwrap();
+            let gz = gz.finish().unwrap();
+            fs::write(
+                &file,
+                if packed {
+                    gz
+                } else {
+                    (more.to_string() + begun).into()
+                },
+            )
+            .unwrap();
+            let words = |line: &str| -> Vec<String> {
+                let path = file.to_str().unwrap();
+                line.split(' ')
+                    .map(|word| {
+                        if word == "S" {
+                            path.into()
+                        } else {
+                            word.into()
+                        }
+                    })
+                    .collect()
+            };
+            let other_host = format!(
+                "'{}' {} > /dev/null",
+                env!("CARGO_BIN_EXE_tsvz"),
+                words(other).join(" ")
+            );
+            let out = tsvz()
+                .args(words(mine))
+                .env("LD_PRELOAD", &so)
+                .env("PAGES_FILE", &file)
+                .env("PAGES_OTHER", other_host)
+                .output()
+                .unwrap();
+            let what = format!(
+                "{name} {mine} {}: {:?} {}",
+                more.len(),
+                out.status,
+                text(&out.stderr)
+            );
+            assert_eq!(text(&out.stdout), said, "{what}");
+            assert_eq!(
+                out.status.code(),
+                Some(if mine == "pop S k" { 3 } else { 0 }),
+                "{what}"
+            );
+            let mut now = String::new();
+            let bytes = fs::read(&file).unwrap();
+            if packed {
+                flate2::read::MultiGzDecoder::new(&bytes[..])
+                    .read_to_string(&mut now)
+                    .unwrap();
+            } else {
+                now = String::from_utf8(bytes).unwrap();
+            }
+            let rows = now.replace(&format!("#{long}\n"), "");
+            assert_eq!(rows, left, "{what}");
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+#[test]
+fn what_was_read_of_a_store_on_nfs_before_the_lock_is_compared_under_it() {
+    // A deletion that another host had appended was zero bytes on this client's page, behind a right length and time: the row was given a second time.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), OLD_PAGES);
+    let begun = "k\t1\nj\t2\nk\n";
+    let long = format!("#{}\n", "x".repeat(4096));
+    for (name, op, behind, said, left) in [
+        ("s.tsvz", "popitem", "", "j\t2\n", "k\t1\nj\t2\nk\nj\n"),
+        ("s.tsv", "popitem", "", "j\t2\n", "k\t1\nj\t2\nk\nj\n"),
+        ("s.tsvz.1", "popitem", "", "j\t2\n", "k\t1\nj\t2\nk\nj\n"),
+        (
+            "s.tsvz",
+            "scrub",
+            &format!("{long}l\t3\n"),
+            "",
+            "#_version_#\t1\nj\t2\nl\t3\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, store) = (dir.path().join(name), name.trim_end_matches(".1"));
+        fs::write(dir.path().join(store), "").unwrap();
+        fs::write(&file, format!("{begun}{behind}")).unwrap();
+        let mut run = tsvz();
+        run.arg(op).arg(dir.path().join(store));
+        run.args((op == "popitem").then_some("first"));
+        run.env("LD_PRELOAD", &so).env("PAGES_FILE", &file);
+        let out = run.env("PAGES_FROM", "10").output().unwrap();
+        let what = format!("{name} {op}: {:?} {}", out.status, text(&out.stderr));
+        assert_eq!(text(&out.stdout), said, "{what}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), left, "{what}");
+    }
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
