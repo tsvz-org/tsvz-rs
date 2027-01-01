@@ -470,10 +470,6 @@ pub struct Writer {
 /// Waits for a block that another program is writing into a store: how long the part was as that ended; None where nothing is waited for any more.
 type Rest = dyn Fn() -> Option<u64> + Send + Sync;
 
-/// How many times in all an append goes back to its wait for a block, before it writes as the part is then, as 0.2.17 does at once. Beside a program whose blocks end within lines without a pause a
-/// `popitem`, which reads the store anew each time, never ended, nor did a large `append -` beside one that writes the line end first. Three, as the wait itself takes three such looks and blocks.
-const GO_BACKS: u32 = 3;
-
 impl Writer {
     pub fn open(store: impl AsRef<Path>) -> Result<Writer, Error> {
         let store = store.as_ref().to_path_buf();
@@ -489,11 +485,11 @@ impl Writer {
         })
     }
 
-    /// Have `wait` go on, which found the active compressed part at rest as it was `rest` bytes long, where a block has begun since, [`GO_BACKS`] times at the most. (Neither this
-    /// library nor a server waits: others stand behind them.)
+    /// Have `wait` go on, which found the active compressed part at rest as it was `rest` bytes long, where a block has begun since, `times` at the most in all: then the batch is
+    /// written as the part is. (Neither this library nor a server waits: others stand behind them.)
     #[cfg(feature = "cli")]
-    pub(crate) fn behind(mut self, rest: u64, wait: Box<Rest>) -> Writer {
-        self.rest = Some((rest, GO_BACKS, wait));
+    pub(crate) fn behind(mut self, rest: u64, times: u32, wait: Box<Rest>) -> Writer {
+        self.rest = Some((rest, times, wait));
         self
     }
 

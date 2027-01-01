@@ -21,11 +21,24 @@ fn writer(ctx: &Ctx) -> Result<Writer, Error> {
     let writer = Writer::open(&ctx.store)?
         .warnings(Some(ctx.warn.clone()))
         .delimiter(ctx.args.delimiter);
+    // A command that reads the store, or appends what standard input gave it, takes long before it writes, and a program without a pause has begun its next block by then: it
+    // goes back so often and no more. One row is written at once, and finds a moment between two blocks.
+    let long = !matches!(op.as_str(), "set" | "append") || ctx.args.args == ["-"];
+    let times = if long { GO_BACKS } else { u32::MAX };
     Ok(match ctx.rest {
-        Some(found) => writer.behind(found, Box::new(move || rest(&store, &op, format, &warn))),
+        Some(found) => writer.behind(
+            found,
+            times,
+            Box::new(move || rest(&store, &op, format, &warn)),
+        ),
         None => writer,
     })
 }
+
+/// How many times in all such a command goes back to its wait for a block, before it writes as the part is then, as 0.2.17 does at once: beside a program whose blocks end within lines
+/// without a pause a `popitem`, which reads the store anew each time, never ended, nor did a large `append -` beside one that writes the line end first. Three, as the wait takes three looks
+/// and three such blocks.
+const GO_BACKS: u32 = 3;
 
 /// How long [`ready`] waits before it looks again. (A `popitem` that rewrites a `.zst` list looks like a block that comes: with 10 ms between the looks two `append`s in a loop
 /// beside one `popitem` wrote 212 jobs a second, with 1 ms 600; 0.2.16 691.)
@@ -778,9 +791,13 @@ mod tests {
     }
 
     /// Run the command `args` (its store `p` behind the operation) beside a program that does `comes` at each step that it is told of: how often the command went back for a block.
+    /// (`-` stands for a standard input that gave the row `x 1`.)
     fn beside(args: &[&str], p: &Path, mut comes: impl FnMut(&str) + 'static) -> usize {
         let all = [&args[..1], &[p.to_str().unwrap()], &args[1..]].concat();
         let mut ctx = command(&all);
+        if args.ends_with(&["-"]) {
+            ctx.records = Some(vec![Record::from_args("x", &["1".into()])]);
+        }
         ready(&mut ctx).unwrap();
         let waited = Rc::new(Cell::new(0));
         let seen = waited.clone();
@@ -815,15 +832,17 @@ mod tests {
     }
 
     #[test]
-    fn a_command_goes_back_for_a_block_three_times_at_most() {
+    fn a_command_that_takes_long_goes_back_for_a_block_three_times_at_most() {
         // Beside a program whose next line had begun each time the command came it went back for ever: a `popitem` read the store anew each time, and met the next one.
         let block = |rows: &str| codec::encode_member(Codec::Gzip, rows.as_bytes()).unwrap();
-        for args in [
-            &["popitem", "first"][..],
-            &["pop", "a"],
-            &["setdefault", "x", "1"],
-            &["delete", "a"],
-            &["set", "x", "1"],
+        for (args, times) in [
+            (&["popitem", "first"][..], 3),
+            (&["pop", "a"], 3),
+            (&["setdefault", "x", "1"], 3),
+            (&["delete", "a"], 3),
+            (&["append", "-"], 3),
+            // (one row is written at once, and waits for as long as it takes)
+            (&["set", "x", "1"], 5),
         ] {
             for name in ["s.tsvz.gz", "s.tsv.gz"] {
                 let dir = tempfile::tempdir().unwrap();
@@ -833,7 +852,7 @@ mod tests {
                 let (file, count, mut half) = (p.clone(), came.clone(), false);
                 // The beginning of a line has come as each turn opens the part, and its end comes as the command waits for it.
                 let waited = beside(args, &p, move |at| match at {
-                    "opened" if !half => {
+                    "opened" if !half && count.get() < 5 => {
                         half = true;
                         count.set(count.get() + 1);
                         adds(&file, &block(&format!("k{}\tv", count.get())));
@@ -844,8 +863,8 @@ mod tests {
                     }
                     _ => {}
                 });
-                assert_eq!(waited, 3, "{args:?} {name}");
-                // (no line of the program's is cut: the fourth write has a line end in front)
+                assert_eq!(waited, times, "{args:?} {name}");
+                // (no line of the program's is cut: the last write has a line end in front)
                 let mut text = Vec::new();
                 for item in codec::items(Codec::Gzip, &std::fs::read(&p).unwrap()).unwrap() {
                     if let codec::Item::Data(data) = item {
