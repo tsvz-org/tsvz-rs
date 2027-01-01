@@ -141,7 +141,7 @@ fn at_once(file: &File) -> bool {
     #[cfg(target_os = "linux")]
     if WAITS.get().is_some() && crate::parts::on_own_disk(file) {
         let kind = libc::F_WRLCK as libc::c_int;
-        return fcntl(file.as_raw_fd(), F_OFD_SETLK, kind).is_ok();
+        return fcntl(file.as_raw_fd(), F_OFD_SETLK, kind, 0).is_ok();
     }
     let _ = file;
     false
@@ -185,7 +185,8 @@ fn ask_for_its_end(mut file: &File) {
 pub(crate) fn end(mut file: &File, _nfs: bool) -> io::Result<u64> {
     #[cfg(target_os = "linux")]
     if _nfs {
-        let again = |cmd| fcntl(file.as_raw_fd(), cmd, libc::F_WRLCK as libc::c_int);
+        let (fd, kind) = (file.as_raw_fd(), libc::F_WRLCK as libc::c_int);
+        let again = |cmd| fcntl(fd, cmd, kind, ALL_BUT_ONE);
         let _ = again(F_OFD_SETLK).or_else(|_| again(libc::F_SETLK));
     }
     file.seek(SeekFrom::End(0))
@@ -279,6 +280,7 @@ pub(crate) fn lock_classic(file: &File) -> io::Result<Guard<'_>> {
         file.as_raw_fd(),
         libc::F_SETLKW,
         libc::F_WRLCK as libc::c_int,
+        range(file),
     )?;
     Ok(guard)
 }
@@ -293,6 +295,7 @@ impl Drop for Guard<'_> {
             self.file.as_raw_fd(),
             libc::F_SETLK,
             libc::F_UNLCK as libc::c_int,
+            0,
         );
         let (mut held, cv) = gate();
         held.remove(&id);
@@ -314,12 +317,12 @@ fn own(file: &File, on: bool) -> io::Result<bool> {
     }
     #[cfg(target_os = "linux")]
     {
-        let (cmd, kind) = if on {
-            (F_OFD_SETLKW, libc::F_WRLCK as libc::c_int)
+        let (cmd, kind, len) = if on {
+            (F_OFD_SETLKW, libc::F_WRLCK as libc::c_int, range(file))
         } else {
-            (F_OFD_SETLK, libc::F_UNLCK as libc::c_int)
+            (F_OFD_SETLK, libc::F_UNLCK as libc::c_int, 0)
         };
-        match fcntl(file.as_raw_fd(), cmd, kind) {
+        match fcntl(file.as_raw_fd(), cmd, kind, len) {
             Ok(()) => Ok(true),
             Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(false), // before Linux 3.15
             Err(e) => Err(e),
@@ -346,22 +349,37 @@ fn own(file: &File, on: bool) -> io::Result<bool> {
     }
 }
 
-fn fcntl(fd: libc::c_int, cmd: libc::c_int, kind: libc::c_int) -> io::Result<()> {
-    // SAFETY: an all-zero `flock` is valid; the fields set below describe every byte but the last one that a file can have.
+/// The length of a lock on every byte but the last one that a file can have.
+const ALL_BUT_ONE: libc::off_t = libc::off_t::MAX;
+
+/// How much of `file` a write locks: all of it (0: to the end, wherever that is), but on NFS every byte but the last one that a file can have. Under a lock on the whole file
+/// Linux's NFS client takes its pages for right and sends them whole (`nfs_can_extend_write`), with zero bytes for what another host has appended since it looked: 52 of
+/// 20,831 rows were gone so, with this length 3 of 38,220. It meets every lock that the other one does. Not elsewhere: AFS's clients keep any lock but one on the whole
+/// file on their own host (by their sources).
+fn range(file: &File) -> libc::off_t {
+    if crate::parts::by_nfs(file) {
+        ALL_BUT_ONE
+    } else {
+        0
+    }
+}
+
+fn fcntl(fd: libc::c_int, cmd: libc::c_int, kind: libc::c_int, len: libc::off_t) -> io::Result<()> {
+    // SAFETY: an all-zero `flock` is valid; the fields set below describe the first `len` bytes of the file, all of it for 0.
     let mut fl: libc::flock = unsafe { std::mem::zeroed() };
     fl.l_type = kind as _;
     fl.l_whence = libc::SEEK_SET as _;
-    // (Not 0, to the end: under a lock on the whole file Linux's NFS client takes its pages for right and sends them whole (`nfs_can_extend_write`), with zero
-    // bytes for what another host has appended since it looked: 52 of 20,831 rows were gone so, with this length 3 of 38,220.)
-    fl.l_len = libc::off_t::MAX;
+    fl.l_len = len;
     loop {
         // SAFETY: `fd` stays open for the call; `fl` is a valid `flock`.
         if unsafe { libc::fcntl(fd, cmd, &fl as *const libc::flock) } == 0 {
             return Ok(());
         }
         let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(e);
+        match e.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::EINVAL) if fl.l_len != 0 => fl.l_len = 0, // (NFSv2 takes no such length: `nfs_lock_check_bounds`, not run)
+            _ => return Err(e),
         }
     }
 }
@@ -541,25 +559,34 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_lock_is_not_one_on_the_whole_file() {
-        // An NFS client sends whole pages under such a one, and a row that another host had just appended was gone.
+    fn on_nfs_alone_the_lock_leaves_out_the_last_byte() {
+        // An NFS client sends whole pages under a lock on the whole file, and a row that another host had just appended was gone. AFS keeps any other lock on its own host.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.tsvz");
         std::fs::write(&path, "a\t1\n").unwrap();
-        let file = OpenOptions::new().append(true).open(&path).unwrap();
-        let guard = lock(&file).unwrap();
-        if guard.classic.is_some() {
-            return; // (a process is not told of a classic lock of its own)
+        for (on_nfs, len) in [(true, libc::off_t::MAX), (false, 0)] {
+            crate::parts::ON_NFS.with(|on| on.set(on_nfs));
+            let file = OpenOptions::new().append(true).open(&path).unwrap();
+            let guard = lock(&file).unwrap();
+            crate::parts::ON_NFS.with(|on| on.set(false));
+            if guard.classic.is_some() {
+                return; // (a process is not told of a classic lock of its own)
+            }
+            let other = OpenOptions::new().append(true).open(&path).unwrap();
+            // SAFETY: an all-zero `flock` is valid, and `other` stays open for the calls, which write the lock that is in the way into it.
+            let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+            const F_OFD_GETLK: libc::c_int = 36;
+            let mut asks = || {
+                fl.l_type = libc::F_WRLCK as _;
+                (fl.l_start, fl.l_len, fl.l_pid) = (0, 0, 0);
+                let got = unsafe { libc::fcntl(other.as_raw_fd(), F_OFD_GETLK, &mut fl) };
+                assert_eq!(got, 0);
+                (fl.l_type == libc::F_WRLCK as _, fl.l_start, fl.l_len)
+            };
+            assert_eq!(asks(), (true, 0, len));
+            drop(guard);
+            assert!(!asks().0, "the unlock left some of it");
         }
-        let other = OpenOptions::new().append(true).open(&path).unwrap();
-        // SAFETY: an all-zero `flock` is valid, and `other` stays open for the call, which writes the lock that is in the way into it.
-        let mut fl: libc::flock = unsafe { std::mem::zeroed() };
-        fl.l_type = libc::F_WRLCK as _;
-        const F_OFD_GETLK: libc::c_int = 36;
-        let got = unsafe { libc::fcntl(other.as_raw_fd(), F_OFD_GETLK, &mut fl) };
-        assert_eq!(got, 0);
-        assert_eq!((fl.l_type, fl.l_start), (libc::F_WRLCK as _, 0));
-        assert_eq!(fl.l_len, libc::off_t::MAX); // (0 would be the whole file)
     }
 
     #[test]

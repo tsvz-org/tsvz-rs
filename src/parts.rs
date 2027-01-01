@@ -528,6 +528,23 @@ pub(crate) fn on_own_disk(file: &std::fs::File) -> bool {
     }
 }
 
+/// Whether `file` is on an NFS mount, told by one call (on such a mount it asks the server): for who takes a lock, each time.
+pub(crate) fn by_nfs(_file: &std::fs::File) -> bool {
+    #[cfg(test)]
+    if ON_NFS.with(|on| on.get()) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: an all-zero statfs is valid, and fstatfs only writes to it.
+    unsafe {
+        use std::os::fd::AsRawFd;
+        let mut fs: libc::statfs = std::mem::zeroed();
+        libc::fstatfs(_file.as_raw_fd(), &mut fs) == 0 && fs.f_type as u32 == 0x6969
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
 #[cfg(target_vendor = "apple")]
 fn kept(fs: &libc::statfs) -> bool {
     // SAFETY: f_fstypename is a NUL-terminated name within its array.
