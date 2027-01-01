@@ -153,6 +153,27 @@ share a store: their file locks exclude each other. Where the specification leav
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
 
+## Upgrading to 0.2.18 from 0.2.17
+
+Upgrade if programs add rows to a compressed store (`gzip -c rows >> store`, or with bgzip, pbzip2 or pzstd) while `tsvz` commands write to it or a `scrub` runs. The store
+format, handler protocol and documented library API are as before. Restart a running `tsvz serve`.
+
+**Worse than in 0.2.17:**
+
+- Beside such a program commands wait more often: for a block that has begun since they first looked, and for the rest of a line that comes in the next block (`popitem`s of four
+  workers took half as many rows a second, and none of the program's was lost). So a command waits 1 s behind a block that was just written and whose last line has no end
+  (`printf 'k\tv' | gzip -c >> store`), and a `set` or `append` to a list beside a loop of `printf "\njob" | gzip -c >> list` for three of its blocks.
+
+**Better:**
+
+- **A block that begins while a command is at work stays whole too.** Beside blocks of 20 to 600 rows, 0 to 30 ms apart, `set`s one after another lost 1,500 of 849,000
+  rows (0.2.17: 53,500 of 845,000), `popitem`s none (1 in 9). What is left are some microseconds, and what goes through `tsvz serve` or the library ([docs/limitations.md](docs/limitations.md)).
+- **A `scrub` beside such a program is no longer refused** (`the store kept changing`, exit 1, 1 in 9) and leaves no `.damaged-` copy of a block that is only half written.
+- **A row that goes on in the next block of bgzip, pbzip2 or pzstd is no longer cut in two:** `set`s without a pause lost none of 184,000 rows (0.2.17: 2,700 of 190,000).
+- A `popitem first`, `pop KEY` or `delete` gives a list's last line its end (`printf 'a\nb\nc' > jobs.tsv`), so that the next `echo d >> jobs.tsv` is a job of its own, not `cd`; not
+  where another program has the list open, or within 30 ms after it was last written.
+- A read beside a `scrub` and a program that writes in blocks hardly ever misses a row any more.
+
 ## Upgrading to 0.2.17 from 0.2.16
 
 Upgrade if programs add rows to a compressed store with `gzip -c rows >> store` while `tsvz` commands write to it. Job lists work as in 0.2.16, but

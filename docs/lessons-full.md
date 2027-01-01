@@ -1019,3 +1019,12 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: it was not. A program between two writes and a finished list leave the same bytes, and want opposite answers.
 - Lesson: before the first change of a rule that has to guess what another program means, run every script that works today by every rule, the released version first, with one worker and with several. What is worse in one of them is not built: the
   scripts get a way to say what they mean instead (`tsvz append`).
+
+## 2026-12-31 A wait is asked for once more right before the write
+- Changed: an append of a command to a compressed store looks once more under the lock, as the last thing before it writes, whether another program has begun a block since the wait, and waits again, without the lock, where one has.
+  A `scrub` reads no further than the store was whole as that wait ended. Both wait for the rest of a line too, which comes in the next block of bgzip, pbzip2 or pzstd.
+- Why we had to change: a `popitem` reads the whole store between the wait and its write, a `set` starts up: one row in 9 and one in 16 were lost beside a program that wrote blocks without a long pause. And the `scrub` took the half
+  block for damage: it was refused, or left a copy.
+- Original design was wrong because: it waited in the right place, before anything is held, and took the answer for good. What a program without the lock does is known for the moment of the look alone.
+- Lesson: a look at what others can change is good for that moment: wait where nothing is held, and ask again, in one cheap look, as the last thing before the step that cannot be undone. And what was found whole needs no second look: work
+  on that, and leave what came since where it is.

@@ -59,7 +59,7 @@ pub struct Options {
     pub(crate) every_part: bool,
     /// A read for a rewrite: it takes no more of a part than was there as it was opened, and of the last one no more
     /// than this many bytes, and says what it took ([`Took`]), by which the rewrite tells whether another program
-    /// wrote to it meanwhile, and how. (This read does not look: a rewrite's planner is given each line once. And it keeps no file open: the
+    /// wrote to it meanwhile, and how. (A `scrub` from the command line says how far it found the part whole; other rewrites set it themselves. This read does not look: a rewrite's planner is given each line once. And it keeps no file open: the
     /// rewrite cuts the part while nothing else has it open, [`crate::lock::alone`].)
     pub(crate) upto: Option<u64>,
     /// The store is read once: what a [`Store::refresh`] compares ([`Follow::known`]) is not taken

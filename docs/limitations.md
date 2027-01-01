@@ -219,7 +219,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
   The rows of a compressed block that such a program is writing in pieces (`gzip -c rows >> store`) are lost to an append, a `scrub` or a `clear` that comes between two of them:
   from 0.2.17 on only where a `tsvz serve` or a program that uses the library appends, where its program pauses for more than 1 s, on a share whose clock is 2 s behind, or in a compressed numbered part
-  beside a plain file of the store's own name (`s.tsvz.7.gz` beside `s.tsvz`; proposed, not approved yet), and where the block begins while the command is already at work (a deferred entry, below).
+  beside a plain file of the store's own name (`s.tsvz.7.gz` beside `s.tsvz`; proposed, not approved yet), and where the block begins in the instant of the write (an entry of its own, below).
+  So is a row that goes on in the next block of bgzip, pbzip2 or pzstd (waited for from 0.2.18 on).
 
   0.2.16, on CentOS 7 beside a shell loop that appends without a pause: none of 1,000 `scrub`s lost a row and none left the file longer (0.2.15: 1 of 200, and on a quiet machine others waited 1 s), and beside
   `gzip -c >>` for each row, some 1,400 a second, none of 1,200 (0.2.15: 7 of 1,200).
@@ -272,46 +273,38 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: the next version.
 - Noted: 2026-12-29.
 
-### A command on a compressed file can lose a block that begins while it is at work
-- Kind: deferred
-- What the operator sees: a command that writes waits for a block that a program is just writing (0.2.17), but a block that begins while the command is at work can be cut in two: exit 0, and the
-  rows of that block are gone. A `set` is at work for some 0.1 ms, where the last block is large for as long as it takes to read it (43 ms for 3,000,000 rows), a `pop`, `popitem`, `setdefault` or `scrub` as long as it reads the store. Beside blocks of 20 to 600 rows in 2 to 20 pieces in a `.tsvz.gz`, 0 to
-  30 ms between the blocks, `set`s one after another lost 12,060 of 227,039 rows (0.2.16: 142,082 of 245,485), `popitem`s 12,020 of 206,881 (17,614 of 205,681), those of four workers 41,571 of 217,721 (40,964); beside blocks of 400 rows in three pieces
-  3,025 `scrub`s 1,316 of 3,000,000 rows; without the wait 5,821 in 3,097; TSVZ.py 5.36 none in 158. A `pop`, `popitem` or `delete` in a list of one column keeps such a block (0.2.16).
-- The way out: `... | tsvz append s.tsvz.gz -`, or stop the writer for the scrub.
-- Why: a member that is not all there looks like one that a killed program left. Whether somebody still has the file open tells them apart, but only on a disk of the machine's own.
-- Revisit when: the next version, which is to read a compressed file as far as it is whole, as a `pop` from a list does, and to look once more under the lock before it appends (tried: `popitem`s then
-  lost 2,880 of 214,601 rows for 10,161).
-- Noted: 2026-12-30.
+### A command on a compressed file can lose a block that begins in the instant of its write
+- Kind: known limitation (proposed, not approved yet)
+- What the operator sees: a `tsvz` command that appends looks for a block once more under the lock (0.2.18). One that begins between that look and the write, some microseconds, is still cut in two: exit 0, and
+  the rows of that block are gone. Beside blocks of 20 to 600 rows in 2 to 21 pieces, 0 to 30 ms between the blocks, in `.tsvz.gz` and `.tsv.zst`, `set`s one after another lost 1,479 of 848,641 rows
+  (0.2.17: 53,536 of 844,544), those of four programs 5,055 of 964,806 (132,780 of 935,485), `popitem`s none of 775,444 (83,649 of 776,044), four workers none either. A `scrub` loses one that begins as the
+  file is cut (968 of 1,918,000 rows beside 5,982 `scrub`s; 0.2.17: 33,270, and 609 of 5,416 refused), and more where several `scrub`s of one store run at once (10,455 of 1,132,000; 46,594). A `clear` loses
+  a block that begins while it reads, as in 0.2.17.
+- The way out: `... | tsvz append s.tsvz.gz -`.
+- Why: a program that takes no lock can begin at any moment.
+- Revisit when: somebody loses a block so.
 
-### An append between two blocks of bgzip, pbzip2 or pzstd cuts a row in two
+### Beside a program that appends in blocks a read can see a row that nobody wrote while a `scrub` rewrites the file
 - Kind: deferred
-- What the operator sees: these programs end a block anywhere, also within a line, whose rest comes in the next one. A `tsvz` command that appends between the two ends the line there: the
-  row is gone, its beginning can be a row of its own, and its rest is another (`set`s without a pause beside blocks of 700 bytes, 1 ms apart: 671 of 162,000 rows gone, 115 made up; 0.2.16: 799 and 113).
-- The way out: `... | tsvz append s.tsvz.gz -`, or stop the commands while such a program writes.
-- Why: the command looks whether the last block is whole, not whether its text ends a line.
-- Revisit when: the next version: TSVZ.py 5.38 waits for the next block too.
+- What the operator sees: where a block that a program appended before a `scrub` or `clear` ended within a line, the rest of that line, which comes while the file is rewritten, stands on a line of its own until the
+  file is cut, some milliseconds: the end of a key (`34` of `k1234`) reads as a row, and for good after a kill just then. Beside a program that wrote 4 KB each 2 ms and `scrub`s without a pause 7 to 10 in 100
+  reads saw one (0.2.17 the same). Once the `scrub` has ended every row is as it was written. In a `.tsvz` the beginning of a line that comes meanwhile is hidden (0.2.18): a read missed a row, or had half a value, in 10 of
+  27,000 reads (0.2.17: 76 of 32,000).
+- The way out: write whole lines (`stdbuf -oL`, `tsvz append -`), or stop the writer for the scrub.
+- Why: the place of the first copy, which comes behind the half line, ends with a line end, so that the row of any other program that comes behind a killed `scrub` is one of its own.
+- Revisit when: the next version. Tried: a `#` at the end of that place hides the rest (11 of 7,700 reads saw a wrong row), but after a kill right then the next row that another program appends is hidden too.
 - Noted: 2026-12-31.
 
-### Beside a program that appends in blocks a read can miss a row, or see one that nobody wrote, while a `scrub` cuts the file
-- Kind: deferred
-- What the operator sees: where a block that comes as a `scrub` or `clear` cuts the file ends within a line, the piece that is there of that line reads as a row, or as the deletion of a
-  key (`k1`, the beginning of `k12`), until the file is cut, some milliseconds: a `get` just then can exit 3 for a key that is there, and a kill just then leaves it so. Once the `scrub`
-  has ended every row is as it was written. 0.2.15 and 0.2.16 do the same, and 0.2.15 could leave such a line for good.
-- The way out: write whole lines (`stdbuf -oL`, `tsvz append -`), or stop the writer for the scrub.
-- Why: a half line that stands there before the new content is written is hidden until the cut (`##`); one that comes while the file is cut is moved up with a line end behind it.
-- Revisit when: the next version, 0.2.18: the cut hides each such piece in one place (built and tried on 0.2.17, in as many lines as there are now).
-- Noted: 2026-12-30.
-
 ### A killed rewrite of a compressed file whose blocks end within a line can leave a piece of a row
-- Kind: deferred
+- Kind: known limitation (proposed, not approved yet)
 - What the operator sees: pbzip2, pzstd and bgzip before 1.17 (or with `--binary`) end a block anywhere, also within a line. A `scrub` of such a file, or a `delete` or `pop` in one of a single column, that is killed
   while the new content goes over the old one, or before the file is cut, leaves one row too many: a piece of a row, as a row of its own (run with `.gz` alone: in a model of a store of 170 KB at nearly
   every place of a kill from there on). No row is missing, and the next `scrub` keeps the piece. 0.2.16 does the same. A file whose blocks hold whole lines, as `tsvz`, `gzip -c rows >>` and TSVZ.py
   write them, is not concerned.
 - The way out: after such a kill delete the piece by hand. Or have `tsvz` write such a file anew first, by a `scrub` that is not killed: from then on its blocks hold whole lines.
-- Why: what is left of the old content begins at a block, and there within a line.
-- Revisit when: the next version.
+- Why: what is left of the old content begins at a block, and there within a line. Only in a `.gz` file could something that ends that line stand in front of it, and there in front of each step of the write;
+  in the other three it reads as damage.
+- Revisit when: somebody has such a row.
 - Noted: 2026-12-31.
 
 ### What a killed program left at the end of a file can stay there
