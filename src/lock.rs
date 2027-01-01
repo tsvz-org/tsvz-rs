@@ -22,6 +22,8 @@ pub struct Guard<'f> {
     /// The file (device and inode) of a classic POSIX lock, in the in-process gate; None for
     /// the open file description's own lock.
     classic: Option<(u64, u64)>,
+    /// The flags that `file` had before [`Guard::past`]; None where it is not on NFS.
+    had: Option<libc::c_int>,
     /// (dropped last, once the lock is let go of)
     _quiet: Quiet,
 }
@@ -78,6 +80,82 @@ impl<'f> Guard<'f> {
     pub(crate) fn classic(&self) -> bool {
         self.classic.is_some()
     }
+
+    /// Have `file`, which is on NFS, read past the pages that its client keeps, for as long as the lock is held. One of them can have been read by the size from
+    /// before another host's append, and has zero bytes for the rest, which the client takes for right: a `popitem` moved them up in the place of jobs. And it
+    /// drops none of them for a lock that it grants by itself, as while the server has left the file to it (NFSv4). A look at the file's end asks the server then,
+    /// too (`nfs_revalidate_file_size`), and no older answer counts any more.
+    fn past(&mut self, device: u64) {
+        let had = flags(self.file);
+        // (the kernel refuses it beside O_APPEND)
+        if had >= 0 && set_flags(self.file, had & !libc::O_APPEND | PAST).is_ok() {
+            self.had = Some(had);
+            // (not under a classic lock, which goes with any other descriptor of the file that is closed: nothing is read by its name then)
+            PAST_ON.set(self.classic.is_none().then_some(device));
+        }
+    }
+}
+
+/// What a file is open with to be read past the pages that an NFS client keeps. (For tests, whose files are on a disk of this host, another one, which does nothing to a file: there a
+/// read with that one has to begin and to end where a block does.)
+#[cfg(target_os = "linux")]
+const PAST: libc::c_int = if cfg!(test) {
+    libc::O_NONBLOCK
+} else {
+    libc::O_DIRECT
+};
+/// Not asked for elsewhere.
+#[cfg(not(target_os = "linux"))]
+const PAST: libc::c_int = 0;
+
+thread_local! {
+    /// The device of the file on NFS that this thread has locked.
+    static PAST_ON: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Whether this thread has a file on NFS locked: what it has read of it by the client's pages can be wrong.
+pub(crate) fn on_nfs() -> bool {
+    PAST_ON.get().is_some()
+}
+
+/// Open `path` to read it: past the client's pages too where this thread has a file of that mount locked ([`Guard::past`]).
+pub(crate) fn open(path: &std::path::Path) -> io::Result<File> {
+    let file = File::open(path)?;
+    if on_nfs() && file.metadata().ok().map(|it| it.dev()) == PAST_ON.get() {
+        set_flags(&file, flags(&file) | PAST)?;
+    }
+    Ok(file)
+}
+
+/// `act` on `file` by the pages and the size that its client keeps, whether it is locked or not, and with `appends` behind its end: for a write, which would go to
+/// the server's disk a page at a time without them, and for a look that is to see the programs of this host alone.
+pub(crate) fn by_pages<T>(
+    file: &File,
+    appends: bool,
+    act: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let had = flags(file);
+    let now = had & !PAST | if appends { libc::O_APPEND } else { 0 };
+    if now == had {
+        return act();
+    }
+    set_flags(file, now)?;
+    let done = act();
+    set_flags(file, had).and(done)
+}
+
+/// The flags that `file` is open with.
+fn flags(file: &File) -> libc::c_int {
+    // SAFETY: fcntl only reads the flags of the open file that `file` keeps.
+    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) }
+}
+
+fn set_flags(file: &File, flags: libc::c_int) -> io::Result<()> {
+    // SAFETY: fcntl only sets the flags of the open file that `file` keeps.
+    match unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags) } {
+        0.. => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 type Held = HashSet<(u64, u64)>;
@@ -100,23 +178,32 @@ fn gate() -> (MutexGuard<'static, Held>, &'static Condvar) {
 pub fn lock(file: &File) -> io::Result<Guard<'_>> {
     #[cfg(test)]
     let _waiting = Waiting::on(file)?;
-    let taken = match at_once(file) {
+    let free = at_once(file);
+    // (asked before the lock: right behind it the client would ask the server for that once more)
+    let nfs = (!free && crate::parts::by_nfs(file)).then(|| file.metadata());
+    let nfs = nfs.transpose()?.map(|it| it.dev());
+    let len = nfs.map_or(0, |_| ALL_BUT_ONE);
+    let taken = match free {
         true => Ok(true),
-        false => told_of_a_wait(|| own(file, true)),
+        false => told_of_a_wait(|| own(file, Some(len))),
     };
     let guard = match taken {
         Ok(true) => Ok(Guard {
             file,
             classic: None,
+            had: None,
             _quiet: Quiet::new(),
         }),
-        Ok(false) => told_of_a_wait(|| lock_classic(file)),
+        Ok(false) => told_of_a_wait(|| lock_classic(file, len)),
         Err(e) => Err(e),
     };
-    let guard = guard.map_err(|e| match e.raw_os_error() {
+    let mut guard = guard.map_err(|e| match e.raw_os_error() {
         Some(libc::ENOLCK) => io::Error::new(e.kind(), format!("{e}: {NO_SERVICE}")),
         _ => e,
     })?;
+    if let Some(device) = nfs {
+        guard.past(device);
+    }
     ask_for_its_end(file);
     Ok(guard)
 }
@@ -148,48 +235,54 @@ fn at_once(file: &File) -> bool {
 }
 
 /// `wait`, of which [`WAITS`] is told where it takes long. (By a thread of its own, which ends by itself: a kernel that waits for a server runs no
-/// signal's handler, and hangs in a lock that is not to be waited for, too. It is not waited for: where nobody reads what it says it can stand still, and
-/// this program has the lock by then. Where no thread can be had, or there is no room for one ([`crate::codec::limited`]), nothing is told.)
+/// signal's handler, and hangs in a lock that is not to be waited for, too.)
 fn told_of_a_wait<T>(wait: impl FnOnce() -> T) -> T {
-    let Some(tell) = WAITS.get().filter(|_| !crate::codec::limited()) else {
+    let Some(tell) = WAITS.get() else {
         return wait();
     };
     let (done, waits) = mpsc::channel::<()>();
-    let tells = move || {
+    aside(move || {
         if waits.recv_timeout(LONG_WAIT) == Err(mpsc::RecvTimeoutError::Timeout) {
             tell();
         }
-    };
-    // (it takes no signal, as it can still be there as a part is rewritten: a Ctrl-C would end the program through it)
-    let _ = crate::maint::uninterrupted(|_| std::thread::Builder::new().spawn(tells));
+    });
     let got = wait();
     drop(done);
     got
 }
 
+/// Run `tell`, which says something of a wait, on a thread of its own, which is not waited for: where nobody reads standard error it can stand still there, and who waits goes on all
+/// the same; and what this thread holds its warnings back for ([`Quiet`]) is not in its way. It takes no signal, as it can still be there as a part is rewritten: a Ctrl-C would end
+/// the program through it. Where no thread can be had, or there is no room for one ([`crate::codec::limited`]), nothing is told.
+pub(crate) fn aside(tell: impl FnOnce() + Send + 'static) {
+    if !crate::codec::limited() {
+        let _ = crate::maint::uninterrupted(|_| std::thread::Builder::new().spawn(tell));
+    }
+}
+
 /// Linux's SMB client goes on for a second with the size and times it has of a file, under the lock
 /// too: a look finds nothing new, and an append is written over another host's. Asked for the file's
 /// end, it asks the server (`cifs_llseek`): a longer file shows; a shorter one does not while this
-/// host has it open for writing (`is_size_safe_to_change`). The file's position stays as it was.
+/// host has it open for writing (`is_size_safe_to_change`). An NFS client does so as well
+/// ([`Guard::past`]). The file's position stays as it was.
 fn ask_for_its_end(mut file: &File) {
     if let Ok(at) = file.stream_position() {
-        let _ = file.seek(SeekFrom::End(0));
+        let _ = end(file);
         let _ = file.seek(SeekFrom::Start(at));
     }
 }
 
-/// Where `file`, which this process has locked, ends now, also where another host has appended to it. An NFS client (`_nfs`: [`crate::parts::on_nfs`])
-/// goes by the size and the pages that it keeps, for 3 s and more; it lets go of both, and asks the server, where a lock is taken: this one once more.
-/// Not elsewhere: an SMB client keeps each of them, and hands all to the server in one request once another host opens the file; the server refuses the
-/// second, and the first with it, and that host has the lock too (by the sources of both, not run). There the look at the end is what asks.
-pub(crate) fn end(mut file: &File, _nfs: bool) -> io::Result<u64> {
-    #[cfg(target_os = "linux")]
-    if _nfs {
-        let (fd, kind) = (file.as_raw_fd(), libc::F_WRLCK as libc::c_int);
-        let again = |cmd| fcntl(fd, cmd, kind, ALL_BUT_ONE);
-        let _ = again(F_OFD_SETLK).or_else(|_| again(libc::F_SETLK));
-    }
+/// Where `file`, which this process has locked, ends now, also where another host has appended to it: a client of NFS or SMB asks its server.
+pub(crate) fn end(mut file: &File) -> io::Result<u64> {
+    #[cfg(test)]
+    ASKED.set(ASKED.get() + usize::from(flags(file) & PAST != 0));
     file.seek(SeekFrom::End(0))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many looks of this thread at a file's end asked an NFS server: for tests.
+    pub(crate) static ASKED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// No other program has this file open, and who opens it, as a shell does for each `>>`, waits until this is dropped ([`alone`]).
@@ -260,8 +353,8 @@ impl Drop for Alone<'_> {
     }
 }
 
-/// [`lock`] by a classic POSIX lock, behind the in-process gate.
-pub(crate) fn lock_classic(file: &File) -> io::Result<Guard<'_>> {
+/// [`lock`] by a classic POSIX lock on the first `len` bytes, behind the in-process gate.
+pub(crate) fn lock_classic(file: &File, len: libc::off_t) -> io::Result<Guard<'_>> {
     let meta = file.metadata()?;
     let id = (meta.dev(), meta.ino());
     let (mut held, cv) = gate();
@@ -273,6 +366,7 @@ pub(crate) fn lock_classic(file: &File) -> io::Result<Guard<'_>> {
     let guard = Guard {
         file,
         classic: Some(id),
+        had: None,
         _quiet: Quiet::new(),
     };
     // Dropped on failure: the gate is opened again.
@@ -280,15 +374,19 @@ pub(crate) fn lock_classic(file: &File) -> io::Result<Guard<'_>> {
         file.as_raw_fd(),
         libc::F_SETLKW,
         libc::F_WRLCK as libc::c_int,
-        range(file),
+        len,
     )?;
     Ok(guard)
 }
 
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
+        if let Some(had) = self.had {
+            let _ = set_flags(self.file, had);
+            PAST_ON.set(None);
+        }
         let Some(id) = self.classic else {
-            let _ = own(self.file, false);
+            let _ = own(self.file, None);
             return;
         };
         let _ = fcntl(
@@ -308,19 +406,18 @@ const F_OFD_SETLK: libc::c_int = 37;
 #[cfg(target_os = "linux")]
 const F_OFD_SETLKW: libc::c_int = 38;
 
-/// Lock (`on`) or unlock the file by its open file description: an open file description
+/// Lock (the first `len` bytes of) or unlock (None) the file by its open file description: an open file description
 /// lock on Linux, `flock` elsewhere. Ok(false) when the kernel or file system has no such lock.
-fn own(file: &File, on: bool) -> io::Result<bool> {
+fn own(file: &File, len: Option<libc::off_t>) -> io::Result<bool> {
     #[cfg(test)]
     if CLASSIC.with(|c| c.get()) {
         return Ok(false);
     }
     #[cfg(target_os = "linux")]
     {
-        let (cmd, kind, len) = if on {
-            (F_OFD_SETLKW, libc::F_WRLCK as libc::c_int, range(file))
-        } else {
-            (F_OFD_SETLK, libc::F_UNLCK as libc::c_int, 0)
+        let (cmd, kind, len) = match len {
+            Some(len) => (F_OFD_SETLKW, libc::F_WRLCK as libc::c_int, len),
+            None => (F_OFD_SETLK, libc::F_UNLCK as libc::c_int, 0),
         };
         match fcntl(file.as_raw_fd(), cmd, kind, len) {
             Ok(()) => Ok(true),
@@ -330,7 +427,11 @@ fn own(file: &File, on: bool) -> io::Result<bool> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let op = if on { libc::LOCK_EX } else { libc::LOCK_UN };
+        let op = if len.is_some() {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_UN
+        };
         loop {
             // SAFETY: flock only operates on the descriptor, which `file` keeps open.
             if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
@@ -349,20 +450,11 @@ fn own(file: &File, on: bool) -> io::Result<bool> {
     }
 }
 
-/// The length of a lock on every byte but the last one that a file can have.
-const ALL_BUT_ONE: libc::off_t = libc::off_t::MAX;
-
-/// How much of `file` a write locks: all of it (0: to the end, wherever that is), but on NFS every byte but the last one that a file can have. Under a lock on the whole file
-/// Linux's NFS client takes its pages for right and sends them whole (`nfs_can_extend_write`), with zero bytes for what another host has appended since it looked: 52 of
+/// The length of a lock on every byte but the last one that a file can have: what a write locks on NFS, and of any other file all (0: to the end, wherever that is). Under a lock
+/// on the whole file Linux's NFS client takes its pages for right and sends them whole (`nfs_can_extend_write`), with zero bytes for what another host has appended since it looked: 52 of
 /// 20,831 rows were gone so, with this length 3 of 38,220. It meets every lock that the other one does. Not elsewhere: AFS's clients keep any lock but one on the whole
 /// file on their own host (by their sources).
-fn range(file: &File) -> libc::off_t {
-    if crate::parts::by_nfs(file) {
-        ALL_BUT_ONE
-    } else {
-        0
-    }
-}
+const ALL_BUT_ONE: libc::off_t = libc::off_t::MAX;
 
 fn fcntl(fd: libc::c_int, cmd: libc::c_int, kind: libc::c_int, len: libc::off_t) -> io::Result<()> {
     // SAFETY: an all-zero `flock` is valid; the fields set below describe the first `len` bytes of the file, all of it for 0.
@@ -567,7 +659,6 @@ mod tests {
         for (on_nfs, len) in [(true, libc::off_t::MAX), (false, 0)] {
             crate::parts::ON_NFS.with(|on| on.set(on_nfs));
             let file = OpenOptions::new().append(true).open(&path).unwrap();
-            assert_eq!(range(&file), len); // (where another test has set `WAITS`, the lock of a file on an own disk does not ask)
             let guard = lock(&file).unwrap();
             crate::parts::ON_NFS.with(|on| on.set(false));
             if guard.classic.is_some() {
@@ -590,6 +681,49 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_locked_file_on_nfs_is_read_past_its_clients_pages_and_written_by_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.tsvz");
+        std::fs::write(&path, "a\t1\n").unwrap();
+        let file = OpenOptions::new().read(true).append(true).open(&path);
+        let file = file.unwrap();
+        // (the locked file itself, and one that is opened by its name meanwhile)
+        let open_with = || {
+            let it = flags(&file) & (PAST | libc::O_APPEND);
+            (it, flags(&open(&path).unwrap()) & PAST)
+        };
+        assert_eq!(open_with(), (libc::O_APPEND, 0));
+        crate::parts::ON_NFS.with(|on| on.set(true));
+        let guard = lock(&file).unwrap();
+        crate::parts::ON_NFS.with(|on| on.set(false));
+        assert_eq!(open_with(), (PAST, PAST));
+        // (not one on another mount, which may take no such reads)
+        let other = open(Path::new("/proc/self/status")).unwrap();
+        assert_eq!(flags(&other) & PAST, 0);
+        for (appends, with) in [(true, libc::O_APPEND), (false, 0)] {
+            by_pages(&file, appends, || {
+                assert_eq!(open_with().0, with);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(open_with(), (PAST, PAST));
+        }
+        drop(guard);
+        assert_eq!(open_with(), (libc::O_APPEND, 0));
+        drop(lock(&file).unwrap());
+        assert_eq!(open_with(), (libc::O_APPEND, 0));
+        // A classic lock goes with any other descriptor of the file that is closed: nothing may be read by its name then.
+        let _classic = Classic::here();
+        crate::parts::ON_NFS.with(|on| on.set(true));
+        let guard = lock(&file).unwrap();
+        crate::parts::ON_NFS.with(|on| on.set(false));
+        assert_eq!((open_with(), on_nfs()), ((PAST, 0), false));
+        drop(guard);
+        assert_eq!(open_with(), (libc::O_APPEND, 0));
+    }
+
     #[test]
     fn the_lock_outlives_closing_another_descriptor_of_its_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -606,6 +740,10 @@ mod tests {
         assert!(!locked_elsewhere(&path));
     }
 
+    fn classic(file: &File) -> io::Result<Guard<'_>> {
+        lock_classic(file, 0)
+    }
+
     #[test]
     fn the_classic_fallback_excludes_other_processes_and_threads_by_file() {
         // Where the kernel refuses the description's own lock: the gate stands in for the
@@ -616,9 +754,9 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         std::fs::hard_link(&path, &other).unwrap();
         let first = OpenOptions::new().append(true).open(&path).unwrap();
-        let guard = lock_classic(&first).unwrap();
+        let guard = classic(&first).unwrap();
         assert!(locked_elsewhere(&path));
-        assert_eq!(excludes(guard, &other, lock_classic), ["first", "second"]);
+        assert_eq!(excludes(guard, &other, classic), ["first", "second"]);
         assert!(!locked_elsewhere(&path), "released");
     }
 }

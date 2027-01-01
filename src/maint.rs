@@ -283,20 +283,30 @@ struct Now {
 
 /// What `file`, the part at `path`, which the caller has locked, holds now, of a `list` ([`New::list`]) as far as it was read. None where it is to be read
 /// again: others did more to it since the read that `took` it than append to it, or another scrub's rotation renamed it away between
-/// its opening and the lock, as [`Writer::append_at`] checks too.
-fn held_now(path: &Path, mut file: &File, took: &Took, list: bool) -> Result<Option<Now>, Error> {
+/// its opening and the lock, as [`Writer::append_at`] checks too. `keep`: as [`Took::appended`].
+fn held_now(
+    path: &Path,
+    mut file: &File,
+    took: &Took,
+    list: bool,
+    keep: bool,
+) -> Result<Option<Now>, Error> {
     let io = |e: io::Error| Error::io(path, e);
     let (stamp, most) = match list {
         true => (took.stamp, took.stamp.size),
         false => (Stamp::of(&file.metadata().map_err(io)?), u64::MAX),
     };
+    // (at once: piece by piece from 32 bytes on, each of which an NFS server is asked for, it took seven reads for 2 KB. Without room for it the command fails, and does not end by a signal.)
     let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(stamp.size as usize + 1)
+        .map_err(|_| io(io::ErrorKind::OutOfMemory.into()))?;
     if !crate::write::names(path, file) {
         return Ok(None);
     }
     file.rewind().map_err(io)?; // (a held one may have been copied from: `backup`)
     file.take(most).read_to_end(&mut bytes).map_err(io)?;
-    let appended = took.appended(&stamp, &bytes).map_err(io)?;
+    let appended = took.appended(&stamp, &bytes, keep).map_err(io)?;
     let appended = appended.map(std::borrow::Cow::into_owned);
     Ok(appended.map(|appended| Now { bytes, appended }))
 }
@@ -351,7 +361,7 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
             None => return Ok(None),
         }
     }
-    let old = match held_now(path, file, took, new.list)? {
+    let old = match held_now(path, file, took, new.list, how.keep)? {
         Some(now) if now.appended.is_empty() || how.keep => {
             // (and the line that the read ended within, whose end is still to come: it is no row yet. Where nobody else has the file open a program that is
             // gone left it: it goes; and so do zero bytes at the end, which a crash leaves and no program writes: with a row behind them they are damage.
@@ -517,7 +527,7 @@ fn backup(
             (&opened, Some(lock::lock(&opened).map_err(io)?))
         }
     };
-    let Some(now) = held_now(path, file, took, false)? else {
+    let Some(now) = held_now(path, file, took, false, true)? else {
         return Ok(None);
     };
     let target = copy_damaged(path, file, &now.bytes)?;
@@ -669,13 +679,13 @@ fn write_kept(
 /// which compacting them would break for the active part.
 pub fn scrub(store: &Path, options: &Options) -> Result<Outcome, Error> {
     refuse_a_part("scrub", store)?;
-    let options = &once(options);
+    let mut options = once(options);
     let mut backed_up: Vec<(Stamp, PathBuf)> = Vec::new();
     let mut why = "the store kept changing while it was being compacted".to_string();
     // The error of a file found missing by every attempt so far, the same file each time.
     let mut missing: Option<Error> = None;
     for at in 0..ATTEMPTS {
-        match attempt(store, options, at + 1 == ATTEMPTS, &mut backed_up) {
+        match attempt(store, &options, at + 1 == ATTEMPTS, &mut backed_up) {
             Ok(Step::Done(outcome)) => {
                 // Copies of a damaged part an attempt made, other than the one the outcome names.
                 let named = match &outcome {
@@ -695,6 +705,7 @@ pub fn scrub(store: &Path, options: &Options) -> Result<Outcome, Error> {
                 return Ok(outcome);
             }
             Ok(Step::Again(gone)) => {
+                options.upto = None; // (another program did more to the file than append to it)
                 let same = |a: &Error, b: &Error| io_path(a).is_some() && io_path(a) == io_path(b);
                 missing = match (gone, missing.take()) {
                     (Some(e), None) if at == 0 => Some(e),
@@ -838,12 +849,15 @@ fn attempt(
         Step::Again
     );
     between();
+    // As far as the command found the only part whole, where that waited for a block ([`Options::upto`]): one that has begun since is no damage, and stays as a row that comes does.
+    let upto = options.upto.or(Some(u64::MAX));
+    let as_far = |options| Options { upto, ..options };
     // A loose file is planned in this read, and written in a second (`write_kept`).
     let plan =
         loose_delimiter(store, options)?.map(|d| Arc::new(Mutex::new(loose::ScrubPlan::new(d))));
     let s = read!(
         match (&plan, multi) {
-            (Some(plan), _) => Store::open(store, planned(options, plan)),
+            (Some(plan), _) => Store::open(store, as_far(planned(options, plan))),
             // As every reader reads them: from the last snapshot part on (§19.10.3). What the parts before
             // it hold besides is no row, and none is to be made of it.
             (None, true) => {
@@ -859,7 +873,7 @@ fn attempt(
                     verify: true,
                     ..whole(options)
                 };
-                Store::open(store, verifying)
+                Store::open(store, as_far(verifying))
             }
         },
         Step::Again
@@ -1909,7 +1923,7 @@ pub fn clear(store: &Path, options: &Options) -> Result<Outcome, Error> {
             let cleared = Writer::open(store)?
                 .warnings(options.warnings.clone())
                 .append_decided(&mut |lock| {
-                    let now = held_now(&active.path, lock.file(), took, false)?;
+                    let now = held_now(&active.path, lock.file(), took, false, false)?;
                     // No key goes that another program has written since the read.
                     gone = now.map(|now| {
                         let since = s.since(&now.appended);
@@ -2003,7 +2017,7 @@ pub(crate) enum LooseDelete {
     Nothing,
 }
 
-/// Delete `keys`, as a reader names them ([`loose::name`]), from a loose file (§20.2 `delete`), as the
+/// Delete `keys`, as a reader names them ([`loose::name`]), from a loose file, by its `writer` where a line deletes (§20.2 `delete`), as the
 /// file's column count says: more than one column, a key alone is a deletion, appended for each key
 /// asked, live or not; one column, where a key alone is a row and no line can delete, a rewrite
 /// without the lines of the keys ([`take_out`]); no keyed line yet, nothing, since a key alone would
@@ -2012,15 +2026,13 @@ pub(crate) enum LooseDelete {
 /// in between. A missing file is created (§20.2.2).
 #[cfg(feature = "cli")]
 pub(crate) fn delete_loose(
+    mut writer: Writer,
     store: &Path,
     options: &Options,
     keys: &[String],
 ) -> Result<LooseDelete, Error> {
     let d = loose_delimiter(store, options)?.expect("a loose file");
     let codec = parts::unnumbered(store)?.codec;
-    let mut writer = Writer::open(store)?
-        .warnings(options.warnings.clone())
-        .delimiter(options.delimiter);
     if keys.is_empty() && !parts::list(store)?.is_empty() {
         return Ok(LooseDelete::Nothing);
     }
@@ -3202,7 +3214,7 @@ mod tests {
                 b"a\t1\nb\t2\n".to_vec(),
                 false,
             ),
-            // whole members; one that is not whole, read so or appended so; half a line in one
+            // whole members; one that is not whole yet, which goes on behind the new content, or was read so; half a line in one, the same
             (
                 "s.tsvz.gz",
                 gz("a\t1\n"),
@@ -3213,25 +3225,32 @@ mod tests {
                 "s.tsvz.gz",
                 gz("a\t1\n"),
                 [gz("a\t1\n"), half.clone()].concat(),
-                false,
+                true,
             ),
             (
                 "s.tsvz.gz",
                 gz("a\t1\n"),
                 [gz("a\t1\n"), gz("b\t2\n"), half.clone()].concat(),
-                false,
+                true,
             ),
             ("s.tsvz.gz", half.clone(), gz("b\t2\n"), false),
             (
                 "s.tsvz.gz",
                 gz("a\t1\n"),
                 [gz("a\t1\n"), gz("b\t2")].concat(),
-                false,
+                true,
             ),
             (
                 "s.tsvz.gz",
                 gz("a\t1\nb"),
                 [gz("a\t1\nb"), gz("\t2\n")].concat(),
+                false,
+            ),
+            // a member that is not whole with another behind it, which a killed program left
+            (
+                "s.tsvz.gz",
+                gz("a\t1\n"),
+                [gz("a\t1\n"), half.clone(), gz("c\t3\n")].concat(),
                 false,
             ),
         ] {
@@ -3611,7 +3630,12 @@ mod tests {
     /// `delete KEY` in the loose file `p`.
     #[cfg(feature = "cli")]
     fn delete(p: &Path, options: &Options, key: &str) -> Result<LooseDelete, Error> {
-        delete_loose(p, options, &[key.to_string()])
+        delete_loose(
+            Writer::open(p).unwrap().warnings(options.warnings.clone()),
+            p,
+            options,
+            &[key.to_string()],
+        )
     }
 
     /// Queue what another process does at each step of the next scrub, clear or loose delete in this thread.
@@ -3931,6 +3955,32 @@ mod tests {
         meanwhile(vec![nothing(), Box::new(back)]);
         assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
         assert_eq!(rows(&p), [["a", "1"], ["b", "2"], ["w", "1"]]);
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn a_scrub_tried_again_reads_the_file_to_its_end() {
+        // A command's `scrub` reads as far as its wait found the part whole. A file written anew since ends a block elsewhere: read no further than that, each try found
+        // one cut short.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz.gz");
+        let found = bytes_of("s.tsvz.gz", "a\t1\n");
+        fs::write(&p, &found).unwrap();
+        let rows_anew: String = (0..40).map(|i| format!("k{i}\tv{i}\n")).collect();
+        let anew = bytes_of("s.tsvz.gz", &("k0\told\n".to_string() + &rows_anew));
+        assert!(anew.len() > found.len());
+        let q = p.clone();
+        meanwhile(vec![
+            nothing(),
+            Box::new(move || fs::write(q, anew).unwrap()),
+        ]);
+        let options = Options {
+            upto: Some(found.len() as u64),
+            ..opts()
+        };
+        assert_eq!(scrub(&p, &options).unwrap(), Outcome::Written);
+        assert_eq!(rows(&p).len(), 40);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1); // (no copy of damage)
     }
 
     #[test]

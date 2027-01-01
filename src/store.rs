@@ -13,6 +13,7 @@ use hashbrown::HashMap;
 use crate::codec::{self, Item};
 use crate::escape;
 use crate::frame::{Framer, Line};
+use crate::lock;
 use crate::loose;
 use crate::name::{self, Codec, Format};
 use crate::parts::{self, Stamp};
@@ -59,7 +60,7 @@ pub struct Options {
     pub(crate) every_part: bool,
     /// A read for a rewrite: it takes no more of a part than was there as it was opened, and of the last one no more
     /// than this many bytes, and says what it took ([`Took`]), by which the rewrite tells whether another program
-    /// wrote to it meanwhile, and how. (This read does not look: a rewrite's planner is given each line once. And it keeps no file open: the
+    /// wrote to it meanwhile, and how. (A `scrub` from the command line says how far it found the part whole; other rewrites set it themselves. This read does not look: a rewrite's planner is given each line once. And it keeps no file open: the
     /// rewrite cuts the part while nothing else has it open, [`crate::lock::alone`].)
     pub(crate) upto: Option<u64>,
     /// The store is read once: what a [`Store::refresh`] compares ([`Follow::known`]) is not taken
@@ -324,11 +325,12 @@ impl Took {
     /// where it is to be read again: it does not begin with the bytes that were read; it, or what was read, ends
     /// within a line or a member; or it was written to and is no longer, as where a program that takes no lock copies
     /// another file over it; or a rewrite was killed there, before it went over what was read: its first copy ([`crate::inplace`]) stands behind that then, and says the
-    /// same rows again.
+    /// same rows again. `keep`: it all stays behind the new content as it is, in a compressed part also a member that is not all there yet, or that ends within a line.
     pub(crate) fn appended<'b>(
         &self,
         stamp: &Stamp,
         now: &'b [u8],
+        keep: bool,
     ) -> std::io::Result<Option<Cow<'b, [u8]>>> {
         let size = usize::try_from(self.stamp.size).unwrap_or(usize::MAX);
         let Some((read, rest)) = now.split_at_checked(size) else {
@@ -344,18 +346,26 @@ impl Took {
         }
         // (behind a part that held nothing, the header that another program began it with would be a comment)
         let (mut text, mut whole) = (Cow::Borrowed(rest), !self.open && size > 0);
+        let mut cut = false;
         if let Some(codec) = self.codec {
             let mut lines = Vec::new();
             codec::read_items(codec, rest, &mut |item| {
                 match item {
-                    Item::Data(out) => lines.extend_from_slice(&out),
+                    Item::Data(out) if !cut => lines.extend_from_slice(&out),
+                    // (not the zero bytes of a place for a copy)
+                    Item::CutShort { offset, out } if keep && !cut && rest[offset] != 0 => {
+                        cut = true;
+                        lines.extend_from_slice(&out);
+                    }
+                    Item::Break if cut => {}
                     _ => whole = false,
                 }
                 whole
             })?;
             text = lines.into();
         }
-        whole &= text.ends_with(b"\n");
+        let goes_on = cut || self.codec.is_some() && !text.is_empty();
+        whole &= text.ends_with(b"\n") || keep && goes_on;
         // (a page of empty lines stands behind such a copy, or, but for a row that came in between, before one of TSVZ.py's; in a compressed part of
         // zero bytes, behind ours alone)
         let blank = if self.codec.is_some() { 0 } else { b'\n' };
@@ -390,6 +400,8 @@ pub(crate) struct Follow {
     /// one of the same size can have the same stamp, or it left its compare to the next: that one
     /// compares, whatever the stamp says.
     pub racy: bool,
+    /// All that was read was read, or compared since, under the lock of a file on NFS ([`lock::on_nfs`]).
+    pub past: bool,
 }
 
 /// What an attempt to read a store says, held while the attempt may still be thrown away: one that
@@ -460,6 +472,8 @@ thread_local! {
     pub(crate) static TORN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many times this thread compared what was read of a part ([`begins_with`]): for tests.
     pub(crate) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times this thread read a store from its first part on: for tests.
+    pub(crate) static LOADED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// What another program does once a compressed part is read for a rewrite and before it is decoded: for tests.
     pub(crate) static PACKED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     /// What another program does once a read has taken its look at a part and before it reads that: for tests.
@@ -684,6 +698,12 @@ pub(crate) fn first_count(
     Ok(cells.or_else(|| count(&last, framer.tail_after_bom())))
 }
 
+/// Whether the compressed part `file` is a job list: a loose file of one column, or with no line yet, as far as its first `size` bytes say.
+pub(crate) fn is_list(file: &File, size: u64, codec: Codec, format: Format) -> bool {
+    let cells = || first_count(file, size, Some(codec), format.delimiter, false);
+    !format.strict && matches!(cells(), Ok(None | Some(1)))
+}
+
 /// Whether the first lines of `part` look like a snapshot part's (§19.10.1): its first committed
 /// line, or its second after a comment, is `#_snapshot_#` without a value. Only the start of the
 /// part is read, a page at a time, until those lines say yes or no (a compressed one's before its
@@ -691,7 +711,7 @@ pub(crate) fn first_count(
 /// only chooses where a read begins: the read of that part confirms it (`Store::marked`), and says
 /// what keeps this one from reading it.
 fn looks_marked(part: &parts::Part, format: Format) -> bool {
-    let Ok(file) = File::open(&part.path) else {
+    let Ok(file) = lock::open(&part.path) else {
         return false;
     };
     if part.codec.is_none() {
@@ -880,6 +900,8 @@ impl Store {
         limit: Option<usize>,
         dirs: parts::DirTrust,
     ) -> Result<Store, Error> {
+        #[cfg(test)]
+        LOADED.set(LOADED.get() + 1);
         // What one read said, the next does not say again.
         let said = options.warnings.clone();
         let options = Options {
@@ -1120,7 +1142,7 @@ impl Store {
         last: bool,
         judge: Option<&mut SnapshotLines>,
     ) -> Result<(), Error> {
-        let file = File::open(&part.path).map_err(|e| Error::io(&part.path, e))?;
+        let file = lock::open(&part.path).map_err(|e| Error::io(&part.path, e))?;
         let meta = file.metadata().map_err(|e| Error::io(&part.path, e))?;
         if meta.is_dir() {
             return Err(Error::io(
@@ -1286,6 +1308,7 @@ impl Store {
             self.follow.known = known;
             self.last = (!takes).then_some(file);
         }
+        self.follow.past = lock::on_nfs();
         Ok(())
     }
 
@@ -1547,7 +1570,10 @@ impl Store {
     /// Linux client lets nothing else read it then, this process's other descriptors neither.
     pub(crate) fn catch_up(&mut self, locked: Option<&File>) -> Result<Option<Refreshed>, Error> {
         let own = self.follow.own.take();
-        if self.torn || !self.same_parts()? {
+        // (what was read by the pages of an NFS client can be wrong behind a right stamp: [`lock::Guard::past`])
+        let doubt = lock::on_nfs() && !self.follow.past;
+        self.follow.racy |= doubt;
+        if self.torn || doubt && self.parts.len() > 1 || !self.same_parts()? {
             return Ok(None);
         }
         for i in 0..self.parts.len() {
@@ -1593,7 +1619,7 @@ impl Store {
         if self.last_look().is_some_and(|at| at.size <= end) {
             // (one that was let go of is opened again: what was read of it is compared then, not read and replayed anew)
             if self.last.is_none() {
-                self.last = self.parts.last().and_then(|p| File::open(&p.path).ok());
+                self.last = self.parts.last().and_then(|p| lock::open(&p.path).ok());
             }
             self.refresh()?;
         }
@@ -1605,7 +1631,7 @@ impl Store {
         };
         if let (Some(known), Some(part)) = (known, self.parts.last()) {
             let io = |e| Error::io(&part.path, e);
-            if begins_with(&File::open(&part.path).map_err(io)?, read, &known).map_err(io)? {
+            if begins_with(&lock::open(&part.path).map_err(io)?, read, &known).map_err(io)? {
                 let row = self.table.slots.last().and_then(Option::as_ref);
                 let key = row.map(|slot| slot.key.clone());
                 key.iter().for_each(|key| self.table.delete(key));
@@ -1632,6 +1658,12 @@ impl Store {
         Ok(())
     }
 
+    /// Let go of the rows before a [`Store::reload`] whose error ends the work on them: until then there is room for them once, not twice. What is left reads as torn.
+    pub(crate) fn empty(&mut self) {
+        self.table = Table::default();
+        self.torn = true;
+    }
+
     pub(crate) fn reload(&mut self) -> Result<Refreshed, Error> {
         *self = Store::open_limited(&self.path, self.options.clone(), self.limit, self.dirs)?;
         Ok(Refreshed::Reloaded)
@@ -1650,14 +1682,19 @@ impl Store {
     /// Whether [`Store::refresh`] would take longer to read what the last part has more than to
     /// compare what was read of it (it does from about a tenth of that on: 100 MB are read in 0.13
     /// to 0.9 s, by the rows' length, and compared in 0.02 s), or would read the store again: not
-    /// work for the time a lock is held.
+    /// work for the time a lock is held. A compressed store on NFS that was last read under its
+    /// lock is not: it is read there again in any case, and what a refresh before that read would
+    /// take is thrown away.
     pub(crate) fn far_behind(&self) -> bool {
         let read = self.follow.offset + self.follow.tail.len() as u64;
         let last = self.parts.last().map(|p| std::fs::metadata(&p.path));
         let Some(Ok(meta)) = last else {
             return true;
         };
-        self.follow.known.is_none() || meta.len().saturating_sub(read) > read / 10
+        match &self.follow.known {
+            None => !self.follow.past,
+            Some(_) => meta.len().saturating_sub(read) > read / 10,
+        }
     }
 
     /// Whether `file` is the last part as it was last read: another can have been put in its place
@@ -1741,6 +1778,7 @@ impl Store {
         }
         self.follow.stamps[last] = Some(Stamp { size, ..stamp });
         self.follow.racy = if between { compare } else { racy && !own };
+        self.follow.past = lock::on_nfs() && (self.follow.past || compare && !between);
         if new.is_empty() {
             return Ok(Some(Refreshed::Unchanged));
         }
@@ -1944,6 +1982,45 @@ mod tests {
         assert_eq!(parts::asked(), before, "not asked again");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn on_nfs_what_was_read_without_the_lock_is_compared_under_it_once() {
+        // A page that the client had read by an older size has zero bytes for rows, behind a right stamp. (Each comparison reads the store from the server while others wait.)
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(dir.path(), "s.tsvz", b"a\t1\nb\t2\n");
+        std::thread::sleep(std::time::Duration::from_millis(20)); // (written just now it is compared once anyway: `Stamp::recent`)
+        let mut store = Store::open(&p, Options::default()).unwrap();
+        let file = fs::OpenOptions::new().read(true).append(true).open(&p);
+        let file = file.unwrap();
+        // (how often it is compared, and whether it is to be read again)
+        let looks = |store: &mut Store, file: &File, on_nfs: bool| {
+            parts::ON_NFS.with(|on| on.set(on_nfs));
+            let guard = lock::lock(file).unwrap();
+            parts::ON_NFS.with(|on| on.set(false));
+            let before = COMPARED.with(|n| n.get());
+            let done = store.catch_up(Some(guard.file())).unwrap();
+            if done.is_none() {
+                store.reload().unwrap();
+            }
+            (COMPARED.with(|n| n.get()) - before, done.is_none())
+        };
+        let all = [false, true, true].map(|on_nfs| looks(&mut store, &file, on_nfs));
+        assert_eq!(all, [(0, false), (1, false), (0, false)]);
+        (&file).write_all(b"c\t3\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(store.refresh().unwrap(), Refreshed::Followed); // (by the pages)
+        let all = [true, true].map(|on_nfs| looks(&mut store, &file, on_nfs));
+        assert_eq!(all, [(1, false), (0, false)]);
+        // Of several parts all are read again, once.
+        let p = write(dir.path(), "s.tsvz.7", b"d\t4\n");
+        let last = fs::OpenOptions::new().read(true).append(true).open(p);
+        let last = last.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        store.refresh().unwrap();
+        let all = [true, true].map(|on_nfs| looks(&mut store, &last, on_nfs).1);
+        assert_eq!((all, store.len()), ([true, false], 4));
+    }
+
     #[test]
     fn following_appends_keeps_a_classic_lock() {
         // A handler follows the files while its writer holds the lock. Where the lock is a
@@ -1953,7 +2030,7 @@ mod tests {
         let p = write(dir.path(), "s.tsvz", b"a\t1\n");
         let mut store = Store::open(&p, Options::default()).unwrap();
         let file = fs::OpenOptions::new().append(true).open(&p).unwrap();
-        let guard = crate::lock::lock_classic(&file).unwrap();
+        let guard = crate::lock::lock_classic(&file, 0).unwrap();
         for i in 0..3 {
             (&file).write_all(format!("k{i}\tv\n").as_bytes()).unwrap();
             assert_eq!(store.refresh().unwrap(), Refreshed::Followed);
@@ -3452,6 +3529,20 @@ mod tests {
         assert_eq!(s.refresh().unwrap(), Refreshed::Reloaded);
         assert!(!s.incomplete());
         assert_eq!(s.refresh().unwrap(), Refreshed::Unchanged);
+    }
+
+    #[test]
+    fn a_store_that_let_go_of_its_rows_is_read_again_though_nothing_changed() {
+        // As where a `settle` lets go of them and its reload then fails: `tsvz serve` keeps the store, and would answer "empty" from it.
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(dir.path(), "s.tsvz", b"a\t1\n");
+        write(dir.path(), "s.tsvz.1", b"b\t2\n");
+        let mut s = Store::open(&p, Options::default()).unwrap();
+        s.empty();
+        assert!(s.incomplete() && s.is_empty());
+        assert_eq!(s.refresh().unwrap(), Refreshed::Reloaded);
+        assert!(!s.incomplete());
+        assert_eq!(keys(&s), ["a", "b"]);
     }
 
     #[test]

@@ -2702,6 +2702,73 @@ fn a_scrub_compresses_a_store_on_several_cores() {
     assert_eq!(len, "2000\n");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_rewrite_without_room_to_hold_its_part_says_so_and_keeps_the_store() {
+    // It asked for room for the whole part at once, and ended by SIGABRT without naming the store.
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    // 64 MiB of one key, set again and again: a read holds a line of it, a rewrite all of it. (A row at a time: what this process held
+    // would count in the peak of each child that another test of this binary measures.)
+    let store = dir.path().join("s.tsvz");
+    let mut file = std::io::BufWriter::new(fs::File::create(&store).unwrap());
+    let row = format!("k\t{}\n", "v".repeat(1021));
+    (0..64 << 10).for_each(|_| file.write_all(row.as_bytes()).unwrap());
+    file.into_inner().unwrap();
+    for command in ["scrub", "clear"] {
+        let mut run = tsvz();
+        run.current_dir(dir.path()).args([command, "s.tsvz"]);
+        let out = limited(&mut run, 48 << 20).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        let what = format!("{command}: {} {said}", out.status);
+        assert_eq!(out.status.code(), Some(1), "{what}");
+        assert!(said.contains("s.tsvz: out of memory"), "{what}");
+        assert_eq!(fs::metadata(&store).unwrap().len(), 64 << 20, "{what}");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "{what}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_long_wait_for_a_block_is_said_under_a_limit_on_the_address_space_too() {
+    // No thread is had for the message there (`ulimit -v`), and the wait went by without a word.
+    use std::io::Write;
+    let member = |text: &str| {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        gz.write_all(text.as_bytes()).unwrap();
+        gz.finish().unwrap()
+    };
+    let first = member("a\t1\n");
+    let block = member(&format!("c\t{}\n", "3".repeat(200)));
+    // (three tries: a machine held up for a second between two bytes lets the command go on, which is right)
+    let mut said = String::new();
+    for _ in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let s = dir.path().join("s.tsvz.gz");
+        fs::write(&s, [&first[..], &block[..40]].concat()).unwrap();
+        let mut set = tsvz();
+        set.stderr(Stdio::piped())
+            .arg("set")
+            .arg(&s)
+            .args(["b", "2"]);
+        let waits = limited(&mut set, 1 << 36).spawn().unwrap();
+        // (a byte of the block each 100 ms for 6 s: the command says that it waits after 5)
+        let mut grows = fs::File::options().append(true).open(&s).unwrap();
+        for byte in &block[40..100] {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            grows.write_all(&[*byte]).unwrap();
+        }
+        grows.write_all(&block[100..]).unwrap();
+        let out = waits.wait_with_output().unwrap();
+        said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{said}");
+        if said.contains("waiting for the end of a compressed block") {
+            return;
+        }
+    }
+    panic!("not said: {said:?}");
+}
+
 #[cfg(all(target_os = "linux", feature = "xz", feature = "zstd"))]
 #[test]
 fn a_store_that_there_is_no_memory_to_decode_is_not_taken_for_damaged() {

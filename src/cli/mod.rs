@@ -23,6 +23,7 @@ use std::ffi::OsString;
 use std::io::{BufWriter, StdoutLock, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::name::{self, Format};
 use crate::{Error, Options, Record, Scope, Store, WarnFn, Warning, lock, ops};
@@ -164,6 +165,8 @@ pub(crate) struct Ctx {
     pub out: BufWriter<StdoutLock<'static>>,
     /// The records of a `set`, `append` or `delete`, once they are read ([`write::given`]).
     pub records: Option<Vec<Record>>,
+    /// How long the store's last compressed part was as the wait for a block ended ([`write::ready`]), and until when the rest of a line is waited for; None where nothing is.
+    pub rest: Option<(u64, Instant)>,
 }
 
 impl Ctx {
@@ -217,6 +220,7 @@ impl Ctx {
             warn,
             out: BufWriter::with_capacity(1 << 16, std::io::stdout().lock()),
             records: None,
+            rest: None,
         })
     }
 

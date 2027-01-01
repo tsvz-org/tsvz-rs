@@ -284,9 +284,12 @@ pub(crate) fn settle(
             tests::act();
             settled = None; // (asked again, where the file did not hold still: what it said is void)
             if store.catch_up(Some(lock.file()))?.is_none() {
-                if !again || lock.classic() {
+                // (on NFS a compressed store, or one of several parts, is not compared but read: without the lock it would be doubted here again, and read a third time)
+                let whole = store.follow.known.is_none() || store.parts().len() > 1;
+                if !(again || whole && crate::lock::on_nfs()) || lock.classic() {
                     return Ok(None);
                 }
+                store.empty();
                 store.reload()?;
                 if !store.ends_in(lock.file())? {
                     return Ok(None);
@@ -991,6 +994,35 @@ mod tests {
                 let was = stored(name, &format!("x{i}\t1\n"));
                 assert_eq!(fs::read(old).unwrap(), was, "{name}: old file {i}");
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn on_nfs_a_pop_reads_a_store_that_is_not_compared_once_more_and_under_the_lock() {
+        // It let go of the lock, read all of it by the client's pages, which are doubted under the lock too, and read it a third time then.
+        use crate::store::LOADED;
+        for (names, more) in [
+            (&["s.tsvz"][..], 0),
+            (&["s.tsvz.gz"], 1),
+            (&["s.tsvz", "s.tsvz.1"], 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            for (i, name) in names.iter().enumerate() {
+                let text = stored(name, &format!("a{i}\t1\nb{i}\t2\n"));
+                fs::write(dir.path().join(name), text).unwrap();
+            }
+            let mut s = Store::open(dir.path().join(names[0]), Options::default()).unwrap();
+            let mut writer = Writer::open(dir.path().join(names[0])).unwrap();
+            meanwhile((0..3).map(|_| Box::new(|| ()) as _).collect());
+            crate::parts::ON_NFS.with(|on| on.set(true));
+            let before = LOADED.get();
+            let done = settle(&mut s, &mut writer, false, &|s| popitem(s, false)).unwrap();
+            let read = LOADED.get() - before;
+            crate::parts::ON_NFS.with(|on| on.set(false));
+            let locked = 3 - ACTS.with(|acts| acts.take().len());
+            let last = format!("b{}", names.len() - 1);
+            assert_eq!((popped(done).0, read, locked), (last, more, 1), "{names:?}");
         }
     }
 

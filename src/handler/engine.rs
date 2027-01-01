@@ -974,6 +974,39 @@ mod tests {
         assert!(more <= 1, "{more}");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn on_nfs_a_pop_reads_a_store_that_is_not_compared_once_and_under_the_lock() {
+        // A compressed one was read before the lock, by the client's pages, which nothing under it goes by, and then again under it.
+        use crate::store::LOADED;
+        for names in [&["s.tsvz.gz"][..], &["s.tsvz", "s.tsvz.1"]] {
+            let dir = tempfile::tempdir().unwrap();
+            let member = |text: &str| match names.len() {
+                1 => crate::codec::encode_member(crate::Codec::Gzip, text.as_bytes()).unwrap(),
+                _ => text.into(),
+            };
+            for (i, name) in names.iter().enumerate() {
+                let text = format!("a{i}\t1\nb{i}\t2\n");
+                fs::write(dir.path().join(name), member(&text)).unwrap();
+            }
+            let last = names.len() - 1;
+            parts::ON_NFS.with(|on| on.set(true));
+            let e = engine(dir.path(), names[0]);
+            let pop = |row: &str| {
+                let before = LOADED.get();
+                assert_eq!(ask(&e, "popitem").lines, [row], "{names:?}");
+                LOADED.get() - before
+            };
+            assert_eq!(pop(&format!("b{last}\t2")), 1, "{names:?}");
+            // (its own deletion is all that is new)
+            assert_eq!(pop(&format!("a{last}\t1")), 1, "{names:?}");
+            // (another host's row)
+            append(&dir.path().join(names[last]), &member("c\t3\n"));
+            assert_eq!(pop("c\t3"), 1, "{names:?}");
+            parts::ON_NFS.with(|on| on.set(false));
+        }
+    }
+
     #[test]
     fn a_pop_syncs_the_part_that_earlier_writes_went_to() {
         // Its deletion goes to a part another program began: the writes acknowledged before it are

@@ -16,7 +16,7 @@
 
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{self, IoSlice, Seek, SeekFrom, Write};
+use std::io::{self, IoSlice, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -368,7 +368,7 @@ impl First {
     /// program appends just before that is put into `came`, as [`append`] does. `beside`: who appends ([`who_appends`]).
     fn place(
         &self,
-        mut file: &File,
+        file: &File,
         now: &mut Ends,
         stop: u64,
         came: &mut Vec<u8>,
@@ -384,7 +384,7 @@ impl First {
         // would be blanked over, but for [`SLACK`] bytes. (One that was still while `who_appends` looked shows by where the file ends.)
         let appends = !parts::served(file)
             || beside == Beside::Here
-            || file.seek(SeekFrom::End(0))? > now.end;
+            || lock::by_pages(file, false, || lock::end(file))? > now.end;
         meanwhile("places");
         if appends {
             let mut place = vec![IoSlice::new(lead)];
@@ -398,7 +398,7 @@ impl First {
         // where a page does: an NFS client that has the file locked writes whole pages, with zero bytes for what others have appended to one.)
         let far = (now.end + len as u64).next_multiple_of(PAGE as u64) - PAGE as u64;
         write_on(file, &blank[..PAGE], far, &mut now.end)?; // (what is there of it where `ulimit -f` stops it is cut off again)
-        lock::end(file, parts::on_nfs(file))?;
+        lock::end(file)?;
         let there = bytes_at(file, now.stays, SLACK)?;
         let mut n = there.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
         if let Some(codec) = self.form.codec {
@@ -827,16 +827,15 @@ impl Beside {
 /// enough there, and each program has one, as the disk or other programs hold it up.) To be asked before the file is read and written: such a program
 /// waits for that, too, and what is seen without the server is of this host then (but on SMB, where that
 /// look asks the server too, and another host's program is taken for one of this host).
-pub(crate) fn who_appends(mut file: &File) -> io::Result<Option<Beside>> {
+pub(crate) fn who_appends(file: &File) -> io::Result<Option<Beside>> {
     if !parts::served(file) {
         return Ok(Some(Beside::Nobody));
     }
-    let nfs = parts::on_nfs(file);
-    let (mut size, mut last, mut rows) = (lock::end(file, nfs)?, Instant::now(), 0);
+    let (mut size, mut last, mut rows) = (lock::end(file)?, Instant::now(), 0);
     let mut asks = last;
     while rows < 16 {
         meanwhile("waits");
-        if file.seek(SeekFrom::End(0))? != size {
+        if lock::by_pages(file, false, || lock::end(file))? != size {
             return Ok(Some(Beside::Here));
         }
         // (not asked for as long again as the server took to answer: what comes meanwhile could be of this host too)
@@ -846,7 +845,7 @@ pub(crate) fn who_appends(mut file: &File) -> io::Result<Option<Beside>> {
         }
         let still = last.elapsed() >= STILL; // (before the look: a stall of this process is no pause)
         meanwhile("asks");
-        let now = lock::end(file, nfs)?;
+        let now = lock::end(file)?;
         asks = Instant::now() + begun.elapsed();
         if now != size {
             (size, last, rows) = (now, Instant::now(), rows + 1);
@@ -875,7 +874,7 @@ fn settle(file: &File, there: bool) {
 /// a member that follows is the next one, and so is a line behind the end of that one.
 pub(crate) fn goes_on(file: &File, len: usize, new: &New) -> io::Result<bool> {
     settle(file, parts::served(file));
-    let grows = lock::end(file, parts::on_nfs(file))? > len as u64;
+    let grows = lock::end(file)? > len as u64;
     let next = |b: &[u8]| new.form.codec.is_some() || b == b"\n";
     Ok(grows && !(new.list && next(&bytes_at(file, len as u64, 1)?)))
 }
@@ -911,10 +910,10 @@ pub(crate) fn alone_or_not(file: &File) -> Option<Option<lock::Alone<'_>>> {
 /// 41 of 300 scrubs lost a row.) Where there is none of that within [`LONGEST`] a
 /// plain file is not cut and no row is lost: what is left goes under what every reader passes over, until the next rewrite. A compressed one has nothing
 /// that all readers pass over, so it is cut right behind what comes, and a row can be lost.
-fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io::Result<()> {
-    let (there, nfs) = (parts::served(file), parts::on_nfs(file));
+fn cut(file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io::Result<()> {
+    let there = parts::served(file);
     // (no longer where another program has cut it)
-    if stop >= from.min(lock::end(file, nfs)?) {
+    if stop >= from.min(lock::end(file)?) {
         return Ok(());
     }
     let (left, start, part) = ((from - stop) as usize, Instant::now(), drawn());
@@ -961,8 +960,8 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         meanwhile("cuts");
         // (a program on this host is seen without the server, for which its rows would have to be synced at each look)
         let end = match beside {
-            Beside::Here => file.seek(SeekFrom::End(0))?,
-            _ => lock::end(file, nfs)?,
+            Beside::Here => lock::by_pages(file, false, || lock::end(file))?,
+            _ => lock::end(file)?,
         };
         let known = from + came;
         if end < known {
@@ -974,7 +973,7 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
                 meanwhile("sure");
                 // (On a disk of this host looked at once more: the wait above lets the next append go, and on a busy machine that program can have
                 // this one's processor just now, for some milliseconds.)
-                if there || file.seek(SeekFrom::End(0))? == known {
+                if there || lock::end(file)? == known {
                     return set_len(file, stop + came);
                 }
             }
@@ -1076,23 +1075,12 @@ fn append(
     mut data: &mut [IoSlice<'_>],
     came: &mut Vec<u8>,
 ) -> io::Result<()> {
-    let set = |append: i32| {
-        // SAFETY: fcntl reads and sets the flags of the open file that `file` keeps.
-        match unsafe {
-            let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL) & !libc::O_APPEND;
-            libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | append)
-        } {
-            0.. => Ok(()),
-            _ => Err(io::Error::last_os_error()),
-        }
-    };
     let front = now.stays;
-    lock::end(file, parts::on_nfs(file))?; // (an NFS client appends where it last saw the end)
-    set(libc::O_APPEND)?;
+    lock::end(file)?; // (an NFS client appends where it last saw the end)
     let done = (|| {
         IoSlice::advance_slices(&mut data, 0); // (empty ones go)
         while !data.is_empty() {
-            let n = match (&*file).write_vectored(data) {
+            let n = match lock::by_pages(file, true, || (&*file).write_vectored(data)) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 n => n?,
@@ -1113,7 +1101,6 @@ fn append(
         }
         Ok(())
     })();
-    let done = set(0).and(done);
     let stays = front + came.len() as u64;
     if now.stays < stays {
         write_at(file, came, front)?;
@@ -1124,7 +1111,7 @@ fn append(
 
 /// What `file` holds from `at` on, what other hosts have appended too ([`lock::end`]).
 fn behind(file: &File, at: u64) -> io::Result<Vec<u8>> {
-    let more = lock::end(file, parts::on_nfs(file))?.saturating_sub(at);
+    let more = lock::end(file)?.saturating_sub(at);
     bytes_at(file, at, more as usize)
 }
 
@@ -1146,7 +1133,7 @@ pub(crate) fn bytes_at(file: &File, at: u64, len: usize) -> io::Result<Vec<u8>> 
 fn write_at(file: &File, bytes: &[u8], at: u64) -> io::Result<()> {
     #[cfg(test)]
     tests::made(tests::Made::Wrote(at, bytes.to_vec()));
-    file.write_all_at(bytes, at)
+    lock::by_pages(file, false, || file.write_all_at(bytes, at))
 }
 
 /// [`write_at`], which moves `end` to as far as it gets, whatever stops it: what others append comes right behind that, and [`Ends::back`] has to
@@ -1156,7 +1143,9 @@ fn write_on(file: &File, bytes: &[u8], at: u64, end: &mut u64) -> io::Result<()>
     tests::made(tests::Made::Wrote(at, bytes.to_vec()));
     let mut done = 0;
     while done < bytes.len() {
-        match file.write_at(&bytes[done..], at + done as u64) {
+        match lock::by_pages(file, false, || {
+            file.write_at(&bytes[done..], at + done as u64)
+        }) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => done += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -2790,6 +2779,39 @@ pub(crate) mod tests {
             // (others wait so long, and no longer)
             assert!(start.elapsed() >= LONGEST && start.elapsed() < LONGEST * 5);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_look_for_rows_of_this_host_asks_no_server() {
+        // To ask has the server sync them first, some milliseconds each time, and more come meanwhile.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        std::fs::write(&p, "a\t1\n".to_string() + &"\n".repeat(96)).unwrap();
+        let (file, form) = (opened(&p), strict("s.tsvz", "").form);
+        parts::ON_NFS.with(|on| on.set(true));
+        let held = lock::lock(&file).unwrap();
+        let asked = |act: &mut dyn FnMut()| {
+            let before = lock::ASKED.get();
+            act();
+            lock::ASKED.get() - before
+        };
+        // (it looks at the end again and again for 30 ms, and asks no more often than it is not answered: a server that takes 3 ms is asked at the first look and then 6 ms
+        // apart at the closest, however busy the machine is. Looks that asked would be thousands.)
+        crate::write::another_program(|at| {
+            if at == "asks" {
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        });
+        let began = Instant::now();
+        let asks = asked(&mut || assert!(who_appends(&file).unwrap() == Some(Beside::Nobody)));
+        let most = began.elapsed().as_millis() as usize / 6 + 2;
+        crate::write::another_program(|_| ());
+        assert!(asks <= most, "{asks} {most}");
+        let asks = asked(&mut || cut(&file, form, 4, 100, Beside::Here).unwrap());
+        drop(held);
+        parts::ON_NFS.with(|on| on.set(false));
+        assert_eq!((asks, std::fs::read(&p).unwrap()), (1, b"a\t1\n".to_vec()));
     }
 
     #[test]

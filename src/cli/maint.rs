@@ -5,7 +5,8 @@ use crate::maint::{self, Outcome};
 use crate::{Error, Scope};
 
 pub(crate) fn run(ctx: &mut Ctx, clear: bool) -> Result<i32, Error> {
-    let options = ctx.options(Scope::All);
+    let mut options = ctx.options(Scope::All);
+    options.upto = ctx.rest.map(|(rest, _)| rest);
     let outcome = if clear {
         maint::clear(&ctx.store, &options)?
     } else {
