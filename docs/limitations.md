@@ -122,7 +122,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   lock, which ended most of it.
 - Revisit when: someone shares a store on such a mount.
 - Approved: chief's decisions C1181, 2026-12-23, and C1251, 2026-12-24 (the lost `set` and the wait), not the user's words. To undo, the
-  user says: "make stores safe on SMB mounts", or "look for the cause of the lost set". Asked for: no. The words on NFS: chief's decision C1996, 2027-01-01; undo as before.
+  user says: "make stores safe on SMB mounts", or "look for the cause of the lost set". Asked for: no. The words on NFS: chief's decision C1996, 2027-01-01, but for what they say from 0.2.18 on (proposed, not approved yet); undo as before.
 
 ### A file copied over a served store at the moment a write lands can cost that write
 - Kind: known limitation
@@ -288,7 +288,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A command beside bgzip before 1.17 or pbzip2 can cut a row in two
 - Kind: known limitation (proposed, not approved yet; up to 0.2.17 a deferred entry, "An append between two blocks of bgzip, pbzip2 or pzstd cuts a row in two")
 - What the operator sees: these programs end a block anywhere, also within a line, whose rest comes in the next one. A `tsvz` command that writes between the two ends the line there, exit 0: the row keeps a part of
-  its value, or is gone, and its rest is a row that nobody wrote. From 0.2.18 on a command waits for a block that ends a line, up to 1 s from when it began, and then writes as 0.2.17 did at once. How much that helps
+  its value, or is gone, and its rest is a row that nobody wrote. From 0.2.18 on a command waits, on a disk of the host's own, for a block that ends a line, up to 1 s from when it began, and then writes as 0.2.17
+  did at once; on a network mount (NFS, SMB, Lustre) no command waits. How much that helps
   hangs on how often a block comes, as one in some 50 ends a line, by chance (bgzip 1.16, rows of some 50 bytes, `set`s one after another): fed 20 MB a second 0 of 51 `set`s cut a row (0.2.17: 92 of 96), 10 MB
   3 of 55 (139 of 146), 1 MB 29 of 37 (187 of 196); pbzip2, whose blocks hold 900 KB, 9 of 12 (101 of 104). A `popitem`, `pop` or `setdefault` from a store that takes longer to read than the second cuts one as often as in 0.2.17. In a list
   of one column nothing is waited for, as in 0.2.17: its last line often has no end. bgzip from 1.17 on ends its blocks with a line; `gzip`, `zstd`, `xz` and pzstd write one block in pieces, which is waited for to its end.
@@ -321,8 +322,20 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: deferred
 - What the operator sees: a `pop`, `popitem` or `setdefault` that `tsvz serve` answers from a store of several parts on NFS reads all parts again while it holds the lock, so that other writers wait: where the
   last part is small beside what was just added to it, or after a request that looked at the files without the lock (with 100 MB of text 0.8 to 1.1 s at each `popitem`, 0.2.17: none; run with a stand-in for NFS).
+  The handler then also takes half as much memory again as 0.2.17's (2,000,000 rows in two parts: 864 MiB for 559).
 - The way out: keep such a store in one plain part.
 - Why: what the server followed without the lock is not trusted under it, and the earlier parts cannot be compared, only read again.
+- Revisit when: the next version.
+- Noted: 2027-01-01.
+
+### On NFS a `popitem` or `pop` can say empty or missing while rows that another host added are there
+- Kind: deferred
+- What the operator sees: a client that read a page of the file as another host was appending to it can keep zero bytes where those rows are. Then `popitem` exits 3 (empty) and `pop` exits 3 (missing) while the
+  rows are in the file, and `setdefault` of a key can give its older row, for as long as the client keeps that page. Nothing is written and no row is lost, but a worker that stops at "empty" ends early.
+  `tsvz serve` does the same, and so does 0.2.17. Run with a stand-in for such a client alone.
+- The way out: run the workers on the file server, or on the one host that adds the rows.
+- Why: "empty" and "missing" are said without the lock, by what the client keeps; only under the lock is the file read past its pages. To ask under the lock first, each such call on NFS would take the write
+  lock (and read a compressed store, or one of several parts, whole under it).
 - Revisit when: the next version.
 - Noted: 2027-01-01.
 
