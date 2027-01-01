@@ -1015,7 +1015,7 @@ entries go last, in the same commit as the change:
 ## 2026-12-31 A list's last line without its end is taken as in 0.2.16 again
 - Changed: nothing that was released. While 0.2.17 was built such a line was left, and then a list's only job alone waited for, until the list had been still for 30 ms. Both went out again.
 - Why we had to change it back: both were made for a script that writes a job with two commands, which was taken half, and each broke another. The first joined the line to a job that a worker put back with `echo "$job" >>`:
-  in 32 of 96 lists written by `'\n'.join(jobs)`, with 0.2.16 in 1. The second lost jobs beside `printf '\njob' >>` with four workers: 15 of 7,058, with 0.2.16 none of 6,482.
+  in 32 of 96 lists written by `'\n'.join(jobs)`, with 0.2.16 in 1. The second lost jobs beside `printf '\njob' >>` with four workers: 26 of 14,505, with 0.2.16 none of 14,808.
 - Original design was wrong because: it was not. A program between two writes and a finished list leave the same bytes, and want opposite answers.
 - Lesson: before the first change of a rule that has to guess what another program means, run every script that works today by every rule, the released version first, with one worker and with several. What is worse in one of them is not built: the
   scripts get a way to say what they mean instead (`tsvz append`).
