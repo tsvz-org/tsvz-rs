@@ -30,7 +30,7 @@ const LOOKS: Duration = Duration::from_millis(1);
 /// waits: it holds rows that it has taken, and others wait for it.)
 ///
 /// The last member has to be whole, or the file at rest: a killed program left that. At rest is one that nothing has come to for [`inplace::LONGEST`], or, by its time,
-/// for twice that, as this can be a second old as it is set. Not waited for where lines are taken out of a file of one column: such a block stays where it is
+/// for twice that, as this can be a second old as it is set. Beside programs that keep writing whole blocks this goes at the third look that finds one, whatever has come since. Not waited for where lines are taken out of a file of one column: such a block stays where it is
 /// ([`maint::take_out`]).
 pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
     let (reads, takes) = match ctx.args.op.as_str() {
@@ -46,6 +46,7 @@ pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
     let rewrites = ctx.args.op == "scrub"; // (it writes the store's own file or an older part, never the newest of several)
     let begun = Instant::now();
     let (mut size, mut since, mut told) = (None, begun, false);
+    let mut behind = 0; // the looks in a row that found a whole member with something come behind it
     loop {
         // (what cannot be looked at here fails as it is written to, which says so. A compressed store's folder is listed for an append, whose newest part can be a
         // numbered one beside the store's own file, as it is for a store without that file: a plain one is not listed, which in a folder of 20,000 files would about
@@ -70,11 +71,14 @@ pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
             rests = takes && !ctx.format.strict && matches!(cells(), Ok(None | Some(1))) || {
                 let end = codec::ends_within_line(codec, &file, now.len());
                 crate::write::meanwhile("decoded");
-                // (a whole member counts only if nothing has come since: another block can have begun while a large one was looked at)
+                // (a whole member counts if nothing has come since: another block can have begun while a large one was looked at. Not for ever: where others write whole blocks faster
+                // than a look takes, as on a slow mount, no look has nothing behind it, and this waited for as long as they wrote. So it counts all the same at the third such look in
+                // a row: a program that writes a block in pieces is seldom found whole three times running)
                 let whole = !matches!(end, Ok(None));
                 let same = file.metadata().is_ok_and(|after| after.len() == now.len());
-                again = whole && !same;
-                whole && same
+                behind = if whole && !same { behind + 1 } else { 0 };
+                again = behind > 0;
+                whole && (same || behind == 3)
             };
             since = Instant::now(); // (from here on: the look at a large member takes longer than the second)
         }
@@ -420,6 +424,8 @@ mod tests {
     use super::*;
     use crate::cli::args::{self, Parsed};
     use crate::name::Codec;
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     /// A command line as `tsvz` reads it, for a test of its parts.
     /// (A `Ctx` holds standard output, which another test's can have for seconds: a file that a wait is to find fresh is written once this is made.)
@@ -518,25 +524,60 @@ mod tests {
     }
 
     #[test]
-    fn an_append_beside_many_that_write_whole_blocks_looks_again_at_once() {
-        // Each block that came during a look cost it a wait: eight commands at once took twice as long.
+    fn an_append_beside_many_that_write_whole_blocks_goes_at_the_third_look() {
+        // It waited for a look with nothing behind it, which never came where others wrote faster than a look took: one `set` stood for as long as they did. (And no look
+        // costs a wait: eight commands at once took twice as long.)
         let block = codec::encode_member(Codec::Gzip, b"a\t1\n").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("s.tsvz.gz");
         let mut ctx = command(&["set", p.to_str().unwrap(), "b", "2"]);
         std::fs::write(&p, &block).unwrap();
-        let (file, mut left) = (p.clone(), 50);
+        let (file, looks) = (p.clone(), Rc::new(Cell::new(0)));
+        let seen = looks.clone();
         crate::write::another_program(move |at| {
-            assert_ne!(at, "waits");
-            if at == "decoded" && left > 0 {
-                left -= 1;
-                let mut file = File::options().append(true).open(&file).unwrap();
-                std::io::Write::write_all(&mut file, &block).unwrap();
-            }
+            assert_eq!(at, "decoded", "no wait between these looks");
+            seen.set(seen.get() + 1);
+            assert!(seen.get() <= 3, "a fourth look");
+            let mut file = File::options().append(true).open(&file).unwrap();
+            std::io::Write::write_all(&mut file, &block).unwrap();
         });
         ready(&mut ctx).unwrap();
         crate::write::another_program(|_| ());
-        assert!(std::fs::metadata(&p).unwrap().len() > 1000);
+        assert_eq!(looks.get(), 3);
+    }
+
+    #[test]
+    fn a_look_that_finds_no_whole_block_starts_the_count_of_looks_anew() {
+        // Only looks in a row count: a program that writes a block in pieces is to be waited for also where it wrote whole ones before.
+        let block = codec::encode_member(Codec::Gzip, b"a\t1\n").unwrap();
+        let (half, rest) = block.split_at(block.len() / 2);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz.gz");
+        let mut ctx = command(&["set", p.to_str().unwrap(), "b", "2"]);
+        std::fs::write(&p, &block).unwrap();
+        let (file, looks) = (p.clone(), Rc::new(Cell::new(0)));
+        let (seen, block, half, rest) =
+            (looks.clone(), block.clone(), half.to_vec(), rest.to_vec());
+        crate::write::another_program(move |at| {
+            // Two looks with a whole block behind them, the second the half of one; the third finds that half, and its rest comes at the wait.
+            let comes = match at {
+                "waits" => &rest,
+                _ => {
+                    seen.set(seen.get() + 1);
+                    assert!(seen.get() <= 6, "a seventh look");
+                    match seen.get() {
+                        2 => &half,
+                        3 => return,
+                        _ => &block,
+                    }
+                }
+            };
+            let mut file = File::options().append(true).open(&file).unwrap();
+            std::io::Write::write_all(&mut file, comes).unwrap();
+        });
+        ready(&mut ctx).unwrap();
+        crate::write::another_program(|_| ());
+        assert_eq!(looks.get(), 6);
     }
 
     #[test]
