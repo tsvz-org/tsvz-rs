@@ -139,8 +139,13 @@ fn rest(store: &Path, op: &str, format: Format, warn: &WarnFn, lines: Instant) -
                 ),
             };
             let warn = warn.clone();
-            // (said as the lock's wait is: the command goes on where nobody reads it, and a `pop`, which holds its warnings back and has taken no row yet, says it now)
-            lock::aside(move || warn(&waits));
+            // (said as the lock's wait is: the command goes on where nobody reads it, and a `pop`, which holds its warnings back and has taken no row yet, says it now.
+            // Under `ulimit -v`, where no thread is had for it, it is said from here, as 0.2.17 did.)
+            if crate::codec::limited() {
+                warn(&waits);
+            } else {
+                lock::aside(move || warn(&waits));
+            }
         }
         if !again {
             crate::write::meanwhile("waits");

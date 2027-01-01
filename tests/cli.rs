@@ -2723,6 +2723,43 @@ fn a_rewrite_without_room_to_hold_its_part_says_so_and_keeps_the_store() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_long_wait_for_a_block_is_said_under_a_limit_on_the_address_space_too() {
+    // No thread is had for the message there (`ulimit -v`), and the wait went by without a word.
+    use std::io::Write;
+    let member = |text: &str| {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        gz.write_all(text.as_bytes()).unwrap();
+        gz.finish().unwrap()
+    };
+    let (first, block) = (member("a\t1\n"), member(&format!("c\t{}\n", "3".repeat(200))));
+    // (three tries: a machine held up for a second between two bytes lets the command go on, which is right)
+    let mut said = String::new();
+    for _ in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let s = dir.path().join("s.tsvz.gz");
+        fs::write(&s, [&first[..], &block[..40]].concat()).unwrap();
+        let mut set = tsvz();
+        set.arg("set").arg(&s).args(["b", "2"]).stderr(Stdio::piped());
+        let waits = limited(&mut set, 1 << 36).spawn().unwrap();
+        // (a byte of the block each 100 ms for 6 s: the command says that it waits after 5)
+        let mut grows = fs::File::options().append(true).open(&s).unwrap();
+        for byte in &block[40..100] {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            grows.write_all(&[*byte]).unwrap();
+        }
+        grows.write_all(&block[100..]).unwrap();
+        let out = waits.wait_with_output().unwrap();
+        said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{said}");
+        if said.contains("waiting for the end of a compressed block") {
+            return;
+        }
+    }
+    panic!("not said: {said:?}");
+}
+
 #[cfg(all(target_os = "linux", feature = "xz", feature = "zstd"))]
 #[test]
 fn a_store_that_there_is_no_memory_to_decode_is_not_taken_for_damaged() {
