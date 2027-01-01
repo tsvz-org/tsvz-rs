@@ -284,16 +284,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a program that takes no lock can begin at any moment.
 - Revisit when: somebody loses a block so.
 
-### Beside a program that appends in blocks a read can see a row that nobody wrote while a `scrub` rewrites the file
-- Kind: deferred
-- What the operator sees: where a block that a program appended before a `scrub` or `clear` ended within a line, the rest of that line, which comes while the file is rewritten, stands on a line of its own until the
-  file is cut, some milliseconds: the end of a key (`34` of `k1234`) reads as a row, and for good after a kill just then. Beside a program that wrote 4 KB each 2 ms and `scrub`s without a pause 7 to 10 in 100
-  reads saw one (0.2.17 the same). Once the `scrub` has ended every row is as it was written. In a `.tsvz` the beginning of a line that comes meanwhile is hidden (0.2.18): a read missed a row, or had half a value, in 10 of
-  27,000 reads (0.2.17: 76 of 32,000).
+### Beside a program that appends in blocks a read can miss a row, or see one that nobody wrote, while a `scrub` cuts the file
+- Kind: known limitation (proposed, not approved yet)
+- What the operator sees: where a block that comes as a `scrub` or `clear` cuts the file ends within a line, the piece that is there of that line reads as a row, or as the deletion of a
+  key (`k1`, the beginning of `k12`), until the file is cut, some milliseconds: a `get` just then can exit 3 for a key that is there, and a kill just then leaves it so. Once the `scrub`
+  has ended every row is as it was written. 0.2.15 and 0.2.16 do the same, and 0.2.15 could leave such a line for good.
 - The way out: write whole lines (`stdbuf -oL`, `tsvz append -`), or stop the writer for the scrub.
-- Why: the place of the first copy, which comes behind the half line, ends with a line end, so that the row of any other program that comes behind a killed `scrub` is one of its own.
-- Revisit when: the next version. Tried: a `#` at the end of that place hides the rest (11 of 7,700 reads saw a wrong row), but after a kill right then the next row that another program appends is hidden too.
-- Noted: 2026-12-31.
+- Why: a half line that stands there before the new content is written is hidden until the cut (`##`); one that comes while the file is cut is moved up with a line end behind it. A form that held such a
+  piece back until the cut was built and taken out before 0.2.18: it took reads that missed a row from 76 of 32,000 to 10 of 27,000. It also wrote an old job back into a list begun anew with `>` during the cut, and after a
+  kill during the cut a row that another program had just added could stay hidden for good.
+- Revisit when: somebody is hit by it.
+- Proposed: 2027-01-01. Undo: "the cut hides the piece".
 
 ### A killed rewrite of a compressed file whose blocks end within a line can leave a piece of a row
 - Kind: known limitation (proposed, not approved yet)
