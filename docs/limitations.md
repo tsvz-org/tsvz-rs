@@ -330,11 +330,18 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: on Linux, on a local disk, a `popitem` leaves a last line that has no end to another program that has the list open, a `tail -f` too, and gives the job in front of it. What the next `>>` adds
   is joined to that line, and two jobs become one that nobody wrote: with lists written by `'\n'.join(jobs)` and a worker that puts a failed job back with `echo "$job" >> jobs.tsv`, in all of 96 lists beside a
   `tail -f`, in 1 of 96 without one (0.2.16, whose rule this is; 0.2.15 took that line first).
-  A `popitem first`, `pop KEY` or `delete` that takes a job in front of such a line gives it its end (0.2.18), but not where another program has the list open or nothing tells that (a share, a Mac, another
-  user's list), nor within 30 ms after the list was last written, also by a `pop`: there the next `>>` is joined to it, as with every command up to 0.2.17.
 - The way out: end each line, a list's last one too (`echo "$job" >> jobs.tsv`), or add jobs with `tsvz append`.
 - Why: a program that is within its line, and a finished list that somebody only reads, look the same.
 - Revisit when: somebody loses a job so. To undo, the user says: "a last line is a job at once, as in 0.2.15".
+
+### A `popitem first`, `pop KEY` or `delete` leaves a list's last line without its end
+- Kind: deferred
+- What the operator sees: of a list whose last line has no end (`printf 'a\nb\nc' > jobs.tsv`) these take their job and leave that line as it is, also where nobody else has the list open. What the next `>>` adds
+  is joined to it (`echo d >> jobs.tsv`: one job `cd`). 0.2.15 and 0.2.16 do the same; TSVZ.py gives the line its end.
+- The way out: end each line, or add jobs with `tsvz append`.
+- Why: the rewrite keeps each line as the file has it.
+- Revisit when: the next version, 0.2.18.
+- Noted: 2026-12-31.
 
 ### Rows that `cp` or `>` writes into a file during its rewrite can be lost
 - Kind: known limitation (proposed, not approved yet)

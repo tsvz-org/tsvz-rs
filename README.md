@@ -170,8 +170,6 @@ format, handler protocol and documented library API are as before. Restart a run
   rows (0.2.17: 53,500 of 845,000), `popitem`s none (1 in 9). What is left are some microseconds, and what goes through `tsvz serve` or the library ([docs/limitations.md](docs/limitations.md)).
 - **A `scrub` beside such a program is no longer refused** (`the store kept changing`, exit 1, 1 in 9) and leaves no `.damaged-` copy of a block that is only half written.
 - **A row that goes on in the next block of bgzip, pbzip2 or pzstd is no longer cut in two:** `set`s without a pause lost none of 184,000 rows (0.2.17: 2,700 of 190,000).
-- A `popitem first`, `pop KEY` or `delete` gives a list's last line its end (`printf 'a\nb\nc' > jobs.tsv`), so that the next `echo d >> jobs.tsv` is a job of its own, not `cd`; not
-  where another program has the list open, or within 30 ms after it was last written.
 - A read beside a `scrub` and a program that writes in blocks hardly ever misses a row any more.
 
 ## Upgrading to 0.2.17 from 0.2.16
