@@ -218,7 +218,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   (proposed, not approved yet). To undo, the user says: "tsvz waits for each last line as TSVZ.py does".
 
   The rows of a compressed block that such a program is writing in pieces (`gzip -c rows >> store`) are lost to an append, a `scrub` or a `clear` that comes between two of them:
-  from 0.2.17 on only where a `tsvz serve` or a program that uses the library appends, where its program pauses for more than 1 s, on a share whose clock is 2 s behind, or in a compressed numbered part
+  from 0.2.17 on only where a `tsvz serve` or a program that uses the library appends, where its program pauses for more than 1 s, on a network mount (NFS, SMB, Lustre), where no command waits, or in a compressed numbered part
   beside a plain file of the store's own name (`s.tsvz.7.gz` beside `s.tsvz`; proposed, not approved yet), and where the block begins while the command is already at work (a deferred entry, below).
 
   0.2.16, on CentOS 7 beside a shell loop that appends without a pause: none of 1,000 `scrub`s lost a row and none left the file longer (0.2.15: 1 of 200, and on a quiet machine others waited 1 s), and beside
@@ -275,7 +275,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A command on a compressed file can lose a block that begins while it is at work
 - Kind: deferred
 - What the operator sees: a command that writes waits for a block that a program is just writing (0.2.17), but a block that begins while the command is at work can be cut in two: exit 0, and the
-  rows of that block are gone. A `set` is at work for some 0.1 ms, where the last block is large for as long as it takes to read it (43 ms for 3,000,000 rows), a `pop`, `popitem`, `setdefault` or `scrub` as long as it reads the store. Beside blocks of 20 to 600 rows in 2 to 20 pieces in a `.tsvz.gz`, 0 to
+  rows of that block are gone. On a network mount (NFS, SMB, Lustre) a command does not wait, as in 0.2.16: a block that another program is writing there is still broken. A `set` is at work for some 0.1 ms, where the last block is large for as long as it takes to read it (43 ms for 3,000,000 rows), a `pop`, `popitem`, `setdefault` or `scrub` as long as it reads the store. Beside blocks of 20 to 600 rows in 2 to 20 pieces in a `.tsvz.gz`, 0 to
   30 ms between the blocks, `set`s one after another lost 12,060 of 227,039 rows (0.2.16: 142,082 of 245,485), `popitem`s 12,020 of 206,881 (17,614 of 205,681), those of four workers 41,571 of 217,721 (40,964); beside blocks of 400 rows in three pieces
   3,025 `scrub`s 1,316 of 3,000,000 rows; without the wait 5,821 in 3,097; TSVZ.py 5.36 none in 158. A `pop`, `popitem` or `delete` in a list of one column keeps such a block (0.2.16).
 - The way out: `... | tsvz append s.tsvz.gz -`, or stop the writer for the scrub.
