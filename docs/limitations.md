@@ -122,7 +122,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   lock, which ended most of it.
 - Revisit when: someone shares a store on such a mount.
 - Approved: chief's decisions C1181, 2026-12-23, and C1251, 2026-12-24 (the lost `set` and the wait), not the user's words. To undo, the
-  user says: "make stores safe on SMB mounts", or "look for the cause of the lost set". Asked for: no.
+  user says: "make stores safe on SMB mounts", or "look for the cause of the lost set". Asked for: no. The words on NFS: chief's decision C1996, 2027-01-01; undo as before.
 
 ### A file copied over a served store at the moment a write lands can cost that write
 - Kind: known limitation
@@ -213,11 +213,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
   A job that a script writes with two commands (`printf 'job ' >> jobs.tsv; date >> jobs.tsv`) can be taken half: a list's only job at any time before its line end, another where nobody has the list open. Of lists that workers
   kept empty one worker lost 25 of 832 such jobs and four 103 of 814, each given as two (0.2.16). The way out: one command for a job (`echo "job $(date)" >> jobs.tsv`), or `tsvz append`
-  (proposed, not approved yet). To undo, the user says: "tsvz waits for each last line as TSVZ.py does".
+  (chief's decision C1995, 2027-01-01, not the user's words). To undo, the user says: "tsvz waits for each last line as TSVZ.py does".
 
   The rows of a compressed block that such a program is writing in pieces (`gzip -c rows >> store`) are lost to an append, a `scrub` or a `clear` that comes between two of them:
   from 0.2.17 on only where a `tsvz serve` or a program that uses the library appends, where its program pauses for more than 1 s, on a network mount (NFS, SMB, Lustre), where no command waits, or in a compressed numbered part
-  beside a plain file of the store's own name (`s.tsvz.7.gz` beside `s.tsvz`; proposed, not approved yet), and where the block begins while the command is already at work (a deferred entry, below).
+  beside a plain file of the store's own name (`s.tsvz.7.gz` beside `s.tsvz`) or in a `.lzma` store (chief's decision C1995, 2027-01-01, not the user's words; to undo: "take the wait out of 0.2.17"), and where the block begins while the command is already at work (a deferred entry, below).
 
   0.2.16, on CentOS 7 beside a shell loop that appends without a pause: none of 1,000 `scrub`s lost a row and none left the file longer (0.2.15: 1 of 200, and on a quiet machine others waited 1 s), and beside
   `gzip -c >>` for each row, some 1,400 a second, none of 1,200 (0.2.15: 7 of 1,200).
@@ -349,32 +349,34 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1919, 2026-12-31, not the user's words. The user did not ask for it. No undo is known.
 
 ### Beside a program that has a list open, a job that `>>` adds can be joined to a last line without its end
-- Kind: known limitation (proposed, not approved yet)
+- Kind: known limitation
 - What the operator sees: on Linux, on a local disk, a `popitem` leaves a last line that has no end to another program that has the list open, a `tail -f` too, and gives the job in front of it. What the next `>>` adds
   is joined to that line, and two jobs become one that nobody wrote: with lists written by `'\n'.join(jobs)` and a worker that puts a failed job back with `echo "$job" >> jobs.tsv`, in all of 96 lists beside a
   `tail -f`, in 1 of 96 without one (0.2.16, whose rule this is; 0.2.15 took that line first).
 - The way out: end each line, a list's last one too (`echo "$job" >> jobs.tsv`), or add jobs with `tsvz append`.
 - Why: a program that is within its line, and a finished list that somebody only reads, look the same.
-- Revisit when: somebody loses a job so. To undo, the user says: "a last line is a job at once, as in 0.2.15".
+- Revisit when: somebody loses a job so.
+- Approved: chief's decision C1992, 2027-01-01, not the user's words. The user did not ask for it. To undo, the user says: "a last line is a job at once, as in 0.2.15".
 
 ### A `popitem first`, `pop KEY` or `delete` leaves a list's last line without its end
-- Kind: known limitation (proposed, not approved yet)
+- Kind: known limitation
 - What the operator sees: of a list whose last line has no end (`printf 'a\nb\nc' > jobs.tsv`) these take their job and leave that line as it is, also where nobody else has the list open. What the next `>>` adds
   is joined to it (`echo d >> jobs.tsv`: one job `cd`). 0.2.15 and 0.2.16 do the same; TSVZ.py gives the line its end.
 - The way out: end each line, or add jobs with `tsvz append`.
 - Why: a line without its end can be one that a script is still writing. A form that ended it once the list had been still for 30 ms was built and taken out (2027-01-01): it cut each job in two that a script
   writes with a pause of 0.2 s within (60 of 60; without it none).
 - Revisit when: somebody is hit by it.
-- Proposed: 2027-01-01. Undo: "the line gets its end".
+- Approved: chief's decision C1993, 2027-01-01, not the user's words. The user did not ask for it. To undo, the user says: "the line gets its end".
 
 ### Rows that `cp` or `>` writes into a file during its rewrite can be lost
-- Kind: known limitation (proposed, not approved yet)
+- Kind: known limitation
 - What the operator sees: a program that writes into a store or a loose file with `cp` or `>` in the milliseconds in which a `scrub` or `clear`, or a `delete` or `pop` in a file of one
   column, rewrites it can lose rows, exit 0 on both sides: 1 to 3 of 40 copies made over a store beside a `scrub` lost some, as in 0.2.15; and beside one `scrub` after the other a program that writes a
   row with `>` each 0.5 or 1 ms lost some 1,200 to 1,800 or 2,600 to 3,200 of 15,000 rows, as in 0.2.16.
 - The way out: write with `>>`, or write another file and `mv` it there.
 - Why: such a program writes at a place of its own, which a rewrite does not move. A look for its rows right before the cut lost less than half as many, for 72 more lines of code.
 - Revisit when: somebody loses rows so.
+- Approved: chief's decision C1994, 2027-01-01, not the user's words. The user did not ask for it. To undo, the user says: "a look for such rows right before the cut".
 
 ### A `scrub` of a store of several parts can be refused in a user namespace
 - Kind: known limitation
