@@ -115,8 +115,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   can take up to 15 s. A `pop` beside other workers can fail with `Permission denied`: run it again. 0.2.6 gave 1,398 of
   3,000 rows twice. On
   NFS, from one host, no row was given twice, and none was lost but where a command that had waited for a minute was
-  killed; two hosts were not tried.
-- The way out: let one program write, or keep the store on a local disk or on NFS. A handler helps only where commands
+  killed; two hosts: the entry "On NFS a row can be lost" below.
+- The way out: let one program write, or keep the store on a local disk, or on NFS where one host writes. A handler helps only where commands
   reach it (the entry above).
 - Why: each step would have to ask the server for the file's size and bytes again. 0.2.7 asks for the file's end under the
   lock, which ended most of it.
@@ -276,6 +276,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: deferred
 - What the operator sees: a row that `tsvz set` or `append` wrote on one host, and told as written, is gone without a word where another host wrote to the store within the same millisecond or so. A test
   program that takes the lock as `tsvz` does, in four loops on a client beside four on the file server, lost 3 of 38,220 rows on NFSv4.1 and none of 40,190 on NFSv3; `tsvz` itself none of 118,970. TSVZ.py does the same (5.36: 1 of 44,932).
+  So can the deletion that a `delete`, `pop` or `popitem` wrote: the row is there again, and another worker can be given it a second time (by the code, not run).
   Up to 0.2.16 more were lost, under zero bytes (README, "Upgrading to 0.2.17").
 - The way out: let one host write to the store.
 - Why: an NFS client asks its server for the file's size as it gets the lock, but an older answer, to another program's look at the file, can come in behind that one. It then takes the file for shorter than it

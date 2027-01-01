@@ -90,7 +90,7 @@ among them), the command exits 1: it may or may not have been applied.
 other, also with TSVZ.py's `tsvz`, `TSVZClient` and `tsvz serve` from 5.22 on: no two `pop`s or
 `popitem`s are given the same row, and no two `setdefault`s both set a key. Not covered: a `TSVZed`'s
 or `TSVZedLite`'s own `pop`, `popitem` and `setdefault`, older versions, a file system that does
-not pass locks on to other hosts, and an SMB mount of a Linux client, where a row can still be given
+not pass locks on to other hosts, an NFS share that several hosts write to ([hardly ever](docs/limitations.md#on-nfs-a-row-can-be-lost-where-two-hosts-write-to-one-store-at-the-same-moment)), and an SMB mount of a Linux client, where a row can still be given
 twice and an append be lost. On the files every command reads the whole store: run many workers
 on a big one through `tsvz serve`. A loose file of one column is rewritten for each row taken: keep a
 queue in two.

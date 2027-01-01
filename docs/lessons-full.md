@@ -1019,3 +1019,10 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: it was not. A program between two writes and a finished list leave the same bytes, and want opposite answers.
 - Lesson: before the first change of a rule that has to guess what another program means, run every script that works today by every rule, the released version first, with one worker and with several. What is worse in one of them is not built: the
   scripts get a way to say what they mean instead (`tsvz append`).
+
+## 2027-01-01 The write lock leaves out the last byte that a file can have
+- Changed: the lock on a file that is written covers every byte but the last one that a file can have (`l_len` is the largest `off_t`, not 0). It meets every lock of older versions and of TSVZ.py as before.
+- Why we had to change: with two hosts on one NFS share rows that were told as written were gone under zero bytes, 40 of 283,860. Linux's NFS client takes a write lock on the whole file for a promise that its pages are
+  right, and sends them whole, also where it has not seen what another host has appended.
+- Original design was wrong because: it took the widest lock for the safest. What a lock covers also tells a network file system what it may do with what it keeps.
+- Lesson: lock what the other programs lock, not the whole file for good measure, and run two hosts beside each other before a store on a share is called safe.
