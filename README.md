@@ -95,7 +95,7 @@ twice and an append be lost. On the files every command reads the whole store: r
 on a big one through `tsvz serve`. A loose file of one column is rewritten for each row taken: keep a
 queue in two.
 
-Scripts add jobs to a list that workers take from with `tsvz append` (`... | tsvz append jobs.tsv -`): it
+Add jobs to a list that workers take from with `tsvz append` (`... | tsvz append jobs.tsv -`): it
 takes the lock, and none is lost. A shell's `>>` can lose one as a `pop` cuts the list. With `>>`, end
 each job with its line end, a list's last one too (`echo "$job" >> jobs.tsv`): a last line that has no end
 yet can be taken for a job as soon as its program pauses, or be joined to the next job that is added.
@@ -155,15 +155,17 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 
 ## Upgrading to 0.2.17 from 0.2.16
 
-Upgrade if programs add rows to a compressed store with `gzip -c rows >> store` while `tsvz` commands write to it. Job lists work as in 0.2.16. The store format,
-handler protocol and documented library API are as before. Restart a running `tsvz serve`.
+Upgrade if programs add rows to a compressed store with `gzip -c rows >> store` while `tsvz` commands write to it. Job lists work as in 0.2.16, but
+where the system gives no leases (`fs.leases-enable=0`): there a last line without its end is a job at once, also behind another. The store format, handler protocol
+and documented library API are as before. Restart a running `tsvz serve`.
 
 **Worse than in 0.2.16:**
 
 - A `set`, `append`, `delete`, `setdefault`, `pop`, `popitem`, `scrub` or `clear` in a compressed store can wait: as long as somebody goes on writing blocks into
   it (it says so once after 5 s; killed meanwhile, it has written nothing), and 1 s behind a block that a killed program has just left. In a list of one column a
   `pop`, `popitem` or `delete` does not. A command within 2 s of a large block also reads that block (4.6 s for 250 MB of text in `.bz2`).
-  A `set`, `append`, `delete`, `setdefault`, `pop` or `popitem` in a compressed store now lists its folder: some 2 ms more for each in a folder of 20,000 files.
+  A `set`, `append`, `delete`, `setdefault`, `pop` or `popitem` in a compressed store now lists its folder: 1 to 2 ms more for each in a folder of 20,000 files,
+  some 10 ms in one of 100,000. One program alone that makes one `set` or `append` after another there is up to about a tenth slower.
 - A `tsvz serve` that runs as a container's own `nobody` (user 65534), where the container has numbers for only some users, serves that user alone: others read and
   write the files themselves, with a message.
 
@@ -171,8 +173,8 @@ handler protocol and documented library API are as before. Restart a running `ts
 
 - **A block that is being written as one of these commands begins is no longer broken:** the command waits until the block is whole, or nothing has come for 1 s. Up to
   0.2.16 it wrote between two pieces of it, and the block's rows were lost. A block that begins while the command is at work still can be, and a `pop`, `popitem` or
-  `scrub` is at work as long as it reads the store: beside a program that wrote a block each 2 to 30 ms, `set`s without a pause lost 12,000 of 227,000 rows (0.2.16: 142,000 of
-  245,000), `popitem`s 12,000 of 207,000 (17,600 of 206,000). A `tsvz` command waits also where a `tsvz serve` has the store; a program that uses the library does not
+  `scrub` is at work as long as it reads the store: beside a program that wrote a block into a `.tsvz.gz` each 0 to 30 ms, `set`s one after another lost 12,000 of 227,000 rows (0.2.16: 142,000 of
+  245,000), `popitem`s 12,000 of 207,000 (17,600 of 206,000; with four workers as many as before). A `tsvz` command waits also where a `tsvz serve` has the store; a program that uses the library does not
   ([what is left](docs/limitations.md)): give your rows to `tsvz append` too (`... | tsvz append STORE -`).
 - On a compressed list of many small blocks (one `gzip -c >>` for each job) a `popitem`, `pop` or `delete` takes no more processor time than with 0.2.15 again
   (0.2.16: about 40% more); and from a plain list whose last line has no end (`printf "\nJOB" >>`), while another program holds it open, a `popitem` takes 20 to
