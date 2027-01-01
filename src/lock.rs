@@ -1,4 +1,4 @@
-//! The write lock shared with TSVZ.py: an exclusive lock on the whole file that belongs to the
+//! The write lock shared with TSVZ.py: an exclusive lock on the file that belongs to the
 //! open file description, of the kind TSVZ.py 5.3 and later take: an open file description lock
 //! on Linux, `flock` elsewhere. It excludes every lock TSVZ.py takes on the store file (on Linux
 //! its appends lock byte 1, its readers byte 0), so an append here also waits for its readers.
@@ -305,7 +305,7 @@ const F_OFD_SETLK: libc::c_int = 37;
 #[cfg(target_os = "linux")]
 const F_OFD_SETLKW: libc::c_int = 38;
 
-/// Lock (`on`) or unlock the whole file by its open file description: an open file description
+/// Lock (`on`) or unlock the file by its open file description: an open file description
 /// lock on Linux, `flock` elsewhere. Ok(false) when the kernel or file system has no such lock.
 fn own(file: &File, on: bool) -> io::Result<bool> {
     #[cfg(test)]
@@ -347,10 +347,13 @@ fn own(file: &File, on: bool) -> io::Result<bool> {
 }
 
 fn fcntl(fd: libc::c_int, cmd: libc::c_int, kind: libc::c_int) -> io::Result<()> {
-    // SAFETY: an all-zero `flock` is valid; the fields set below describe the whole file.
+    // SAFETY: an all-zero `flock` is valid; the fields set below describe every byte but the last one that a file can have.
     let mut fl: libc::flock = unsafe { std::mem::zeroed() };
     fl.l_type = kind as _;
     fl.l_whence = libc::SEEK_SET as _;
+    // (Not 0, to the end: under a lock on the whole file Linux's NFS client takes its pages for right and sends them whole (`nfs_can_extend_write`), with zero
+    // bytes for what another host has appended since it looked: 52 of 20,831 rows were gone so, with this length 3 of 38,220.)
+    fl.l_len = libc::off_t::MAX;
     loop {
         // SAFETY: `fd` stays open for the call; `fl` is a valid `flock`.
         if unsafe { libc::fcntl(fd, cmd, &fl as *const libc::flock) } == 0 {
@@ -534,6 +537,29 @@ mod tests {
         let first = OpenOptions::new().append(true).open(&path).unwrap();
         let guard = lock(&first).unwrap();
         assert_eq!(excludes(guard, &path, lock), ["first", "second"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_lock_is_not_one_on_the_whole_file() {
+        // An NFS client sends whole pages under such a one, and a row that another host had just appended was gone.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.tsvz");
+        std::fs::write(&path, "a\t1\n").unwrap();
+        let file = OpenOptions::new().append(true).open(&path).unwrap();
+        let guard = lock(&file).unwrap();
+        if guard.classic.is_some() {
+            return; // (a process is not told of a classic lock of its own)
+        }
+        let other = OpenOptions::new().append(true).open(&path).unwrap();
+        // SAFETY: an all-zero `flock` is valid, and `other` stays open for the call, which writes the lock that is in the way into it.
+        let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+        fl.l_type = libc::F_WRLCK as _;
+        const F_OFD_GETLK: libc::c_int = 36;
+        let got = unsafe { libc::fcntl(other.as_raw_fd(), F_OFD_GETLK, &mut fl) };
+        assert_eq!(got, 0);
+        assert_eq!((fl.l_type as i32, fl.l_start), (libc::F_WRLCK as i32, 0));
+        assert_eq!(fl.l_len, libc::off_t::MAX); // (0 would be the whole file)
     }
 
     #[test]
