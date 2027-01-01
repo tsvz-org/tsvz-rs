@@ -1012,8 +1012,10 @@ entries go last, in the same commit as the change:
 - Why there and not under the lock: TSVZ.py's first form waited where the rows were already taken, and a kill or a file put in this one's place meanwhile lost them. A wait that holds nothing needs no guard.
 - Lesson: wait before you hold, open or promise anything; who already holds others' work does not wait.
 
-## 2026-12-31 A job line without its end is a job once the file is still
-- Changed: on a disk of the machine's own, the last line of a list that has no end is a job once the file has been still for 30 ms where nobody has it open (waited for where there is no other job, also where another worker has the list open); where nothing tells who has it open it is left while there is another job. A line of more than 4 KiB is taken as it stands.
-- Why we had to change: a shell that writes a job with two commands has the file open for neither of the gap, and the job was taken half.
-- Original design was wrong because: it took "nobody has it open" for "nothing more comes".
-- Lesson: that no program has a file open does not say that the writing is over: a writer can be between two commands.
+## 2026-12-31 A list's last line without its end is taken as in 0.2.16 again
+- Changed: nothing that was released. While 0.2.17 was built such a line was left, and then a list's only job alone waited for, until the list had been still for 30 ms. Both went out again.
+- Why we had to change it back: both were made for a script that writes a job with two commands, which was taken half, and each broke another. The first joined the line to a job that a worker put back with `echo "$job" >>`:
+  in 32 of 96 lists written by `'\n'.join(jobs)`, with 0.2.16 in 1. The second lost jobs beside `printf '\njob' >>` with four workers: 26 of 14,505, with 0.2.16 none of 14,808.
+- Original design was wrong because: it was not. A program between two writes and a finished list leave the same bytes, and want opposite answers.
+- Lesson: before the first change of a rule that has to guess what another program means, run every script that works today by every rule, the released version first, with one worker and with several. What is worse in one of them is not built: the
+  scripts get a way to say what they mean instead (`tsvz append`).
