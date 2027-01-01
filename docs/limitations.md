@@ -206,10 +206,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   (2,662 of 17,641; proposed, not approved yet). There a `pop`, `popitem` or `delete` also goes on where 0.2.15 gave up (exit 1), as a job had come meanwhile. On NFS
   (v3 and v4.1, CentOS 7, the shell on the same client, `echo JOB >>` and `printf "\nJOB" >>`, one worker and four) 10 of 3,684 jobs were lost, six of them as three joined pairs
   (0.2.15: 12 of 3,701, two pairs, and 6,402 calls refused); in another user's list beside `printf "\nJOB" >>` four workers lost 8 of 13,321 (0.2.15: 2 of 13,276, 54 calls refused;
-  proposed, not approved yet). **On NFSv4.1 with CentOS 7 as the client several workers on one list can hang for minutes,** or end with `Bad file descriptor` or `Input/output error`
-  (0.2.15 too): its kernel then fails to give back what the server had left to it (`nfs4_handle_delegation_recall_error` in its log). The way out: mount it as
-  NFSv3 (none hung in five runs). `sysctl fs.leases-enable=0` on the server, before the share is mounted, ended it too (one run), but it takes the leases from every program of
-  that host: `tsvz` on its own disks then cuts a file as on a share, and what a killed program left at the end stays there (proposed, not approved yet). In the instant of the cut (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
+  proposed, not approved yet). **On NFSv4.1 programs on a client can hang for minutes where several of them write to one store or take from one list,** some until that machine restarts (its lock can stay at the server, and hold up the other hosts), or end with `Bad file descriptor` or `Input/output error`.
+  Seen with CentOS 7 (3.10.0-1160) and Rocky 8 (4.18.0-553), in every version, beside a writer on the file server and between two clients: the client's kernel gives a file back that the server had left to it (a delegation), and waits for a lock of its own. The way out: mount it as
+  NFSv3 (none hung). Or `sysctl fs.leases-enable=0` on a Linux server, before the share is mounted: it leaves no file to a client then, and none hung in 123 runs of a minute, where 6 of 127 did with leases. But it takes the leases from every program of
+  that host: `tsvz` on its own disks then cuts a file as on a share, what a killed program left at the end stays there, and a file server that uses them (Samba) loses its oplocks (proposed, not approved yet). In the instant of the cut (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
   a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. (This sentence too is
   proposed, not approved yet.)
 
@@ -220,7 +220,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   The rows of a compressed block that such a program is writing in pieces (`gzip -c rows >> store`) are lost to an append, a `scrub` or a `clear` that comes between two of them:
   from 0.2.17 on only where a `tsvz serve` or a program that uses the library appends, where its program pauses for more than 1 s, on a network mount (NFS, SMB, Lustre), where no command waits, in an `.lzma`
   store, or in a compressed numbered part beside a plain file of the store's own name (`s.tsvz.7.gz` beside `s.tsvz`; proposed, not approved yet), and where the block begins in the instant of the write (an entry of its own, below).
-  So is a row that goes on in the next block of bgzip, pbzip2 or pzstd (waited for from 0.2.18 on).
+  So is a row that goes on in the next block of bgzip or pbzip2, which a command waits for from 0.2.18 on, 1 s at most (an entry of its own, below).
 
   0.2.16, on CentOS 7 beside a shell loop that appends without a pause: none of 1,000 `scrub`s lost a row and none left the file longer (0.2.15: 1 of 200, and on a quiet machine others waited 1 s), and beside
   `gzip -c >>` for each row, some 1,400 a second, none of 1,200 (0.2.15: 7 of 1,200).
@@ -273,42 +273,39 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: the next version.
 - Noted: 2026-12-29.
 
-### On NFS a row can be lost where two hosts write to one store at the same moment
-- Kind: deferred
-- What the operator sees: a row that `tsvz set` or `append` wrote on one host, and told as written, is gone without a word where another host wrote to the store within the same millisecond or so. A test
-  program that takes the lock as `tsvz` does, in four loops on a client beside four on the file server, lost 3 of 38,220 rows on NFSv4.1 and none of 40,190 on NFSv3; `tsvz set` itself none of 180,986, and none between two clients with no writer on the file server (ten runs of some 5,000 rows). TSVZ.py does the same (5.36: 1 of 44,932).
-  So can the deletion that a `delete`, `pop` or `popitem` wrote: the row is there again, and another worker can be given it a second time (by the code, not run).
-  And beside a `popitem`, `pop` or `delete` that takes rows from the store on another host: of the jobs that `tsvz append` added to a list on the file server while a client's `popitem`s took from it 7 of 10,032 were gone on NFSv3 (0.2.16: 6 of 12,413),
-  10 of 7,185 where other programs read the list meanwhile, and 1 of 16,425 on NFSv4.1. With the sides changed none was, nor with TSVZ.py 5.36 and 5.38 (none of 93,246).
-  Up to 0.2.16 more were lost, under zero bytes (README, "Upgrading to 0.2.17").
-- The way out: let one host write to the store.
-- Why: an NFS client asks its server for the file's size as it gets the lock, but an older answer, to another program's look at the file, can come in behind that one. It then takes the file for shorter than it
-  is, and writes over the other host's row.
-- Revisit when: the next version, which is to ask the server in a way that no older answer can undo.
-- Noted: 2027-01-01.
-
 ### A command on a compressed file can lose a block that begins in the instant of its write
 - Kind: known limitation (proposed, not approved yet)
 - What the operator sees: a `tsvz` command that appends looks for a block once more under the lock (0.2.18; not on a network mount, nor in an `.lzma` store, where no command waits). One that begins between that look
-  and the write, some microseconds, is still cut in two: exit 0, and the rows of that block are gone. A command that reads the store, or `append -`, waits again for a block that has begun since three times at
+  and the write, some microseconds, is still cut in two: exit 0, and the rows of that block are gone. A command waits again for a block that has begun since three times at
   most, and then writes as 0.2.17 did: beside blocks that follow one another faster than it is done it can still cut one. Beside blocks of 20 to 600 rows in 2 to 20 pieces, 0 to 30 ms between the blocks, in
-  `.tsvz.gz` and `.tsv.zst`, `set`s one after another lost 600 of 695,000 rows (0.2.17: 46,000 of 713,000), `popitem`s of one worker or four 3,700 of 1,465,000 (0.2.17: 156,000 of 1,432,000). Several `scrub`s of one
+  `.tsvz.gz` and `.tsv.zst`, `set`s one after another lost 4,300 of 924,000 rows (0.2.17: 76,000 of 934,000), `popitem`s of one worker or four 10,200 of 1,850,000 (0.2.17: 184,000 of 1,833,000). Several `scrub`s of one
   store at once still lose more (10,455 of 1,132,000; 0.2.17: 46,594). A `clear` loses a block that begins while it reads, as in 0.2.17.
 - The way out: `... | tsvz append s.tsvz.gz -`.
 - Why: a program that takes no lock can begin at any moment, and a command that waited for each such block never ended beside one that writes without a pause.
 - Revisit when: somebody loses a block so.
 - Proposed: 2027-01-01. Undo: "a command waits for each block".
 
-### Beside a stream of compressed blocks a command can wait for as long as it goes on
-- Kind: known limitation (proposed, not approved yet)
-- What the operator sees: a command that writes to a compressed store waits for the rest of a line that comes in the next block (0.2.18). Few blocks of pbzip2, pzstd and bgzip before 1.17 end a line, so beside
-  one that never pauses for 1 s a `set` waits until a block happens to end one, or until that program is done: beside 64 KB blocks of rows of some 50 bytes each 0.1 s up to 13 s, with rows of some 150 bytes
-  and a block each 0.5 s over 60 s, and beside blocks without a line end (a loop of `printf 'k\tv' | gzip -c >>` each 0.1 or 0.7 s) over 30 s, where the run was stopped. It says once after 5 s that it waits,
-  and holds no lock; no row is lost. A `popitem`, `pop`, `setdefault`, `delete` or `append -` waits so too, and then for a block begun since it looked, three times at most.
-- The way out: `... | tsvz append s.tsvz.gz -`, or take rows once that program is done.
-- Why: an append between two such blocks cuts a row in two. TSVZ.py 5.38 waits so too.
-- Revisit when: somebody waits so.
-- Proposed: 2027-01-01. Undo: "go on at a whole block".
+### A command beside bgzip before 1.17 or pbzip2 can cut a row in two
+- Kind: known limitation (proposed, not approved yet; up to 0.2.17 a deferred entry, "An append between two blocks of bgzip, pbzip2 or pzstd cuts a row in two")
+- What the operator sees: these programs end a block anywhere, also within a line, whose rest comes in the next one. A `tsvz` command that writes between the two ends the line there, exit 0: the row keeps a part of
+  its value, or is gone, and its rest is a row that nobody wrote. From 0.2.18 on a command waits for a block that ends a line, up to 1 s from when it began, and then writes as 0.2.17 did at once. How much that helps
+  hangs on how often a block comes, as one in some 50 ends a line, by chance (bgzip 1.16, rows of some 50 bytes, `set`s one after another): fed 20 MB a second 0 of 51 `set`s cut a row (0.2.17: 92 of 96), 10 MB
+  3 of 55 (139 of 146), 1 MB 29 of 37 (187 of 196); pbzip2, whose blocks hold 900 KB, 9 of 12 (101 of 104). A `popitem`, `pop` or `setdefault` from a store that takes longer to read than the second cuts one as often as in 0.2.17. In a list
+  of one column nothing is waited for, as in 0.2.17: its last line often has no end. bgzip from 1.17 on ends its blocks with a line; `gzip`, `zstd`, `xz` and pzstd write one block in pieces, which is waited for to its end.
+- The way out: `... | tsvz append s.tsvz.gz -` in place of `... | bgzip -c >> s.tsvz.gz`.
+- Why: nothing in the file tells when the line will end. Without the bound a command waited for as long as such a program wrote on: a `set` over 30 s, a `popitem` up to 86 s, and workers on a list for each other.
+  TSVZ.py 5.38 and 5.39 have no bound there: their `append` waits until a block ends a line, or the program pauses for 1 s.
+- Revisit when: somebody loses a row so.
+- Proposed: 2027-01-01. Undo: "wait until the line ends".
+
+### A `scrub` beside a program that writes the line end first can drop that program's newest row
+- Kind: deferred
+- What the operator sees: in a compressed `.tsvz`, `.csvz`, `.nsvz` or `.psvz` store beside a program that writes the line end first (`printf '\nk\tv' | gzip -c >> store`), a `scrub` can leave
+  out that program's newest row, exit 0: 2 of 12 in a shell (0.2.17: 6 of 12). Every version does.
+- The way out: `... | tsvz append store -`, or end each line in the block that writes it (`printf 'k\tv\n'`).
+- Why: in these stores a row is there once its line has ended, and here its end comes with the next block.
+- Revisit when: the next version.
+- Noted: 2027-01-01.
 
 ### Beside a program that appends in blocks a read can miss a row, or see one that nobody wrote, while a `scrub` cuts the file
 - Kind: known limitation (proposed, not approved yet)

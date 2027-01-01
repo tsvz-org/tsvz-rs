@@ -1022,7 +1022,7 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-31 A wait is asked for once more right before the write
 - Changed: an append of a command to a compressed store looks once more under the lock, as the last thing before it writes, whether another program has begun a block since the wait, and waits again, without the lock, where one has.
-  A `scrub` reads no further than the store was whole as that wait ended. Both wait for the rest of a line too, which comes in the next block of bgzip, pbzip2 or pzstd.
+  A `scrub` reads no further than the store was whole as that wait ended.
 - Why we had to change: a `popitem` reads the whole store between the wait and its write, a `set` starts up: one row in 9 and one in 16 were lost beside a program that wrote blocks without a long pause. And the `scrub` took the half
   block for damage: it was refused, or left a copy.
 - Original design was wrong because: it waited in the right place, before anything is held, and took the answer for good. What a program without the lock does is known for the moment of the look alone.
@@ -1036,10 +1036,21 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: it took the widest lock for the safest. What a lock covers also tells a network file system what it may do with what it keeps.
 - Lesson: the range of a lock also tells a network file system what it may do with what it keeps, and each file system reads it in its own way (AFS keeps any lock but one on the whole file on its own host): change it only where it was run, and run two hosts beside each other before a store on a share is called safe.
 
+## 2027-01-01 On NFS a lock does not make what the client keeps right
+- Changed: on NFS the locked file is read with `O_DIRECT` set for as long as the lock is held (`Guard::past`), and so is a part that is opened by its name meanwhile (`lock::open`); writes go by the client's pages as before (`lock::by_pages`). What a `pop`, `popitem` or `setdefault` had read before the lock is compared once under it (`Follow::past`). A look at the file's end asks the
+  server so, and the lock is taken once, not again at each look.
+- Why we had to change: with the last byte left out of the lock (0.2.17) jobs still went beside a `popitem` on another host (10 of 7,185 on NFSv3), and two hosts were given the same row. Shown by traces of the client's kernel (CentOS 7): the answer to another program's `open` or `stat`, from before another host's append, comes behind the lock and counts; a page read by such a size has zero bytes
+  for the rest and stays while anybody has the file open for writing; and while the server has left the file to the client (a delegation, NFSv4) it grants a lock by itself and drops no page for it.
+- Original design was wrong because: it took a lock, and then a look at the end behind it, for a promise that what is read next is the file as it is. Two forms of this cure were built on that (one look past the cache; the lock taken twice), and lost 2 of 10,373 jobs on NFSv4.1.
+- Lesson: NFS promises nothing for what a client kept from before. Read what decides from the server; and run such a cure beside a writer on the file server for some 10,000 rows of each kind of command, with other programs reading, on each version of the protocol, before it is believed.
+
 ## 2027-01-01 A command that goes back to a wait does so a set number of times
-- Changed: before 0.2.18 was released, a command that reads the store, or appends what standard input gave it, was given three go-backs to its wait for a block, and then writes; a block that came
-  whole while the batch was compressed stays in front of it.
+- Changed: before 0.2.18 was released, a command was given three go-backs to its wait for a block, and then writes; a block that came whole while the batch was compressed stays in front of it. And the wait
+  for the rest of a line, which bgzip and pbzip2 write in the next block, got one bound in all: 1 s from when the command began.
 - Why we had to change: beside a program that writes blocks without a pause a `popitem`, which reads the store anew after each wait, did not end, nor did a large `append -` into a compressed file;
   0.2.17 wrote at once.
-- Original design was wrong because: it took a second look for free. It is not where what one turn does takes longer than the pause that the look needs: then every look finds the next block.
-- Lesson: before a step is made to go back and wait, say how often, and what it does after the last time.
+  The wait for a line's end had none either: beside blocks that seldom end a line a `set` waited over 30 s and a `popitem` up to 86 s, and cut a row all the same; and in a list whose last line has no end
+  each `popitem` of a worker looked like the next block, so that a `set` waited for as long as they worked, with no other program there.
+- Original design was wrong because: it took a second look for free. It is not where what one turn does takes longer than the pause that the look needs: then every look finds the next block. And it took an end that
+  may never come (a line's) for one that will (a block's).
+- Lesson: before a step is made to go back and wait, say how often, and what it does after the last time. A wait for what may never come gets one bound in all, counted from the command's beginning, not from the last change.
