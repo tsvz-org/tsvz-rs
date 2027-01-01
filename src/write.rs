@@ -396,6 +396,16 @@ fn stamp(file: &File) -> io::Result<parts::Stamp> {
 /// appended now, and which misses what is cut off now. So the file is let go of and looked at again
 /// after [`HOLD_STILL`]: an end that is the same then is what an earlier writer left.
 pub(crate) fn last_line(file: &File) -> io::Result<End> {
+    let end = ends(file)?;
+    if end.1 == Some(end.0) || !parts::by_nfs(file) {
+        return Ok(end);
+    }
+    // (an NFS client can have read the last page by an old size, for another program: zero bytes stand there in its copy for a whole line that came since)
+    lock::past_the_cache(file, true, || ends(file)).or(Ok(end))
+}
+
+/// [`last_line`], in one look.
+fn ends(file: &File) -> io::Result<End> {
     let size = file.metadata()?.len();
     meanwhile("sized");
     let (mut end, mut len) = (size, 1); // (the last byte alone first: it nearly always ends a line)
