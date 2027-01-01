@@ -90,10 +90,18 @@ among them), the command exits 1: it may or may not have been applied.
 other, also with TSVZ.py's `tsvz`, `TSVZClient` and `tsvz serve` from 5.22 on: no two `pop`s or
 `popitem`s are given the same row, and no two `setdefault`s both set a key. Not covered: a `TSVZed`'s
 or `TSVZedLite`'s own `pop`, `popitem` and `setdefault`, older versions, a file system that does
-not pass locks on to other hosts, and an SMB mount of a Linux client, where a row can still be given
+not pass locks on to other hosts, an NFS share that several hosts write to ([hardly ever](docs/limitations.md#on-nfs-a-row-can-be-lost-where-two-hosts-write-to-one-store-at-the-same-moment)), and an SMB mount of a Linux client, where a row can still be given
 twice and an append be lost. On the files every command reads the whole store: run many workers
 on a big one through `tsvz serve`. A loose file of one column is rewritten for each row taken: keep a
 queue in two.
+
+Add jobs to a list that workers take from with `tsvz append` (`... | tsvz append jobs.tsv -`): it
+takes the lock, and none is lost (on an NFS share whose list workers on other hosts take from [up to 1 in 1,000](docs/limitations.md#on-nfs-a-row-can-be-lost-where-two-hosts-write-to-one-store-at-the-same-moment)). A shell's `>>` can lose one as a `pop` cuts the list. With `>>`, end
+each job with its line end, a list's last one too (`echo "$job" >> jobs.tsv`): a last line that has no end
+yet can be taken for a job as soon as its program pauses, or be joined to the next job that is added.
+`find`, `grep -rl` and `awk` write in blocks that end within a line, so beside `find ... >> jobs.tsv`
+workers can be given pieces of jobs; `find ... | tsvz append jobs.tsv -` gives none (the jobs are there
+once `find` has ended). Never write such a list with `>`: each `pop` meanwhile can break a job.
 
 The row is deleted before it is printed. One that cannot be printed (a closed pipe, a full disk) is
 put back, or, where it cannot be, printed on standard error, and the command exits 1. It can be lost
@@ -144,6 +152,45 @@ against TSVZ.py on random stores, with and without its handler. Rust and Python 
 share a store: their file locks exclude each other. Where the specification leaves a choice open,
 tsvz-rs does what TSVZ.py does, except where [docs/silent-choices.md](docs/silent-choices.md), which
 lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/RESULTS.md](bench/RESULTS.md).
+
+## Upgrading to 0.2.17 from 0.2.16
+
+Upgrade if programs on more than one host write to one store on an NFS share, the file server itself among them, and do so on each host that writes: what goes wrong is done by the client that has an
+older version. Upgrade too if programs add rows to a compressed store on a disk of the host's own with
+`gzip -c rows >> store` while `tsvz` commands write to it. Job lists work as in 0.2.16, but
+where the system gives no leases (`fs.leases-enable=0`): there a last line without its end is a job at once, also behind another. The store format, handler protocol
+and documented library API are as before. Restart a running `tsvz serve`.
+
+**Worse than in 0.2.16:**
+
+- A `set`, `append`, `delete`, `setdefault`, `pop`, `popitem`, `scrub` or `clear` in a compressed store can wait: as long as somebody goes on writing a block into
+  it in pieces (it says so once after 5 s; killed meanwhile, it has written nothing), and 1 s behind a block that a killed program has just left. Beside programs that
+  write one whole block after another it goes on at the third look in a row that finds one. In a list of one column a `pop`, `popitem` or `delete` does not
+  wait. A command within 2 s of a large block also reads that block (4.6 s for 250 MB of text in `.bz2`).
+  A `set`, `append`, `delete`, `setdefault`, `pop` or `popitem` in a compressed store now lists its folder: 1 to 2 ms more for each in a folder of 20,000 files,
+  some 10 ms in one of 100,000. One program alone that makes one `set` or `append` after another there is up to about a tenth slower.
+  None of this on a network mount of a Linux host (NFS, SMB, Lustre), nor in a `.lzma` store: there a command does not wait, as in 0.2.16.
+- A `tsvz serve` that runs as a container's own `nobody` (user 65534), where the container has numbers for only some users, serves that user alone: others read and
+  write the files themselves, with a message.
+
+**Better:**
+
+- **A `set` or `append` on one host no longer puts zero bytes over the rows that another host has just written to the same store on an NFS share.** Up to 0.2.16 a row that `tsvz set` or `append` had written under the lock, and told as written, could
+  be gone a moment later: Linux's NFS client sends whole pages while the whole file is locked, with zero bytes for what it has not seen. With four loops of `set` on the file server beside four on a client
+  40 of 283,860 rows went so from a `.tsvz.gz`, and 65 of 215,242 from a plain store. On NFS the lock leaves out the last byte that a file can have now, which ends that (none of 180,986); it goes
+  on excluding every lock of older versions and of TSVZ.py. `tsvz verify` tells such a place in a plain `.tsvz`, `.bz2` or `.zst` store (exit 1); in a `.gz`, `.xz` or `.tsv` one often only a checksum does (exit 4).
+  [Rarely a row can still be lost there](docs/limitations.md#on-nfs-a-row-can-be-lost-where-two-hosts-write-to-one-store-at-the-same-moment).
+- **A block that is being written as one of these commands begins is no longer broken,** on a disk of the host's own: the command waits until the block is whole, or
+  nothing has come for 1 s. Up to 0.2.16 it wrote between two pieces of it, and the block's rows were lost. On a network mount a command does not wait, as in 0.2.16:
+  a block that another program is writing there is still broken. A block that begins while the command is at work still can be, and a `pop`, `popitem` or
+  `scrub` is at work as long as it reads the store: beside a program that wrote a block into a `.tsvz.gz` each 0 to 30 ms, `set`s one after another lost 12,000 of 227,000 rows (0.2.16: 142,000 of
+  245,000), `popitem`s 12,000 of 207,000 (17,600 of 206,000; with four workers as many as before). A `tsvz` command waits also where a `tsvz serve` has the store; a program that uses the library does not
+  ([what is left](docs/limitations.md)): give your rows to `tsvz append` too (`... | tsvz append STORE -`).
+- On a compressed list of many small blocks (one `gzip -c >>` for each job) a `popitem`, `pop` or `delete` takes no more processor time than with 0.2.15 again
+  (0.2.16: about 40% more); and from a plain list whose last line has no end (`printf "\nJOB" >>`), while another program holds it open, a `popitem` takes 20 to
+  40% less than with 0.2.16.
+- A command whose warnings nobody reads (`2>&1 | less`) no longer keeps others from writing: it says them once its lock is gone, a `pop` or `popitem` once its row
+  is printed.
 
 ## Upgrading to 0.2.16 from 0.2.15
 
@@ -323,408 +370,7 @@ than 5 s.
 **Also:** `gzip s.tsvz` in a store of several parts no longer takes its rows out of every read: the first part is read
 under its new name, and a `scrub` under `#_rotate_# delete` renames it instead of deleting it.
 
-## Upgrading to 0.2.13 from 0.2.12
-
-Upgrade if you `scrub` stores, copy or snapshot the folder of a served one, or have stores that are closed to some
-users of the machine.
-
-Stores, the handler protocol and the library's documented API need nothing. Restart a running `tsvz serve`
-after upgrading.
-
-- **A `scrub` of a store of several parts no longer brings deleted keys back.** If you scrubbed one after an old
-  part was removed or damaged, look for such keys: that `scrub` could bring them back, with exit 0.
-- **A copy of a served store's directory (`cp -r`, a snapshot) is now a store of its own.** Commands on the copy went
-  to the original's server: a `clear` of the copy emptied the original. TSVZ.py's up to 5.28 still do: remove the
-  copied `STORE.serve`.
-- **A read that a `scrub` or `clear` overtakes is made again** (ten reads, then exit 1); it could give old or
-  missing rows with exit 0, and one that begins and ends while the file is being written over still can
-  ([docs/limitations.md](docs/limitations.md)). Beside a program that appends directly, a read takes up to 40%
-  longer.
-- **Before a `scrub` rewrites a store part with a wrong `crc32`, `crc32c`, `sha256` or `blake3` checksum (now warned
-  of; other kinds are not checked) or bytes that are not UTF-8, it copies it to `PART.damaged-<time>`** (the whole
-  part, at every scrub that meets such bytes; nothing removes the copies), and fails where it cannot.
-- **A `scrub` no longer deletes old parts once `#_rotate_#` says `keep` or `rename`.**
-- **Ctrl-C, SIGTERM and SIGHUP wait until the part being rewritten is whole;** cut there, a store of several parts
-  could read without some rows.
-- **A row that `>>` appends during a `scrub` is kept,** but for the rare cases in
-  [docs/limitations.md](docs/limitations.md).
-- **An append to a compressed store no longer joins a last line that lacks its newline** (TSVZ.py still does).
-- **A write past a file-size limit fails** (exit 1, store as before), where it ended the command half way.
-- New warnings: a part 0 that is left out (`gzip s.tsvz` in a store of several parts), two parts of one number,
-  and, in `-` input, bytes that are not UTF-8 and empty keys.
-- Also: a one-part store is scrubbed where you may not write its directory (with no recovery copy; not where it
-  needs a `.damaged-` one); a `rename` rotation needs no hard links, and stops, with a warning, at a taken name; a
-  file system that cannot sync takes writes; `tsvz serve` uses one descriptor a client; `setdefault` prints a
-  final tab as `get` does; `Client::delete(&["-"])` returns; a rotation, or a dead link before a snapshot part,
-  no longer fails a read; a loose `scrub` keeps every line of two keys that read alike because they are not UTF-8
-  (two cases are left: [docs/limitations.md](docs/limitations.md));
-  32-bit builds read `.zst` windows up to 1 GiB.
-
-## Upgrading to 0.2.12 from 0.2.11
-
-Stores, the handler protocol and the library's documented API need nothing. Restart a running `tsvz serve`
-after upgrading.
-
-- **Where there is no memory to read or write a compressed store (a tight `ulimit -v`), a command fails with `out of
-  memory`, exit 1, and leaves the store as it is;** `tsvz serve` answers so and goes on, and the library's `Store::open`
-  returns that error. `read`, `get`, `keys` and `len` first print what they could read: exit 1 says that it is not the
-  whole store. 0.2.11 ended the program (`Aborted`, exit 134) or took a healthy `.bz2` or `.zst` store for damaged:
-  `len` counted too few rows, and a `scrub` could leave a `.zst` one without them, with exit 0. Where there is no memory
-  for the rows themselves, or for the codec of a `.gz` store, the program still ends, and the store reads as before.
-  A `.zst` part whose header is damaged can ask for as much as 2 GiB: on a machine that has less, a read stops there
-  ([docs/limitations.md](docs/limitations.md)).
-- **A `.zst` store with a window over 128 MiB (`zstd --long=28` and up, of a large file or a pipe) is read, as by TSVZ.py
-  from 5.21 on,** and an `.xz` one with a dictionary of 1 GiB or more. They counted as damaged, however much memory
-  there was: `len` said 0, and a `scrub` left them without their rows, with exit 0. (On a 32-bit system such a `.zst`
-  store still counts as damaged.)
-- **After a `scrub` that took a healthy store for damaged, the copy beside it, `<part>.damaged-<time>`, holds the rows.**
-  It is not read under that name: copy it to one with the store's own ending and read that with 0.2.12
-  (`cp s.tsvz.zst.damaged-<time> old.tsvz.zst`, then `tsvz read old.tsvz.zst`). Do not move it over a store that was
-  written to since: the newer rows are only in the store. In a store of several parts, an old part with no such copy
-  still holds its rows itself (`rename` puts `.rotated` in its name): copy and read it the same way.
-- One `scrub` of a store of several parts says once, not two or three times, that a line of it is damaged.
-
-## Upgrading to 0.2.11 from 0.2.10
-
-Stores, the handler protocol and the library's documented API need nothing. Restart a running `tsvz serve`
-after upgrading.
-
-- **Behind a `scrub` of a large compressed store beside a busy writer, other programs wait less:** the store is
-  compressed on several cores, not on one: one for each 8 MB of text at most, fewer where a row or
-  `#_member_size_#` is over 1 MB. For 100 MB of text on 32 cores and a fast disk they wait about 4 s in `.bz2` and
-  in `.xz` (0.2.10 in the same runs: 7 and 19 s) and 1 s in `.gz` (2 s); on 4 cores 5 s in `.bz2` and 6 s in `.xz`;
-  on one core, and under `ulimit -v`, as long as before. A large `set -` or `append -` is compressed so too; for
-  100 MB into `.xz` it takes about a quarter more memory (520 MB; 0.2.10: 410 MB).
-- A `scrub` of a store of one part takes less memory: 370 MB for 100 MB of text (0.2.10: 490 MB); with rows of several
-  MB about as much as before, on macOS up to a fifth more. One of several parts takes about as much as before (in
-  `.xz` up to 6% more).
-- Where there is no memory to read an `.xz` store (a tight `ulimit -v`), a command, or `tsvz serve`, ends with `no memory
-  for an .xz decoder` and writes nothing; 0.2.10 took the store for damaged and read it without its rows.
-- The first `scrub` of an `.xz` store that 0.2.10 has scrubbed writes it anew, though nothing has changed.
-- **A `scrub` of a store of several parts keeps a copy (`<part>.damaged-<time>`) only of a part that is damaged.**
-  Where only an earlier part was, it copied the healthy one that it compacts into and called that damaged, at every
-  scrub where the parts stay (`#_rotate_#` is `keep`, the default).
-- What `tsvz serve` answers to a request that failed no longer begins with the store's path: a command names the
-  store once (`tsvz: s.tsvz: scrub skipped: ...`), and a program that uses the library's `Client` names it in its
-  own message.
-
-## Upgrading to 0.2.10 from 0.2.9
-
-Stores and the handler protocol need nothing. A library's `warnings` callback must not write to the store:
-a `scrub` or `clear` can now call it with the file locked. Restart a running `tsvz serve` after upgrading.
-
-- **`scrub` and `clear` get through beside a program that keeps writing to the file**, on the files and
-  through this tool's `tsvz serve` (TSVZ.py 5.26's can still give up). 0.2.9 gave up (`the store kept
-  changing`, exit 1) where a row came during each of three reads. Now, once a write overtook the first read,
-  the file is read again under its lock. **Other programs' writes, and TSVZ.py's reads, then wait until it
-  is rewritten:** on a fast disk up to 2 s for 200 MB of text (`.gz` 4 s), and for 100 MB up to 10 s in
-  `.bz2` and 30 s in `.xz`; behind a `clear` up to 3 s. Beside a program that takes no lock (`>>`), or on an
-  SMB mount of a Linux client before 7.0, both can still give up; and a row that `>>` writes while the file
-  is being rewritten is lost, as before.
-- Several scrubs of one store at once no longer leave `.damaged-<time>` copies of a store that is whole.
-- A write no longer keeps a CPU busy while a network mount goes on listing a part that is gone: it waits
-  10 ms before it looks again.
-
-## Upgrading to 0.2.9 from 0.2.8
-
-Stores and the handler protocol need nothing, nor does the library's documented API. Restart a running
-`tsvz serve` after upgrading.
-
-- **A short row written to a loose file gets empty cells up to the count of the file's first row** (a
-  header, a `#_defaults_#` line; comment lines do not count), as from TSVZ.py 5.24: in a file of three
-  columns `tsvz set F.tsv x NEW` writes `x<TAB>NEW<TAB>`, as do `append`, `setdefault` and a Rust `Writer`.
-  0.2.8 wrote `x<TAB>NEW`, which TSVZ.py's strict readers (`readTabularFile()` by default, a `TSVZedLite`,
-  `--x-strict`) leave out, giving the key's old row. Short rows already in a file stay: set them again. An
-  append to a loose `.zst` file takes 0.08 ms longer, to a loose `.bz2` one 2 ms.
-- **A write hardly ever cuts lines out of a local `cp new.tsvz s.tsvz` under way** over a store that is not
-  compressed (in 1 of some 2,400 copies), and no longer fails beside it (`failed to fill whole buffer`): it
-  waits until the file ends where a line does, or has not changed for 10 ms. A copy that comes slower, as
-  over a network, can still lose lines, and
-  a write made before a copy is done can still be answered and then gone. So copy the new file beside the
-  store, give it the store's owner and mode, then `mv` it into place (the commands:
-  [docs/limitations.md](docs/limitations.md)). If you have copied over a store that programs were writing
-  to, compare it with its source.
-- **Beside a program that appends to the store directly and without a pause**, in blocks that end within a
-  line, a write waits too, and a server's reads and its stop with it: 0.2 s in the median for lines of 50
-  bytes, about 2 s for lines of 1,000. Where that program pauses for longer than 10 ms, a write breaks the
-  line it is at, as before.
-- **A `set` or `append` goes on for as long as other programs move files into the store's place** (`mv new
-  s.tsvz`); it gave up after three tries (`the active part kept changing`).
-- `tsvz scrub` of a missing store through a handler says `no such store` without the path before it, as
-  the other requests do (§21.10.4 of the specification since TSVZ 5.24).
-
-## Upgrading to 0.2.8 from 0.2.7
-
-Stores and the handler protocol need nothing, nor does the library's documented API. Restart a running
-`tsvz serve` after upgrading.
-
-- **A `#_write_ack_#` that another program writes straight to the file applies only once a request that
-  reads (`get`, `read`, `pop` and the like) has come upon it**, as in TSVZ.py; 0.2.7's next `set` obeyed it.
-  Beside clients that only write, a `disk` written that way is not obeyed until something reads. Set it
-  through the server (`tsvz set STORE '#_write_ack_#' disk`): that applies at once, as before.
-- **Beside a program that writes the file directly, sets through `tsvz serve` are fast again.** 0.2.7 had
-  slowed them, which its notes do not say: with a row appended directly to a 100 MB store every 10 ms, one
-  client made 24,000 sets a second with 0.2.6 and 200 with 0.2.7. With 0.2.8 it makes over 100,000: a
-  `set`, `append` or `delete` looks at no file. The next request that reads takes in everything written
-  since the last one, so after many sets it takes longer, and the other requests wait for it. It holds
-  64 MB of that at a time; 0.2.7 held all of it.
-- **Gets and pops beside such a program wait less.** The compare that its writes cost them takes 20 ms for
-  100 MB (30 with 0.2.7), and on an Apple silicon Mac 10 (80): with 62 MB there and a row appended every
-  10 ms, one client got 128 gets a second, where 0.2.7 gave it 19.
-- **A compressed store on an SMB mount of a Linux client**, where a file's size can go back for a moment
-  while the file is read: the rows after that are read at the next look. 0.2.7 took them for read, and a
-  `pop` could then be given a row that another had taken. What else can happen on such a mount is in
-  [docs/limitations.md](docs/limitations.md).
-- **A directory whose name looks like a part's no longer stops a store.** With a directory `s.tsvz.d`
-  beside `s.tsvz` (`d` is a hexadecimal number) every write failed and a `read` exited 1. With a FIFO of
-  such a name a read hung, and a `set` wrote its row into it, said it was done, and the row was gone. Only a
-  file, or a link to one, is a part now, as [§17.2](https://tsvz.org/spec#s17.2) says since TSVZ 5.23. A
-  numbered part that is a link leading nowhere is still a part that cannot be read, as its rows may be on
-  a disk that is not mounted. So too at the store's own name: a directory `s.tsvz` beside `s.tsvz.1` no
-  longer makes every command fail, and a FIFO `s.tsvz` with no numbered part, into which a `set` wrote a
-  row that was then gone, is an error now (`not a regular file`) and is not opened, also where a program
-  reads from it (a loose `x.tsv` that is a link to `/dev/stdout`, say).
-
-## Upgrading to 0.2.7 from 0.2.6
-
-Stores and the handler protocol need nothing, nor does the library's documented API.
-
-**Slower than 0.2.6, on a big store that is not compressed: a served one that another program appends to
-directly, and one that workers take rows from without a server.** After another program's write the
-handler now compares all it has read of the store before it goes on, about 30 ms for 100 MB (on an Apple silicon Mac 52 ms for 62 MB); 0.2.6
-did not, and could answer with a row's old value for good. (Sets were slowed too, which this did not
-say: 0.2.8 ends that, and compares faster, above.) With a row appended directly to a 100 MB
-store every 10 ms, a client that pauses 2 ms after each answer got 20 to
-30 gets or pops a second (0.2.6: over 400), and an append could wait 80 ms (3 ms); with a row a second,
-nearly as many as before. Four `tsvz popitem` workers with 20 ms of work a row took 20 to 28 rows a
-second through that server beside a row every 50 ms (160 to 180). Without a server they took 4 to 6,
-nearly as before, as each command reads the whole store, but an append could wait 0.16 s behind them
-(7 ms), and a `pop`, `popitem` or new `setdefault` takes 20 to 75 ms longer. At 3 MB there is little
-difference. (Measured on 32 busy cores, the store on a memory disk.) **The way round:** let the programs
-that append, and the workers, go through `tsvz serve`, which compares nothing after its own writes. The
-`tsvz` command and `TSVZClient` go through it by themselves; a Rust `Writer`, a `TSVZed`,
-`appendTabularFile()`, `>>` and `--x-direct` do not.
-
-**Stop the programs that take rows with `pop` or `popitem`, or claim keys with `setdefault`; upgrade
-(TSVZ.py too, to 5.22); restart a running `tsvz serve`; then start them again.** An older one left
-running can take a row that another was given.
-
-- **`tsvz serve` no longer keeps a row's old value** after another program changed the row in place,
-  in a store that is not compressed, and appended to it between two requests, or set the file's time
-  back (`cp -p`, `rsync -t`): it went on with that value until it was started again. So did a program
-  that follows a store with `Store::refresh`. After another program's write both now compare all they
-  have read, and once more at the next look where that write was less than 10 ms old. The handler
-  compares nothing after its own writes; `Store::refresh` does after any, the program's own `Writer`'s
-  too, and `Store::open` takes about 20 ms longer for 100 MB.
-- **`pop`, `popitem` and `setdefault` are one step on the files too**, also beside a handler and beside
-  TSVZ.py's `tsvz`, `TSVZClient` and `tsvz serve` from 5.22 on: no two `pop`s or `popitem`s are given
-  the same row, and no two `setdefault`s both set a key. With 0.2.6, two workers on the files and two
-  through a handler were given 569 of 7,500 rows twice. Not covered: a `TSVZed`'s or `TSVZedLite`'s own
-  `pop`, `popitem` and `setdefault` (take rows with a `TSVZClient`), older versions, a file system
-  that does not pass locks on to other hosts, and an SMB mount of a Linux client (measured on RHEL 8's
-  4.18): there rows are given twice far less often than with 0.2.6, not never, an append can be lost, and
-  a `pop` beside other workers can fail with `Permission denied` more often than before; run it again. Through a
-  handler, every other request, a `set` too, waits while a pop is written, also while that pop waits for
-  another program's lock.
-- **A `pop` or `popitem` on the files deletes its row, then prints it**, as through a handler; 0.2.6
-  printed it first. A row that cannot be printed (a closed pipe, a full disk) goes back to the end of
-  the store; where it cannot (its key was written since, or that write fails too), it is printed on
-  standard error; the command exits 1. One whose command is killed, or cut by a Ctrl-C, between the two
-  is lost. A compressed store that another
-  program keeps appending to is read up to three times, the last time while appends wait (0.6 s for
-  100 MB of text). In a store that says `#_write_ack_# disk`, `pop`, `popitem` and `setdefault` are
-  synced on the files too.
-- **`Permission denied`, not `no such store`**, for a store in a directory that you may not enter, from
-  the command and from a handler whose store's directory was closed; the exit status is 1 as before. A
-  part 0 that cannot be looked at beside other parts (a link into such a directory) now makes a read
-  incomplete (exit 1); 0.2.6 left it out without a word.
-- In a loose file, `setdefault` prints the row it wrote also where another program has set or taken it
-  since. In one of one column, `delete`, `pop` and `popitem` are no longer refused beside a program that
-  keeps appending (`the file kept changing`): its appends, and TSVZ.py's reads of the file, wait while
-  it is read and rewritten.
-- **`tsvz serve` tries a part again that it could not read for a moment** (no free descriptor, a failed
-  read); it answered `could not read every part of the store` until that part changed. While it cannot,
-  each `get` or other read reads the store again.
-- A `.gz` store that `gzip` made of a large file, and that many appends came after, is read many times
-  faster: 100 MB of text and 2,000 appends in 0.4 s (15.7 s before).
-
-## Upgrading to 0.2.6 from 0.2.5
-
-Stores and the handler protocol need nothing, nor does the library's documented API, but for a
-`Client::stop` whose `timeout` ends during a `scrub`: it now fails with `HandlerLost`, and the
-handler stops all the same.
-
-Restart a running `tsvz serve` after upgrading, while no `scrub` or `clear` runs: until then
-`tsvz stop` does not wait for one (it exits 1 after 30 s). A script that needs a limit on the wait
-runs `timeout SECONDS tsvz stop STORE`; the handler still stops once the `scrub` is done. Give a
-service manager time before its SIGKILL (systemd's `TimeoutStopSec` is 90 s unless set): as before,
-one in the middle of a `scrub` or `clear` can leave the store half rewritten, and a read can then
-miss rows and still exit 0. A cut `scrub` leaves its whole new content beside the part, in
-`PART.scrub-....tsvz`.
-
-- **A `set`, `append` or `delete` whose handler is stopped or killed before it answers is made on
-  the files**, and synced, once that handler is gone; 0.2.5 exited 1. It can replace a value that
-  another program set in between. A `pop`, `popitem`, `setdefault`, `clear`, `scrub`, a `delete` of
-  a key that ends in whitespace, and `-` input with a marker line still exit 1, as does a write
-  whose handler is still there after 30 s: it may or may not have been applied.
-- **`tsvz stop` waits for a `scrub` or `clear` under way** in a handler of 0.2.6 or of TSVZ.py 5.21
-  (0.2.5 exited 1 after 30 s, and its handler cut off the `tsvz scrub` command after 5 s). Beside a
-  handler that hangs it waits until a Ctrl-C.
-- **`tsvz stop` exits 1 where the handler did not stop cleanly**: it was killed, or a Ctrl-C ended a
-  TSVZ.py handler's wait; 0.2.5 exited 0. It also prints what a TSVZ.py handler warns of, such as
-  writes that fail (and exits 0 then).
-- **`tsvz serve` can be started again at once after a kill or a crash of its host on network
-  mounts**, for the user who ran it: on NFSv4 it failed with "Bad file descriptor" until the pointer
-  file was deleted, on an SMB mount the first try said "already served".
-- A popped row that could not be printed, and whose key then reads another row, is no longer said to
-  have been put back; one that goes back on the files is synced before the command says so.
-- **Not coming, though 0.2.5 listed them as deferred**; both are known limitations now
-  ([docs/limitations.md](docs/limitations.md)):
-  - commands that reach `tsvz serve` on a cifs (SMB) mount from a Linux client before 7.0. They warn
-    and use the files, as before. A lock that made the handler reachable was built and taken out,
-    because the handler's own reads could then fail beside an append;
-  - an acknowledgement for `pop` and `popitem`: it turned some lost rows into rows given twice. A
-    kill at the wrong moment can still lose the row. Where one program takes the rows: `get` it, use
-    it, then `delete` it.
-
-## Upgrading to 0.2.5 from 0.2.4
-
-Nothing to do: stores, the library's documented API and what a stop does are as in 0.2.4.
-
-## Upgrading to 0.2.4 from 0.2.3
-
-Stores need nothing; the library's documented API does not change.
-
-- Loose files: one that `set`, `append`, `setdefault` or `delete` creates begins with an empty
-  line 1, as TSVZ.py's do (0.2.3 wrote the first row there, which a TSVZ.py program that reads a
-  header took for one). `scrub` keeps what TSVZ.py's strict library read, and its reads given a
-  header (but one that counts one column where the command line counts more), read: their rows
-  and the order of their keys (0.2.3 could change the strict read's rows under a `#_defaults_#`
-  line that holds a value, the order of its keys, and what a read given a header read); a key
-  that they read from other lines than the command line does keeps those lines, so a scrubbed
-  file can be a few lines longer than 0.2.3 left it.
-- Through a handler: a `pop` whose answer a stop cuts off (one too large for the socket's
-  buffer, which its client did not read) gets its row put back on the files before `tsvz stop`
-  returns and `serve` ends; on macOS that cut now happens (0.2.3's stop waited for good for a
-  client that did not read its answer); while writes fail, a request the handler cannot parse is
-  warned of it too; a `serve` that takes over from a handler that was killed removes the socket
-  directory it left.
-
-## Upgrading to 0.2.3 from 0.2.2
-
-Nothing changes in behaviour, stores or the library's API. 0.2.2 did not build for the musl targets
-(its release has no Linux binaries, and `cargo install tsvz` fails on Alpine); 0.2.3 builds for them.
-
-## Upgrading to 0.2.2 from 0.2.1
-
-Stores need nothing; the library's documented API does not change.
-
-- Loose files: an append to a compressed one that holds something begins with a newline, so its
-  last line is never joined (TSVZ.py's append joins it); `setdefault` of a missing key prints the
-  row `get` then reads (none, exit 3, where the line it wrote is a deletion); `clear` writes an
-  empty line 1 where line 1 was no comment, as TSVZ.py's does (TSVZ.py's also replaces a comment
-  line 1, which tsvz-rs keeps); `scrub` keeps the rows TSVZ.py's strict reader reads too (not always
-  their order), where no `#_defaults_#` line holds a value (0.2.4 keeps their order, and their rows under
-  such a line); `scrub` and `clear` take a file named `app.tsv.1` as one file. Reads that
-  want few rows (`get`, `len`, `keys`) take less CPU, and a row holds only its own cells.
-- Through a handler: `tsvz stop` of a handler killed after it answered, or that closed one connection
-  for want of a thread, ends at once (it waited 30 s); a stop that finds an acknowledged write lost answers 1
-  (`tsvz stop` waits for the handler to go, then exits 1), and `serve` ends with status 1; a
-  request that sets `#_write_ack_#` is answered once its own writes are synced; a `pop` whose
-  client went away before its answer gets its row put back, while the handler serves.
-
-## Upgrading to 0.2.1 from 0.2.0
-
-Stores need nothing; the library's documented API does not change.
-
-- A read of a multi-part strict store begins at its last snapshot part (§19.10.3) and does not
-  open the parts before it, as TSVZ.py's does: a part there that is damaged under
-  `#_on_corruption_# stop` no longer stops the read. `verify`, `scrub` and `clear` still read
-  every part.
-- Loose files are read as TSVZ.py reads them: a key or cell loses the whitespace at its end
-  (`a ` and `a` are one key), `<sep>` and `<LF>` in a cell are the delimiter and a newline,
-  `#_defaults_#` lines fill the empty cells after them, a line whose key is only whitespace is
-  no row, the last line is read even without its newline, and `get` of a missing key prints
-  nothing (it still exits 3). `set` writes a delimiter or newline in a cell as `<sep>` or `<LF>`
-  (0.2.0 refused it), refuses a line that would not read back as its cells (a key such as
-  `#tag`, a cell holding `</sep/>`), and ends an unterminated last line of a plain file with a newline
-  before it appends (0.2.0 cut that line). A key typed with a trailing
-  line break, or in a tab file a trailing tab, names only the row whose cell holds it: `$'b\t'` no
-  longer reaches row `b` in a tab file (0.2.0's `delete` removed `b` in a file of one column;
-  TSVZ.py's `get` reaches it). `set -` and `delete -` take the `#_defaults_#` line as `set` and
-  `delete` of it do (0.2.0 wrote nothing for either).
-- A `delete` in a compressed loose file, and a loose `scrub` or one-column `delete`, use far
-  less memory.
-- Through a handler: `tsvz stop` exits 0 when another stop or a signal stopped the handler first
-  (it exited 1, "does not answer" or "went away"), and exits 1 when the handler is still there
-  30 s after the request (it waited 10 s and exited 0 either way). A stopping handler no longer
-  cuts off a `pop` or `popitem` that waits for its write, even past the stop's 5 s; until it has
-  written its queued writes, a command that reaches it finds it gone (a write exits 1, a read uses
-  the files) instead of working on the files beside it. A routed `pop` whose row cannot be
-  printed is put back on the files when the handler cannot put it back, once the handler has
-  stopped (a handler that still serves the store leaves the files alone: the row is printed on
-  standard error). While a `#_write_ack_#`
-  the handler queued is not yet written, every write through it is answered once written and
-  synced. A read that falls back from a lost handler no longer warns that it "may or may not have
-  been applied", and a command that meets a handler just as it stops no longer warns of a hard
-  link.
-- A `scrub` or `clear` whose part another scrub renames away while it waits for the part's lock
-  reads the store again, instead of rewriting the renamed file.
-
-## Upgrading to 0.2.0 from 0.1.4
-
-The library changes, so a `0.1` requirement does not take 0.2.0: `tsvz::lock::Handle` is gone
-(open a store's files with `std::fs::File`), and `tsvz::maint::snapshot` is no longer public
-(`scrub` writes snapshots). Of the `#[doc(hidden)]` internals, `lock::lock` takes the file alone
-and `Writer::append_runs_at` is now `append_at`.
-
-- On macOS appends take `flock`, as TSVZ.py 5.3 and later do, instead of a classic POSIX lock;
-  the two exclude each other on a Mac's local file system, so 0.1.4 and 0.2.0 can write one
-  store there while you upgrade (across a network mount this was not tried).
-- A routed command that reaches a handler as it stops no longer gets `the handler is stopping`.
-  A request the handler had received before the stop is served and answered, for up to 5 s (on
-  Linux this includes one it had not yet read; macOS drops that one). For any other the handler
-  closes the connection: `read`, `get`, `has`, `len` and `keys` run on the files and succeed
-  (before, they exited 1), and any other routed command exits 1 saying the request may or may
-  not have been applied. A command that comes once the handler has closed its socket works on
-  the files, with a warning, as before.
-- A compressed batch that sets `#_member_size_#` is written at the member size in force where
-  it started. A handler applies the new size from its next batch, and so do `pop`, `popitem`
-  and `setdefault` on the files; `set`, `append` and `delete` on the files write at 1 MiB, as
-  before (TSVZ.py writes a `delete` of a key it strips at the size in force; only the members'
-  layout differs). Reads are unchanged.
-- A scrub tried again because a writer appended meanwhile keeps every `.damaged-` copy it made.
-
-## Upgrading to 0.1.4 from 0.1.3
-
-In strict stores (`.tsvz .csvz .nsvz .psvz`) a read replays every part, as before; a multi-part
-`scrub` writes snapshot parts that carry a `#_snapshot_#` line (the first, or the second after a
-header comment; it also makes one marked copy of a part a 0.1.3 scrub wrote), and a writer now
-refuses `#_snapshot_#` (§19.10.2; 0.1.3 accepted it and wrote it as a record). Upgrade every host
-that scrubs the same multi-part store: a 0.1.3 scrub after a 0.1.4 one writes a new snapshot
-part each time, or compacts in place when no ordinal is free (0.1.3 does not expect the marker
-line), and the next 0.1.4 scrub marks it: with a marked copy while an ordinal is free, otherwise in
-place, with the §19.8 warning.
-
-In loose files:
-
-- A key alone is a row when the file's first keyed line has one column; `delete`, `pop` and
-  `popitem` there rewrite the file without the key's lines. With more columns they append a key
-  alone for each key asked, as before, and also without the whitespace at its end when it has
-  some (TSVZ.py strips it when it reads a key; tsvz-rs does not).
-- A row whose cells are all blank is a deletion, as in TSVZ.py, but in a file of one column,
-  where it is a row: in any other file `tsvz set f.tsv k ''` deletes `k`, and a file holding
-  `k<TAB>` reads without `k`.
-- Line 1's byte-order mark is part of its key, as TSVZ.py reads it (`keys` lists it, where 0.1.3
-  dropped it); the NULs at the start of a line are dropped; a key that only begins with
-  `#_defaults_#` is a key.
-- `scrub` keeps each line it keeps as the file has it, `#_defaults_#` lines included, and an
-  unterminated last line (0.1.3's `scrub` dropped it); `clear` keeps the `#_defaults_#` lines in
-  force, so that rows written later read to TSVZ.py with the defaults they had (a file of one
-  column keeps none: rows written there later read without them).
-
-The library's documented API does not change (of the `#[doc(hidden)]` internals, `codec::member`
-and `codec::Member` are gone, and `frame::Line` has one field more, `bom`).
+Upgrading from 0.2.12 or older: [docs/upgrading.md](docs/upgrading.md) has the notes of each version up to 0.2.13.
 
 ## License
 

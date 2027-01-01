@@ -1,21 +1,122 @@
 //! The writing operations: set, append, delete (with bulk input), pop, popitem, setdefault
 //! (§20.2, §20.3), through `ops`.
 
+use std::fs::File;
 use std::io::{BufWriter, Read};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::cli::output::Printer;
 use crate::cli::{Ctx, NoSigpipe};
 use crate::escape::is_marker_key;
-use crate::maint;
 use crate::ops::{self, Out, Plan};
+use crate::store::first_count;
 use crate::write::{Record, Writer, encode_record};
-use crate::{Error, Scope, Store};
+use crate::{Error, Scope, Store, Warning, codec, inplace, lock, maint, parts};
 
 fn writer(ctx: &Ctx) -> Result<Writer, Error> {
     Ok(Writer::open(&ctx.store)?
         .warnings(Some(ctx.warn.clone()))
         .delimiter(ctx.args.delimiter))
+}
+
+/// How long [`ready`] waits before it looks again. (A `popitem` that rewrites a `.zst` list looks like a block that comes: with 10 ms between the looks two `append`s in a loop
+/// beside one `popitem` wrote 212 jobs a second, with 1 ms 600; 0.2.16 691.)
+const LOOKS: Duration = Duration::from_millis(1);
+
+/// Before anything of a command that appends, or rewrites the store, is opened, locked or asked of a handler: read what a `set`, `append` or `delete` is given, and wait for a block that
+/// another program is just writing to the end of a compressed store (`gzip -c rows >> store`, in pieces), which an append or a rewrite between two of them would break, and all
+/// its rows with it. A Ctrl-C or a kill meanwhile leaves everything as it was, and a file that is put in this one's place is the one written to. (A handler never
+/// waits: it holds rows that it has taken, and others wait for it.)
+///
+/// The last member has to be whole, or the file at rest: a killed program left that. At rest is one that nothing has come to for [`inplace::LONGEST`], or, by its time,
+/// for twice that, as this can be a second old as it is set. Beside programs that keep writing whole blocks this goes at the third look that finds one, whatever has come since.
+/// Nothing is waited for where a server keeps the store. Not waited for where lines are taken out of a file of one column: such a block stays where it is
+/// ([`maint::take_out`]).
+pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
+    let (reads, takes) = match ctx.args.op.as_str() {
+        "set" | "append" => (true, false),
+        "delete" => (true, true),
+        "pop" | "popitem" => (false, true),
+        "setdefault" | "scrub" | "clear" => (false, false),
+        _ => return Ok(()),
+    };
+    if reads {
+        ctx.records = Some(given(ctx)?);
+    }
+    // Not where a server keeps the store ([`parts::served_off_own_disk`]: NFS, SMB, Lustre): there a command does not wait, as in 0.2.16, and nothing of the store is opened or listed
+    // before it is written to, as a look would do over the network, ahead of the lock.
+    if parts::unnumbered(&ctx.store).is_ok_and(|part| part.codec.is_some() || !part.path.is_file())
+        && File::open(parts::dir_of(&ctx.store)).is_ok_and(|dir| parts::served_off_own_disk(&dir))
+    {
+        return Ok(());
+    }
+    let rewrites = ctx.args.op == "scrub"; // (it writes the store's own file or an older part, never the newest of several)
+    let begun = Instant::now();
+    let (mut size, mut since, mut told) = (None, begun, false);
+    let mut behind = 0; // the looks in a row that found a whole member with something come behind it
+    loop {
+        // (what cannot be looked at here fails as it is written to, which says so. A compressed store's folder is listed for an append, whose newest part can be a
+        // numbered one beside the store's own file, as it is for a store without that file: a plain one is not listed, which in a folder of 20,000 files would about
+        // double a `set`)
+        let named = parts::unnumbered(&ctx.store).ok();
+        let last = named
+            .filter(|part| (rewrites || part.codec.is_none()) && part.path.is_file())
+            .or_else(|| parts::list(&ctx.store).ok()?.pop());
+        let Some((path, codec)) = last.and_then(|part| Some((part.path, part.codec?))) else {
+            return Ok(());
+        };
+        // (`lzma -c >>` writes the older format, in which nothing tells, from the end, where a member begins: beside such a program no look finds a whole one)
+        if path
+            .extension()
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case("lzma"))
+        {
+            return Ok(());
+        }
+        let file = File::open(&path).and_then(|file| Ok((file.metadata()?, file)));
+        let Ok((now, file)) = file else {
+            return Ok(());
+        };
+        let age = now.modified().ok().and_then(|at| at.elapsed().ok());
+        let mut rests = age.is_some_and(|age| age >= 2 * inplace::LONGEST);
+        let mut again = false;
+        if !rests && size != Some(now.len()) {
+            size = Some(now.len());
+            let cells = || first_count(&file, now.len(), Some(codec), ctx.format.delimiter, false);
+            rests = takes && !ctx.format.strict && matches!(cells(), Ok(None | Some(1))) || {
+                let end = codec::ends_within_line(codec, &file, now.len());
+                crate::write::meanwhile("decoded");
+                // (a whole member counts if nothing has come since: another block can have begun while a large one was looked at. Not for ever: where others write whole blocks faster
+                // than a look takes, as on a slow mount, no look has nothing behind it, and this waited for as long as they wrote. So it counts all the same at the third such look in
+                // a row: a program that writes a block in pieces is seldom found whole three times running)
+                let whole = !matches!(end, Ok(None));
+                let same = file.metadata().is_ok_and(|after| after.len() == now.len());
+                behind = if whole && !same { behind + 1 } else { 0 };
+                again = behind > 0;
+                whole && (same || behind == 3)
+            };
+            since = Instant::now(); // (from here on: the look at a large member takes longer than the second)
+        }
+        if rests || since.elapsed() >= inplace::LONGEST {
+            return Ok(());
+        }
+        if !told && begun.elapsed() >= lock::LONG_WAIT {
+            told = true;
+            NoSigpipe::for_good(); // (else this would end the write that waits, where standard error's reader has gone)
+            let seconds = lock::LONG_WAIT.as_secs();
+            (ctx.warn)(&Warning {
+                part: path,
+                offset: None,
+                message: format!(
+                    "waiting for the end of a compressed block for {seconds} s now, and still waiting: a program that takes no lock is writing it"
+                ),
+            });
+        }
+        if !again {
+            crate::write::meanwhile("waits");
+            std::thread::sleep(LOOKS); // (else it is looked at anew at once: beside many who write whole blocks each look would take that long)
+        }
+    }
 }
 
 /// `set` and `append` (§20.2): one record, or the records on standard input for `-`.
@@ -41,6 +142,7 @@ pub(crate) fn append(ctx: &Ctx, records: &[Record], sync: bool) -> Result<i32, E
 /// A key that a reader would strip names a key of the store (§20.2.7), so the store is read
 /// first; when it cannot be read whole, nothing is written and the exit status is 1.
 pub(crate) fn delete(ctx: &mut Ctx) -> Result<i32, Error> {
+    NoSigpipe::for_good(); // (as `pop`: a warning can come once a key is out of the file, and must not end this process then)
     let mut records = given(ctx)?;
     if !ctx.format.strict {
         // The names a reader names ([`crate::loose::name`]), less the keys no row can have (its doc
@@ -87,8 +189,7 @@ pub(crate) fn delete(ctx: &mut Ctx) -> Result<i32, Error> {
 }
 
 /// The records a `set`, `append` or `delete` is given (§20.2): its arguments, or for `-` standard
-/// input, read as records in the store's variant (§20.3.1), once: a routed command has read it before it asked for the
-/// handler.
+/// input, read as records in the store's variant (§20.3.1), once: [`ready`] has read it.
 pub(crate) fn given(ctx: &mut Ctx) -> Result<Vec<Record>, Error> {
     if let Some(records) = ctx.records.take() {
         return Ok(records);
@@ -259,6 +360,7 @@ pub(crate) fn put_back(ctx: &Ctx, fields: &[String]) -> Result<String, String> {
 /// `pop` (§20.2): delete KEY's row, then print it; 3 when it is missing.
 pub(crate) fn pop(ctx: &mut Ctx) -> Result<i32, Error> {
     NoSigpipe::for_good();
+    let _quiet = lock::Quiet::new(); // (what it warns of comes behind the row, which is out of the file by then: where nobody reads that it can stand still)
     let requested = ctx.args.args[0].clone();
     let scope = Scope::Keys(vec![requested.clone()]);
     // (the store is let go of once the row is printed: until then a kill loses it)
@@ -269,6 +371,7 @@ pub(crate) fn pop(ctx: &mut Ctx) -> Result<i32, Error> {
 /// `popitem [first|last]` (§20.2).
 pub(crate) fn popitem(ctx: &mut Ctx) -> Result<i32, Error> {
     NoSigpipe::for_good();
+    let _quiet = lock::Quiet::new(); // (as in [`pop`])
     let first = ctx.args.args.first().map(String::as_str) == Some("first");
     let (done, _store) = settle(ctx, Scope::All, false, &|store| ops::popitem(store, first))?;
     answer(ctx, done)
@@ -329,4 +432,234 @@ fn set_missing(ctx: &Ctx, key: &str, values: &[String], sync: bool) -> Result<Pl
         },
         None => Plan::Exit(3),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::args::{self, Parsed};
+    use crate::name::Codec;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// A command line as `tsvz` reads it, for a test of its parts.
+    /// (A `Ctx` holds standard output, which another test's can have for seconds: a file that a wait is to find fresh is written once this is made.)
+    fn command(argv: &[&str]) -> Ctx {
+        let argv: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
+        let Ok(Parsed::Run(args)) = args::parse(&argv) else {
+            panic!("{argv:?}")
+        };
+        Ctx::new(args).unwrap()
+    }
+
+    #[test]
+    fn the_wait_lists_the_folder_only_for_a_compressed_store() {
+        // It takes a third longer in a folder of many files, for each command.
+        let dir = tempfile::tempdir().unwrap();
+        let block = codec::encode_member(Codec::Gzip, b"a\t1\n").unwrap();
+        for (store, part, listed) in [
+            ("s.tsvz", "s.tsvz", 0),
+            ("t.tsvz.gz", "t.tsvz.1.gz", 1),
+            ("u.tsvz.gz", "u.tsvz.gz", 1),
+        ] {
+            std::fs::write(dir.path().join(part), &block).unwrap();
+            let store = dir.path().join(store);
+            let mut ctx = command(&["set", store.to_str().unwrap(), "b", "2"]);
+            let before = parts::listings();
+            ready(&mut ctx).unwrap();
+            assert_eq!(parts::listings() - before, listed, "{part}");
+        }
+    }
+
+    #[test]
+    fn an_append_waits_for_a_block_in_a_numbered_part_and_a_scrub_for_one_in_the_own_file() {
+        // The own file was looked at for an append too, which went into the middle of the block in the newest part.
+        let block = codec::encode_member(Codec::Gzip, b"a\t1\n").unwrap();
+        let half = &block[..block.len() / 2];
+        for (op, own, part) in [
+            (&["set", "b", "2"][..], &block[..], half),
+            (&["scrub"], half, &block[..]),
+            (&["clear"], &block[..], half),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz.gz");
+            let mut argv = vec![op[0], p.to_str().unwrap()];
+            argv.extend(&op[1..]);
+            let mut ctx = command(&argv);
+            std::fs::write(&p, own).unwrap();
+            std::fs::write(dir.path().join("s.tsvz.1.gz"), part).unwrap();
+            let begun = Instant::now();
+            ready(&mut ctx).unwrap();
+            assert!(begun.elapsed() >= inplace::LONGEST, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn an_append_waits_for_a_block_however_long_the_look_at_it_takes() {
+        // A look at a large block takes seconds, in which its program goes on: that is no pause of it. And a block that begins during such a look is one to wait for too.
+        let block = |rows: &str| codec::encode_member(Codec::Gzip, rows.as_bytes()).unwrap();
+        let (whole, next) = (block("a\t1\n"), block(&"k\tv\n".repeat(9)));
+        let pieces = |from: &[u8]| -> Vec<Vec<u8>> {
+            from.chunks(from.len().div_ceil(3))
+                .map(<[u8]>::to_vec)
+                .collect()
+        };
+        // (what is there at the first look; what comes during each look from then on; how long the first one takes)
+        for (n, (there, mut comes, slow)) in [
+            (
+                [&whole[..], &pieces(&next)[0]].concat(),
+                pieces(&next)[1..].to_vec(),
+                std::time::Duration::from_millis(1100),
+            ),
+            (whole.clone(), pieces(&next), std::time::Duration::ZERO),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz.gz");
+            let mut ctx = command(&["set", p.to_str().unwrap(), "b", "2"]);
+            std::fs::write(&p, &there).unwrap();
+            let (file, mut slow) = (p.clone(), slow);
+            crate::write::another_program(move |at| {
+                if at == "decoded" && !comes.is_empty() {
+                    std::thread::sleep(std::mem::take(&mut slow));
+                    let mut file = File::options().append(true).open(&file).unwrap();
+                    std::io::Write::write_all(&mut file, &comes.remove(0)).unwrap();
+                }
+            });
+            ready(&mut ctx).unwrap();
+            crate::write::another_program(|_| ());
+            assert_eq!(
+                std::fs::read(&p).unwrap(),
+                [&whole[..], &next].concat(),
+                "{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_append_beside_many_that_write_whole_blocks_goes_at_the_third_look() {
+        // It waited for a look with nothing behind it, which never came where others wrote faster than a look took: one `set` stood for as long as they did. (And no look
+        // costs a wait: eight commands at once took twice as long.)
+        let block = codec::encode_member(Codec::Gzip, b"a\t1\n").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz.gz");
+        let mut ctx = command(&["set", p.to_str().unwrap(), "b", "2"]);
+        std::fs::write(&p, &block).unwrap();
+        let (file, looks) = (p.clone(), Rc::new(Cell::new(0)));
+        let seen = looks.clone();
+        crate::write::another_program(move |at| {
+            assert_eq!(at, "decoded", "no wait between these looks");
+            seen.set(seen.get() + 1);
+            assert!(seen.get() <= 3, "a fourth look");
+            let mut file = File::options().append(true).open(&file).unwrap();
+            std::io::Write::write_all(&mut file, &block).unwrap();
+        });
+        ready(&mut ctx).unwrap();
+        crate::write::another_program(|_| ());
+        assert_eq!(looks.get(), 3);
+    }
+
+    #[test]
+    fn a_look_that_finds_no_whole_block_starts_the_count_of_looks_anew() {
+        // Only looks in a row count: a program that writes a block in pieces is to be waited for also where it wrote whole ones before.
+        let block = codec::encode_member(Codec::Gzip, b"a\t1\n").unwrap();
+        let (half, rest) = block.split_at(block.len() / 2);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz.gz");
+        let mut ctx = command(&["set", p.to_str().unwrap(), "b", "2"]);
+        std::fs::write(&p, &block).unwrap();
+        let (file, looks) = (p.clone(), Rc::new(Cell::new(0)));
+        let (seen, block, half, rest) =
+            (looks.clone(), block.clone(), half.to_vec(), rest.to_vec());
+        crate::write::another_program(move |at| {
+            // Two looks with a whole block behind them, the second the half of one; the third finds that half, and its rest comes at the wait.
+            let comes = match at {
+                "waits" => &rest,
+                _ => {
+                    seen.set(seen.get() + 1);
+                    assert!(seen.get() <= 6, "a seventh look");
+                    match seen.get() {
+                        2 => &half,
+                        3 => return,
+                        _ => &block,
+                    }
+                }
+            };
+            let mut file = File::options().append(true).open(&file).unwrap();
+            std::io::Write::write_all(&mut file, comes).unwrap();
+        });
+        ready(&mut ctx).unwrap();
+        crate::write::another_program(|_| ());
+        assert_eq!(looks.get(), 6);
+    }
+
+    #[test]
+    fn nothing_of_a_store_is_looked_at_before_it_is_written_to_where_a_server_keeps_it() {
+        // (see `ready`. In the third case the store has no file of its own name: its one part was waited for all the same)
+        let block = codec::encode_member(Codec::Gzip, b"a\t1\n").unwrap();
+        for (op, store, part) in [
+            (&["set", "b", "2"][..], "s.tsvz.gz", "s.tsvz.gz"),
+            (&["scrub"], "s.tsvz.gz", "s.tsvz.gz"),
+            (&["set", "b", "2"], "s.tsvz", "s.tsvz.7.gz"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(store);
+            let mut argv = vec![op[0], p.to_str().unwrap()];
+            argv.extend(&op[1..]);
+            let mut ctx = command(&argv);
+            std::fs::write(dir.path().join(part), &block[..block.len() / 2]).unwrap(); // (a look would wait a second for its rest)
+            let listed = parts::listings();
+            parts::ON_NFS.with(|on| on.set(true));
+            crate::write::another_program(|at| panic!("{at}"));
+            ready(&mut ctx).unwrap();
+            crate::write::another_program(|_| ());
+            parts::ON_NFS.with(|on| on.set(false));
+            assert_eq!(parts::listings(), listed, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_waited_for_in_an_lzma_store() {
+        // (a `set` beside an `lzma -c >>` each 100 ms never ended; 0.2.16's took milliseconds)
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["s.tsvz.lzma", "t.tsv.LZMA"] {
+            let p = dir.path().join(name);
+            let mut ctx = command(&["set", p.to_str().unwrap(), "b", "2"]);
+            std::fs::write(&p, b"]\0\0\x80\0").unwrap(); // (how the older format begins)
+            crate::write::another_program(|at| panic!("{at}"));
+            ready(&mut ctx).unwrap();
+            crate::write::another_program(|_| ());
+        }
+    }
+
+    #[test]
+    fn a_scrub_and_a_clear_wait_for_a_block_that_is_being_written() {
+        // One between two pieces of a block lost the rest of the block's rows.
+        let block = |rows: &str| codec::encode_member(Codec::Gzip, rows.as_bytes()).unwrap();
+        let (whole, next) = (block("a\t1\n"), block(&"k\tv\n".repeat(9)));
+        for op in ["scrub", "clear"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz.gz");
+            let mut ctx = command(&[op, p.to_str().unwrap()]);
+            std::fs::write(&p, [&whole[..], &next[..9]].concat()).unwrap();
+            let (file, mut rest) = (p.clone(), Some(next[9..].to_vec()));
+            crate::write::another_program(move |at| {
+                if at == "decoded" {
+                    if let Some(rest) = rest.take() {
+                        let mut file = File::options().append(true).open(&file).unwrap();
+                        std::io::Write::write_all(&mut file, &rest).unwrap();
+                    }
+                }
+            });
+            ready(&mut ctx).unwrap();
+            crate::write::another_program(|_| ());
+            assert_eq!(
+                std::fs::read(&p).unwrap(),
+                [&whole[..], &next].concat(),
+                "{op}"
+            );
+        }
+    }
 }

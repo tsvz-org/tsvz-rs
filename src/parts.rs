@@ -517,11 +517,32 @@ fn kept(fs: &libc::statfs) -> bool {
 #[cfg(target_os = "linux")]
 pub(crate) fn on_own_disk(file: &std::fs::File) -> bool {
     use std::os::fd::AsRawFd;
+    #[cfg(test)]
+    if ON_NFS.with(|on| on.get()) {
+        return false;
+    }
     // SAFETY: an all-zero statfs is valid, and fstatfs only writes to it.
     unsafe {
         let mut fs: libc::statfs = std::mem::zeroed();
         libc::fstatfs(file.as_raw_fd(), &mut fs) == 0 && kept(&fs)
     }
+}
+
+/// Whether `file` is on an NFS mount, told by one call (on such a mount it asks the server): for who takes a lock, each time.
+pub(crate) fn by_nfs(_file: &std::fs::File) -> bool {
+    #[cfg(test)]
+    if ON_NFS.with(|on| on.get()) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: an all-zero statfs is valid, and fstatfs only writes to it.
+    unsafe {
+        use std::os::fd::AsRawFd;
+        let mut fs: libc::statfs = std::mem::zeroed();
+        libc::fstatfs(_file.as_raw_fd(), &mut fs) == 0 && fs.f_type as u32 == 0x6969
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 #[cfg(target_vendor = "apple")]
@@ -584,6 +605,17 @@ pub(crate) fn served(file: &std::fs::File) -> bool {
         Some("fuse.mergerfs") => branch(file).is_some_and(|kept| served(&kept)),
         kind => kind.is_some_and(|kind| SERVED.contains(&kind)),
     }
+}
+
+/// [`served`], for what asks at every command: a disk of the host's own is told by one call. (The mount's type takes two files of /proc, which made a `set` in
+/// a loop on a local disk about a third slower.)
+#[cfg(feature = "cli")]
+pub(crate) fn served_off_own_disk(file: &std::fs::File) -> bool {
+    #[cfg(target_os = "linux")]
+    if on_own_disk(file) {
+        return false;
+    }
+    served(file)
 }
 
 /// Whether a rewrite asks for room for what goes over the old content of `file` too, beside the copy's: on btrfs and ZFS, and in an overlay on

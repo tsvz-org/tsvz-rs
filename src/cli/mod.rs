@@ -173,7 +173,8 @@ impl Ctx {
         let quiet = args.quiet;
         let warn: WarnFn = Arc::new(move |w: &Warning| {
             if !quiet {
-                diag!("tsvz: {}: {}", w.part.display(), w.message);
+                let said = format!("tsvz: {}: {}", w.part.display(), w.message);
+                lock::say(move || diag!("{said}"));
             }
         });
         if let Some(d) = args.delimiter {
@@ -243,10 +244,11 @@ impl Ctx {
     }
 
     fn run(&mut self) -> i32 {
-        let routed = route::route(self);
-        let result = match routed {
-            Some(result) => result,
-            None => self.on_files(),
+        // (first, what it is given: a slow producer would hold a handler's connection all along, and what a handler that stops meanwhile was never sent would
+        // fail with it)
+        let result = match write::ready(self) {
+            Ok(()) => route::route(self).unwrap_or_else(|| self.on_files()),
+            Err(e) => Err(e),
         };
         self.finish(result)
     }

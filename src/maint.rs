@@ -319,6 +319,8 @@ struct How<'a> {
     /// The parts whose rows the new content holds, where there are several: the part is made no more open than any of
     /// them ([`narrow`]). It is as open as before again only where it surely holds none of those rows.
     rows_of: &'a [parts::Part],
+    /// What these were as they were read.
+    read: &'a [Stamp],
     /// Set where the old content has gone, or could not be put back after an error ([`inplace::over`]): a row that the new one does
     /// not hold can be out of the part, also where the rewrite fails.
     touched: Option<&'a mut bool>,
@@ -378,7 +380,9 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
     }
     // From here on a Ctrl-C waits until the part is whole again, no longer than its content, with the mode of the rows in it.
     uninterrupted(|before| {
-        let narrowed = narrow(file, path, how.rows_of)?;
+        let Some(narrowed) = narrow(file, path, how.rows_of, how.read)? else {
+            return Ok(None);
+        };
         if old == new.bytes {
             return Ok(Some(false));
         }
@@ -386,8 +390,7 @@ fn rewrite(path: &Path, mut new: New, took: &Took, how: How<'_>) -> Result<Optio
         let touched = how.touched.unwrap_or(&mut own);
         let written = (|| {
             if let Some(kept) = how.damaged {
-                let part = file.metadata().map_err(io)?;
-                *kept = Some(copy_damaged(path, &part, &old)?);
+                *kept = Some(copy_damaged(path, file, &old)?);
             }
             let alone = how.rows_of.is_empty();
             inplace::over(file, path, old, new, alone, beside, touched).map_err(io)
@@ -426,6 +429,7 @@ fn ending(before: &libc::sigset_t) -> bool {
 /// is rewritten is as long as its content by then, its rows in their order. (A handler has them blocked all the time.) A
 /// thread that is started in it never takes one.
 pub(crate) fn uninterrupted<T>(act: impl FnOnce(&libc::sigset_t) -> T) -> T {
+    let _quiet = lock::Quiet::new(); // (what stands still as it is said has to end by a Ctrl-C)
     // SAFETY: the sets are initialized by sigemptyset and pthread_sigmask before use, and the mask is this
     // thread's own.
     let before = unsafe {
@@ -463,12 +467,35 @@ fn local_timestamp() -> String {
     )
 }
 
-/// Give a new file, which its owner alone may open yet, the owner and group of the part `part` describes, or its group
-/// alone, where that is allowed.
-pub(crate) fn match_owner(copy: &File, part: &std::fs::Metadata) {
+/// Give a new file, which its owner alone may open yet, the owner and group of `part`, or its group alone, where that is allowed. (Its group alone too where
+/// that owner has no number here: [`acts_for_owner`].)
+pub(crate) fn match_owner(copy: &File, part: &File) {
     use std::os::unix::fs::{MetadataExt, fchown};
-    let gid = Some(part.gid());
-    let _ = fchown(copy, Some(part.uid()), gid).or_else(|_| fchown(copy, None, gid));
+    let Ok(like) = part.metadata() else { return };
+    let gid = Some(like.gid());
+    if !(acts_for_owner(part) && fchown(copy, Some(like.uid()), gid).is_ok()) {
+        let _ = fchown(copy, None, gid);
+    }
+}
+
+/// Whether this process may act for the owner of `file`, as he himself and root may; not root of a user namespace in which that one has no number: the system
+/// lets it read a file without setting its time (O_NOATIME) just then.
+#[cfg(target_os = "linux")]
+fn acts_for_owner(file: &File) -> bool {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    // SAFETY: the calls read and set the flags of the open file that `file` keeps.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NOATIME) == 0
+            && libc::fcntl(fd, libc::F_SETFL, flags) == 0
+    }
+}
+
+/// There are no such namespaces elsewhere.
+#[cfg(not(target_os = "linux"))]
+fn acts_for_owner(_file: &File) -> bool {
+    true
 }
 
 /// Copy a damaged part's bytes to `<part>.damaged-<local time>` (`.1`, `.2`, … when taken) and
@@ -493,7 +520,7 @@ fn backup(
     let Some(now) = held_now(path, file, took, false)? else {
         return Ok(None);
     };
-    let target = copy_damaged(path, &file.metadata().map_err(io)?, &now.bytes)?;
+    let target = copy_damaged(path, file, &now.bytes)?;
     // Told once a lock taken here is let go: a callback that opens the part would release a classic one
     // (docs/limitations.md), which a held one never is.
     drop(own);
@@ -501,10 +528,10 @@ fn backup(
     Ok(Some(target))
 }
 
-/// Write `bytes`, of the damaged part at `path` (`part`, its metadata), to a new
+/// Write `bytes`, of the damaged part at `path` (`part`, as it is open), to a new
 /// `<part>.damaged-<local time>` (`.1`, `.2`, … when taken), synced; its path. The caller holds the
 /// part's lock.
-fn copy_damaged(path: &Path, part: &std::fs::Metadata, bytes: &[u8]) -> Result<PathBuf, Error> {
+fn copy_damaged(path: &Path, part: &File, bytes: &[u8]) -> Result<PathBuf, Error> {
     // Its owner's alone, as TSVZ.py's: the store's owner, where this user is it or may give the copy away.
     let first = PathBuf::from(format!("{}.damaged-{}", path.display(), local_timestamp()));
     let mut target = first.clone();
@@ -1013,6 +1040,7 @@ fn attempt(
         keep: true,
         yields: true,
         rows_of: if multi { prefix } else { &[] },
+        read: &before,
         ..How::default()
     };
     // (missing before a byte was written)
@@ -1122,7 +1150,8 @@ fn snapshot_part(
     let tmp = snapshot_temp(store, &target, suffix.as_deref());
     let metas = read!(metas(prefix), Snapshotted::Again);
     // Its owner is judged while it is empty, and who else may read it: one who could not read every part gets no row.
-    let (file, own) = new_snapshot(&tmp, &metas[metas.len() - 1])?;
+    let like = File::open(&last.path).map_err(|e| Error::io(&last.path, e));
+    let (file, own) = new_snapshot(&tmp, &read!(like, Snapshotted::Again))?;
     #[cfg(test)]
     owners_checked(&tmp);
     let filled = (|| {
@@ -1136,6 +1165,9 @@ fn snapshot_part(
         if let Some((part, uid)) = unreadable_to(own.uid(), prefix, &metas) {
             let why = kept_from(own.uid(), &part, uid);
             return Ok(Some(Snapshotted::Refused(why)));
+        }
+        if !unchanged(prefix, before) {
+            return Ok(Some(Snapshotted::Again(None))); // (by name another file can be there by now than the one that was read)
         }
         fill_snapshot(file, &tmp, &bytes, &opening).map(|()| None)
     })();
@@ -1288,18 +1320,21 @@ fn opening(
 }
 
 /// Whether nothing says who may read the file with `meta`: it lets its group do something else than all others, and its owner or its group may be one
-/// without a number in the user namespace of this process. Each of those reads as one and the same number.
+/// without a number here ([`numberless`]).
 fn nameless(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
+    (meta.mode() >> 3 ^ meta.mode()) & 0o7 != 0
+        && (numberless(meta.uid(), "u") || numberless(meta.gid(), "g"))
+}
+
+/// Whether the owner (`kind` `u`) or the group (`g`) of a file that reads as `id` may be one without a number in the user namespace of this process: each of
+/// those reads as one and the same number, 65534 unless somebody has set another. (So it is taken to be where /proc/sys is not shown, as to a service with
+/// `ProcSubset=pid`.)
+pub(crate) fn numberless(id: u32, kind: &str) -> bool {
     let read = |path: String, or: &str| std::fs::read_to_string(path).unwrap_or(or.into());
-    let stands_for_all = |id: u32, kind: &str| {
-        // (65534 unless somebody has set another: so it is taken to be where /proc/sys is not shown, as to a service with `ProcSubset=pid`)
-        read(format!("/proc/sys/kernel/overflow{kind}id"), "65534").trim() == id.to_string()
-            && !all_numbered(&read(format!("/proc/self/{kind}id_map"), ""))
-    };
     cfg!(target_os = "linux")
-        && (meta.mode() >> 3 ^ meta.mode()) & 0o7 != 0
-        && (stands_for_all(meta.uid(), "u") || stands_for_all(meta.gid(), "g"))
+        && read(format!("/proc/sys/kernel/overflow{kind}id"), "65534").trim() == id.to_string()
+        && !all_numbered(&read(format!("/proc/self/{kind}id_map"), ""))
 }
 
 /// Whether every user (or group) has a number in the user namespace that `map` describes (`/proc/self/uid_map`: each line ends with how many numbers it
@@ -1380,9 +1415,9 @@ fn set_access_list(_file: &File, _list: Option<&[u8]>) -> io::Result<()> {
     Ok(())
 }
 
-/// Make the new, empty file `path` (0600), owned like the part with `like` when this process
+/// Make the new, empty file `path` (0600), owned like the part `like` when this process
 /// may give it away: the file and its metadata. A file it made is removed if it fails after.
-fn new_snapshot(path: &Path, like: &std::fs::Metadata) -> Result<(File, std::fs::Metadata), Error> {
+fn new_snapshot(path: &Path, like: &File) -> Result<(File, std::fs::Metadata), Error> {
     let io = |e: io::Error| Error::io(path, e);
     let file = OpenOptions::new()
         .write(true)
@@ -1669,18 +1704,28 @@ fn owners_checked(tmp: &Path) {
 }
 
 /// Make `file`, a part, no more open than any of `rows_of`, whose rows it is about to hold and one of which it is
-/// ([`opening`]), except that its owner keeps reading and writing it. Its mode before, where that changed.
-fn narrow(file: &File, path: &Path, rows_of: &[parts::Part]) -> Result<Option<u32>, Error> {
+/// ([`opening`]), except that its owner keeps reading and writing it. Its mode before, where that changed. None, with nothing done, where another of them is not
+/// what it was as it was `read`.
+fn narrow(
+    file: &File,
+    path: &Path,
+    rows_of: &[parts::Part],
+    read: &[Stamp],
+) -> Result<Option<Option<u32>>, Error> {
     use std::os::unix::fs::MetadataExt;
     if rows_of.len() < 2 {
-        return Ok(None);
+        return Ok(Some(None));
     }
     let io = |e: io::Error| Error::io(path, e);
     let own = file.metadata().map_err(io)?;
     let old = own.mode() & 0o7777;
-    let mode = match opening(old, own.gid(), rows_of, &metas(rows_of)?)? {
+    let opening = opening(old, own.gid(), rows_of, &metas(rows_of)?)?;
+    if !unchanged(&rows_of[..rows_of.len() - 1], read) {
+        return Ok(None);
+    }
+    let mode = match opening {
         Ok(Opening::Mode(mode)) if mode != old => mode,
-        Ok(_) => return Ok(None), // (one of them, it has the list that they all have)
+        Ok(_) => return Ok(Some(None)), // (one of them, it has the list that they all have)
         Err(why) => {
             // (they were alike as the scrub began)
             return Err(Error::Refused(format!(
@@ -1691,7 +1736,7 @@ fn narrow(file: &File, path: &Path, rows_of: &[parts::Part]) -> Result<Option<u3
     };
     file.set_permissions(std::fs::Permissions::from_mode(mode))
         .map_err(io)?;
-    Ok(Some(old))
+    Ok(Some(Some(old)))
 }
 
 fn sync_dir(path: &Path) {
@@ -2028,9 +2073,10 @@ fn kept_changing(store: &Path) -> Error {
 /// leaves, and a text that ends within a line is waited for, as the rest of that line can come in the next member (bgzip, pbzip2 and pzstd end one
 /// anywhere): until it stands still for [`HOLD_STILL`] or what comes begins with a line end, [`LONGEST`](inplace::LONGEST) at most, then None. In a plain
 /// one it is the last line without its end, which is left to its program. Where nobody else has the file open that program is gone, and all that is there
-/// counts, a member that is not all there as damage. Where no lease tells whether somebody has ([`inplace::leasable`]), a line without its end counts at once, as up to
-/// 0.2.15: a wait for each took two thirds of the jobs a second, and the job that came meanwhile, left without its end, could be joined to the next. (A member that a killed program left
-/// there stays until another stands behind it.) So a `pop` ends beside a program that goes on appending, whatever it writes.
+/// counts, a member that is not all there as damage. Where no lease tells whether somebody has ([`inplace::alone_or_not`]), a line without its end counts at once, as up to 0.2.15: a wait
+/// for each took two thirds of the jobs a second, and the job that came meanwhile, left without its end, could be joined to the next. (Nor is a line left for a while after the last
+/// write: a job that a worker put back with `echo "$job" >> list` was joined to it. Nor is a list's only job waited for: beside `printf '\njob' >> list` the rewrite then began just as the next one
+/// came, and jobs were lost.) (A member that a killed program left there stays until another stands behind it.) So a `pop` ends beside a program that goes on appending, whatever it writes.
 /// The second figure is where the file ends with a line that is left to its program; else it is the first again. `again`: a second try, as that line went on
 /// under the first one: it is left then, whatever a lease tells.
 #[cfg(feature = "cli")]
@@ -2041,16 +2087,20 @@ fn list_end(file: &File, codec: Option<Codec>, again: bool) -> io::Result<Option
         let start = Instant::now();
         loop {
             let was = size()?; // (before the read: nothing has come since where it is the same after the wait)
-            let (end, within) = codec::whole_members(codec, file)?;
-            let told = inplace::leasable(file)?;
-            if (end < was || within) && told {
-                // (the lease holds who opens the file while its end is asked for)
-                if let Some(_alone) = lock::alone(file) {
-                    return all(size()?);
-                }
-            }
-            if !within || !told {
+            crate::write::meanwhile("sized");
+            // (its last member says that alone where it is whole: a list of many small ones is not decoded once more for it. Not where more has come since: that member
+            // can end behind `was`, which is within it then)
+            let (end, within) = match codec::ends_within_line(codec, file, was)? {
+                Some(within) if size()? == was => (was, within),
+                _ => codec::whole_members(codec, file)?,
+            };
+            if end >= was && !within {
                 return all(end);
+            }
+            match inplace::alone_or_not(file) {
+                Some(Some(_alone)) => return all(size()?), // (the lease holds who opens the file while its end is asked for)
+                Some(None) if within => {}
+                _ => return all(end),
             }
             std::thread::sleep(HOLD_STILL);
             crate::write::meanwhile("held");
@@ -2065,11 +2115,13 @@ fn list_end(file: &File, codec: Option<Codec>, again: bool) -> io::Result<Option
     }
     let (size, line) = last_line(file)?;
     // (None: another program cuts it, which the rewrite finds)
-    let open = line.filter(|line| *line < size);
+    let Some(open) = line.filter(|line| *line < size) else {
+        return Ok(Some((size, size)));
+    };
     // Somebody has it open: only where there is nothing to take in front of that line, or it reads as what is taken, it is a job as it stands (what comes next
     // shows whether it goes on: inplace::goes_on).
-    let left = open.is_some() && (again || inplace::leasable(file)? && lock::alone(file).is_none());
-    Ok(Some((open.filter(|_| left).unwrap_or(size), size)))
+    let left = again || matches!(inplace::alone_or_not(file), Some(None));
+    Ok(Some((if left { open } else { size }, size)))
 }
 
 /// Rewrite a loose file of one column without the lines of some keys (its `delete`, `pop` and
@@ -2095,8 +2147,8 @@ pub(crate) fn take_out(
             file => file?,
         };
         let held = lock_to_read(&file, store)?;
-        let whole = list_end(&file, codec, at > 0).map_err(|e| Error::io(store, e))?;
-        let Some((mut end, open)) = whole else {
+        let io = |e| Error::io(store, e);
+        let Some((mut end, open)) = list_end(&file, codec, at > 0).map_err(io)? else {
             return Err(kept_changing(store));
         };
         let mut names = keys(end)?;
@@ -2108,7 +2160,7 @@ pub(crate) fn take_out(
         let first = names.first().cloned().unwrap_or_default();
         let plan = loose::WithoutPlan::new(d, names.into_iter().collect());
         let line = inplace::bytes_at(&file, end, (open - end) as usize);
-        if plan.takes(&line.map_err(|e| Error::io(store, e))?) {
+        if plan.takes(&line.map_err(io)?) {
             end = open; // (it goes with the others of its name, or it was named)
         }
         let plan = Arc::new(Mutex::new(plan));
@@ -3677,6 +3729,33 @@ mod tests {
 
     #[test]
     #[cfg(all(feature = "cli", target_os = "linux"))]
+    fn where_the_system_gives_no_lease_a_last_line_is_a_job_at_once() {
+        // (`fs.leases-enable=0`, or another user's file) The refusal was once taken for a program that has the list open, and the job was left for good.
+        crate::parts::LEASES.with(|leases| leases.set(true));
+        lock::NO_LEASES.set(true);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsv");
+        fs::write(&p, "job1\njo").unwrap();
+        assert_eq!(
+            list_end(&File::open(&p).unwrap(), None, false).unwrap(),
+            Some((7, 7))
+        );
+        fs::write(&p, "jo").unwrap();
+        let mut keys = |end| {
+            Ok(if end > 0 {
+                vec!["jo".to_string()]
+            } else {
+                Vec::new()
+            })
+        };
+        take_out(&p, &opts(), &mut false, &mut keys, &|_| ()).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "");
+        lock::NO_LEASES.set(false);
+        crate::parts::LEASES.with(|leases| leases.set(false));
+    }
+
+    #[test]
+    #[cfg(all(feature = "cli", target_os = "linux"))]
     fn a_popitem_gives_no_beginning_of_a_job_with_whole_ones_in_front() {
         // The open last line went with the job in front of it, whose name it began with, or was the only one to take; its program went on just then, and the
         // list was gone over once more with whatever stood at its end by then: the beginning of another job.
@@ -3728,6 +3807,43 @@ mod tests {
             (list_end(&file, None, false).unwrap(), looks.get())
         });
         assert_eq!(end.join().unwrap(), (Some((7, 7)), 1));
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn how_far_a_compressed_job_list_goes_shows_from_its_last_member() {
+        // Every member was decoded for it once more: a `popitem` from a list of many small ones took half as much processor time again.
+        let member = |text: &str| codec::encode_member(Codec::Gzip, text.as_bytes()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("jobs.tsv.gz");
+        let many: Vec<u8> = (0..500)
+            .flat_map(|i| member(&format!("job{i}\n")))
+            .collect();
+        let cut = &member("late\n")[..12];
+        for (behind, steps) in [(&b""[..], 1..10), (cut, 500..2000)] {
+            let all = [&many[..], behind].concat();
+            fs::write(&p, &all).unwrap();
+            let file = File::open(&p).unwrap();
+            let mut end = None;
+            let took = codec::tests::steps(|| {
+                end = list_end(&file, Some(Codec::Gzip), false).unwrap();
+            });
+            assert_eq!(end.unwrap().0, many.len() as u64);
+            assert!(steps.contains(&took), "{}: {took}", behind.len());
+        }
+        // The rest of a block comes just after the size was asked for: the list never ends within that block, whose jobs would be gone.
+        let (one, two) = many.split_at(many.len() - 12);
+        fs::write(&p, one).unwrap();
+        let (file, mut rest) = (p.clone(), Some(two.to_vec()));
+        crate::write::another_program(move |at| {
+            if at == "sized" {
+                let rest = rest.take();
+                rest.into_iter().for_each(|rest| unlocked(&file, rest)());
+            }
+        });
+        let end = list_end(&File::open(&p).unwrap(), Some(Codec::Gzip), false).unwrap();
+        crate::write::another_program(|_| ());
+        assert_eq!(end.unwrap().0, many.len() as u64);
     }
 
     #[test]
@@ -4070,6 +4186,68 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "cli", target_os = "linux"))]
+    #[test]
+    fn a_job_that_a_shell_adds_behind_a_list_without_a_last_line_end_stays_a_job_of_its_own() {
+        // ('\n'.join(jobs), and a worker that puts a failed job back with `echo "$job" >> list`) While the last line was left for 30 ms behind each write, a worker that
+        // takes jobs at once kept it there, and the two were one job.
+        parts::LEASES.with(|leases| leases.set(true));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("jobs.tsv");
+        fs::write(&p, "a\nb\nc").unwrap();
+        let mut keys = |end| {
+            let text = fs::read_to_string(&p).unwrap();
+            let last = text[..end as usize].lines().next_back();
+            Ok(last.map(str::to_string).into_iter().collect())
+        };
+        take_out(&p, &opts(), &mut false, &mut keys, &|_| ()).unwrap();
+        unlocked(&p, "again\n")();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "a\nb\nagain\n");
+        parts::LEASES.with(|leases| leases.set(false));
+    }
+
+    #[cfg(all(feature = "cli", target_os = "linux"))]
+    #[test]
+    fn a_wide_last_line_without_its_end_sets_no_columns() {
+        // Left as the only line it made the list one of two columns: a job of one cell that came next was a deletion, and never given.
+        parts::LEASES.with(|leases| leases.set(true));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("jobs.tsv");
+        fs::write(&p, "a\nb\tx").unwrap();
+        let mut keys = |end| {
+            assert_eq!(end, 5);
+            Ok(vec!["a".to_string()])
+        };
+        take_out(&p, &opts(), &mut false, &mut keys, &|_| ()).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "b\nb\tx");
+        parts::LEASES.with(|leases| leases.set(false));
+    }
+
+    #[test]
+    fn a_part_that_is_another_file_by_the_rewrite_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let [p, last, active] =
+            ["s.tsvz", "s.tsvz.1", "s.tsvz.2"].map(|name| dir.path().join(name));
+        let open = |p: &Path, mode| fs::set_permissions(p, fs::Permissions::from_mode(mode));
+        fs::write(&p, "a\tfirst\na\tfirst\n").unwrap();
+        fs::write(&last, "b\t1\n").unwrap();
+        fs::write(&active, "c\t1\n").unwrap();
+        open(&p, 0o600).unwrap();
+        open(&last, 0o644).unwrap();
+        let (at, other) = (p.clone(), dir.path().join("other"));
+        fs::write(&other, "a\t2\n").unwrap();
+        open(&other, 0o644).unwrap();
+        // (once the parts are read, just before the last of them is locked)
+        let put = move || fs::rename(&other, &at).unwrap();
+        meanwhile(vec![nothing(), Box::new(put)]);
+        assert_eq!(scrub(&p, &opts()).unwrap(), Outcome::Written);
+        let holds = fs::read_to_string(&last).unwrap();
+        assert!(
+            !holds.contains("first") && holds.contains("a\t2"),
+            "{holds}"
+        );
+    }
+
     #[test]
     fn a_part_that_another_scrub_rotated_away_meanwhile_is_read_again() {
         // Two scrubs at once: the other one had renamed a part away as this one asked for its access list, which
@@ -4196,7 +4374,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let theirs = dir.path().join("s.snapshot-x.tsvz");
         fs::write(&theirs, "another scrub's\n").unwrap();
-        let like = fs::metadata(&theirs).unwrap();
+        let like = File::open(&theirs).unwrap();
         assert!(new_snapshot(&theirs, &like).is_err());
         assert_eq!(fs::read(&theirs).unwrap(), b"another scrub's\n");
     }

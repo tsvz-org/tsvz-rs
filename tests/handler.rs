@@ -1732,6 +1732,14 @@ fn a_rewrite_whose_write_fails_leaves_the_file_as_it_was() {
         let what = format!("{bad} {errno}: {said}");
         assert_eq!(said.contains("the part can be damaged"), damaged, "{what}");
     }
+    // A row that is being written is blanked for the first copy: where that fails, it is written back, for its program to go on with it. (The first call is the byte
+    // that waits for an append at work, whose failure is passed over.)
+    let half = twice.clone() + "half\tva";
+    for bad in 2..=8 {
+        let vars = [("SHIM_BAD", bad), ("SHIM_ERRNO", libc::EIO)];
+        let (left, said) = scrub(&half, &vars.map(|(name, n)| (name, n.to_string())));
+        assert!(left == half, "{bad}: {said}");
+    }
     // A row that comes just before the copy's place stays, and of that place no piece: what is appended next would go on its line.
     let (left, said) = scrub(&twice, &[("SHIM_ROW", "w\t1\n".into())]);
     assert!(left == twice.clone() + "w\t1\n", "{said}");
@@ -3434,6 +3442,103 @@ fn a_command_that_waited_and_has_nobody_to_say_so_to_still_writes() {
     assert_eq!(fs::read_to_string(&s).unwrap(), "a\t1\nb\t2\n");
 }
 
+/// What a read under the lock warns of is said once the lock is gone: on a standard error that nobody reads that can stand still, and others waited as long.
+#[test]
+fn a_command_that_cannot_say_its_warnings_keeps_no_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("jobs.tsv");
+    // (a `delete` from a list of one column reads it under its lock, and warns of each line that is not UTF-8)
+    let odd: Vec<u8> = (0..50)
+        .flat_map(|i| [&b"x\xff"[..], format!("{i}\n").as_bytes()].concat())
+        .collect();
+    fs::write(&list, [b"job0\n", &odd[..]].concat()).unwrap();
+    let (_unread, to) = full_pipe();
+    let command = |args: &[&str]| {
+        let mut command = tsvz();
+        command.current_dir(dir.path()).args(args);
+        command
+    };
+    let mut first = command(&["delete", "jobs.tsv", "job0"])
+        .stderr(to)
+        .spawn()
+        .unwrap();
+    let begun = Instant::now();
+    while fs::read(&list).unwrap().starts_with(b"job0") && begun.elapsed() < Duration::from_secs(60)
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !fs::read(&list).unwrap().starts_with(b"job0"),
+        "the job is still there"
+    );
+    let mut second = command(&["append", "jobs.tsv", "job1"]).spawn().unwrap();
+    let went_on = ends_within(&mut second, Duration::from_secs(60));
+    // (it stands still at its own pipe alone, and all of its warnings are to come)
+    assert!(first.try_wait().unwrap().is_none());
+    first.kill().unwrap();
+    first.wait().unwrap();
+    assert!(went_on);
+    let said = text(
+        &command(&["delete", "jobs.tsv", "job1"])
+            .output()
+            .unwrap()
+            .stderr,
+    );
+    assert_eq!(said.lines().count(), 50, "{said}");
+}
+
+/// Nor does it keep the row of a `pop`, which is out of the file by then: that is printed first, also where a handler took it.
+#[test]
+fn a_pop_that_cannot_say_its_warnings_prints_its_row_first() {
+    for (name, rows, odd, row, after) in [
+        (
+            "jobs.tsv",
+            "job0\njob1\n",
+            &b"x\xff\n"[..],
+            "job0\n",
+            &b"job1\nx\xff\n"[..],
+        ),
+        (
+            "s.tsvz",
+            "job0\t1\njob1\t2\n",
+            b"x\xff\t1\n",
+            "job0\t1\n",
+            b"job0\t1\njob1\t2\nx\xff\t1\njob0\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, out) = (dir.path().join(name), dir.path().join("out"));
+        fs::write(&p, rows).unwrap();
+        let _served = (name == "s.tsvz").then(|| Served::start(&p, &[]));
+        let mut more = fs::File::options().append(true).open(&p).unwrap();
+        more.write_all(odd).unwrap();
+        drop(more);
+        let (_unread, to) = full_pipe();
+        let mut pop = tsvz()
+            .current_dir(dir.path())
+            .args(["--format", "records", "popitem", name, "first"])
+            .stdout(fs::File::create(&out).unwrap())
+            .stderr(to)
+            .spawn()
+            .unwrap();
+        let begun = Instant::now();
+        let printed = || fs::read_to_string(&out).unwrap() == row;
+        while !printed() && begun.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(printed(), "{name}: the job is not printed");
+        // (it stands still at its own pipe)
+        assert!(pop.try_wait().unwrap().is_none(), "{name}");
+        pop.kill().unwrap();
+        pop.wait().unwrap();
+        // (a handler can write a moment after its answer)
+        while fs::read(&p).unwrap() != after && begun.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fs::read(&p).unwrap(), after, "{name}");
+    }
+}
+
 /// What a `popitem` that a signal ends says of its job, on a standard error that nobody reads, keeps no lock: other workers go on.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
@@ -4359,6 +4464,58 @@ fn an_untrusted_pointer_is_ignored_with_a_warning() {
     assert!(err.contains("ignoring the pointer file"), "{err}");
     let (_, _, quiet) = cli(d, &["-q", "get", "s.tsvz", "k"], b"");
     assert_eq!(quiet, "");
+}
+
+/// A pointer file that is not the store owner's is not used; nor where neither of the two owners has a number in this user namespace, as both read as one and the
+/// same there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pointer_of_another_owner_than_the_store_s_is_ignored() {
+    use std::io::BufRead;
+    use std::os::unix::fs::chown;
+    for inside in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), "a\t1\n");
+        fs::set_permissions(&s, fs::Permissions::from_mode(0o666)).unwrap();
+        let (_listener, _held) = stand_in_handler(dir.path(), &s);
+        let theirs = chown(&s, Some(1), None);
+        if theirs
+            .and_then(|()| chown(pointer::path_of(&s), Some(2), None))
+            .is_err()
+        {
+            eprintln!("skipped: only root can give a file away");
+            return;
+        }
+        let run = "echo in; read go; exec \"$0\" set s.tsvz b 2";
+        let mut set = Command::new(if inside { "unshare" } else { "sh" });
+        set.args(&["-U", "sh", "-c", run][if inside { 0 } else { 2 }..]);
+        let mut set = set
+            .arg(env!("CARGO_BIN_EXE_tsvz"))
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let mut begun = BufReader::new(set.stdout.take().unwrap());
+        begun.read_line(&mut line).unwrap();
+        // (inside: a namespace that has a number for this user alone)
+        let mapped = ["uid_map", "gid_map"]
+            .iter()
+            .all(|map| fs::write(format!("/proc/{}/{map}", set.id()), "0 0 1\n").is_ok());
+        if inside && !(line == "in\n" && mapped) {
+            eprintln!("skipped: no user namespaces here");
+            let _ = set.kill();
+            set.wait().unwrap();
+            continue;
+        }
+        set.stdin.take().unwrap().write_all(b"\n").unwrap();
+        let said = text(&set.wait_with_output().unwrap().stderr);
+        let why = "neither you nor the owner of the store";
+        assert!(said.contains(why), "{inside}: {said}");
+        assert_eq!(fs::read(&s).unwrap(), b"a\t1\nb\t2\n");
+    }
 }
 
 #[test]

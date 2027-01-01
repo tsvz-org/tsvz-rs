@@ -1879,6 +1879,25 @@ fn a_pop_whose_warnings_go_into_the_same_closed_pipe_puts_its_row_back() {
 }
 
 #[test]
+fn a_delete_whose_warnings_nobody_can_take_ends_well() {
+    // `tsvz delete list a 2>&1 | true`: the key was out of the file, and the warning then ended it with 141.
+    use std::os::fd::OwnedFd;
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("w.tsv");
+    fs::write(&p, b"#\xff\na\nb\n").unwrap();
+    let (theirs, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(ours);
+    let status = tsvz()
+        .current_dir(d.path())
+        .args(["delete", "w.tsv", "a"])
+        .stderr(OwnedFd::from(theirs))
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0), "{status}");
+    assert_eq!(fs::read(&p).unwrap(), b"#\xff\nb\n");
+}
+
+#[test]
 fn a_setdefault_that_is_refused_makes_no_file() {
     let d = tempfile::tempdir().unwrap();
     let (code, _, err) = records(d.path(), &["setdefault", "new.tsv", "#k", "v"]);
@@ -2908,5 +2927,147 @@ fn a_scrub_says_once_that_a_line_is_damaged() {
         let (code, _, err) = run_in(dir.path(), &["scrub", "s.tsvz"], b"");
         assert_eq!(code, 0, "{err}");
         assert_eq!(err.matches("holds zero bytes").count(), 1, "{err}");
+    }
+}
+
+/// `gzip -c rows >> store` in many pieces, and a command that appends between two of them: it broke the block, and all of its rows were gone.
+#[test]
+fn an_append_waits_for_a_compressed_block_that_is_being_written() {
+    use std::io::Write;
+    let packed =
+        |text: &str| tsvz::codec::encode_member(tsvz::name::Codec::Gzip, text.as_bytes()).unwrap();
+    let rows: String = (0..400).map(|i| format!("k{i}\t{}\n", i * 7919)).collect();
+    let (begun, block) = (packed("a\t1\nb\t2\n"), packed(&rows));
+    for (name, store) in [
+        ("s.tsvz.gz", "s.tsvz.gz"),
+        ("s.tsv.gz", "s.tsv.gz"),
+        ("s.tsvz.7.gz", "s.tsvz"),
+    ] {
+        for (args, left) in [
+            (&["set", store, "new", "9"][..], 403),
+            (&["append", store, "-"], 403),
+            (&["setdefault", store, "new", "9"], 403),
+            (&["delete", store, "a"], 401),
+            (&["pop", store, "a"], 401),
+            (&["popitem", store], 401),
+        ] {
+            // (once in ten: a busy machine can hold this process up for 1 s, after which a block counts as left)
+            let whole = || {
+                let d = tempfile::tempdir().unwrap();
+                let p = d.path().join(name);
+                let mut pieces = block.chunks(block.len() / 20);
+                fs::write(&p, [&begun, pieces.next().unwrap()].concat()).unwrap();
+                let mut child = tsvz()
+                    .current_dir(d.path())
+                    .args(args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let _ = child.stdin.take().unwrap().write_all(b"new\t9\n");
+                let mut file = appends(&p);
+                for piece in pieces {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    file.write_all(piece).unwrap();
+                }
+                assert!(child.wait().unwrap().success(), "{args:?}");
+                records(d.path(), &["len", store]) == (0, format!("{left}\n"), String::new())
+            };
+            assert!((0..10).any(|_| whole()), "{args:?}");
+        }
+    }
+}
+
+/// What a killed program left is not waited for longer than it takes to tell; and nothing is, where the file has been still for some time, where such a block stays
+/// where it is (a list of one column), or by a command that appends nothing.
+#[test]
+fn an_append_behind_a_block_that_nobody_ends_is_made_within_moments() {
+    use std::time::{Duration, Instant, SystemTime};
+    let block = tsvz::codec::encode_member(tsvz::name::Codec::Gzip, b"job1\njob2\njob3\n");
+    let cut = &block.unwrap()[..20];
+    let second = Duration::from_secs(1);
+    for (name, op, age, waits) in [
+        ("s.tsvz.gz", &["set", "a", "1"][..], 0, true),
+        ("s.tsvz.gz", &["set", "a", "1"], 5, false),
+        ("s.tsv.gz", &["popitem"], 0, false),
+        ("s.tsvz.gz", &["len"], 0, false),
+    ] {
+        let took = || {
+            let d = tempfile::tempdir().unwrap();
+            let p = d.path().join(name);
+            fs::write(&p, cut).unwrap();
+            let then = SystemTime::now() - Duration::from_secs(age);
+            appends(&p).set_modified(then).unwrap();
+            let begun = Instant::now();
+            run_in(d.path(), &[&op[..1], &[name], &op[1..]].concat(), b"");
+            begun.elapsed()
+        };
+        match waits {
+            // (once in ten too: held up for 2 s before it looks, it finds the file at rest)
+            true => assert!((0..10).any(|_| took() >= second), "{op:?}: no wait"),
+            false => assert!((0..10).any(|_| took() < second), "{op:?} {age}: a wait"),
+        }
+    }
+}
+
+/// The owner of a part may have no number in the user namespace of who scrubs it: what is made for him, the copy of the damaged bytes or a new part, stays as it was
+/// made then. One who has a number gets it, the user 65534 too, as whom all others read there.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_is_made_for_an_owner_who_has_no_number_here_stays_as_it_was_made() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let damaged = &[("s.tsvz", "a\t1\n\0b\t2\n")][..];
+    let several = &[
+        ("s.tsvz", "a\t1\n"),
+        ("s.tsvz.2", "a\t2\n"),
+        ("s.tsvz.8", ""),
+    ];
+    // (inside: a namespace that has numbers for this user and for 65534 alone)
+    for (owner, inside, owns) in [(1, true, 0), (65534, true, 65534), (65534, false, 65534)] {
+        for parts in [damaged, several] {
+            let d = tempfile::tempdir().unwrap();
+            for (name, text) in parts {
+                let p = d.path().join(name);
+                fs::write(&p, text).unwrap();
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o666)).unwrap();
+                if std::os::unix::fs::chown(&p, Some(owner), None).is_err() {
+                    eprintln!("skipped: only root can give a file away");
+                    return;
+                }
+            }
+            let run = "echo in; read go; exec \"$0\" scrub s.tsvz";
+            let mut scrub = Command::new(if inside { "unshare" } else { "sh" });
+            scrub.args(&["-U", "sh", "-c", run][if inside { 0 } else { 2 }..]);
+            let mut scrub = scrub
+                .arg(env!("CARGO_BIN_EXE_tsvz"))
+                .current_dir(d.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            let mut said = BufReader::new(scrub.stdout.take().unwrap());
+            said.read_line(&mut line).unwrap();
+            let maps = ["uid_map", "gid_map"].map(|map| format!("/proc/{}/{map}", scrub.id()));
+            let mapped = maps
+                .iter()
+                .all(|map| fs::write(map, "0 0 1\n65534 65534 1\n").is_ok());
+            if inside && !(line == "in\n" && mapped) {
+                eprintln!("skipped: no user namespaces here");
+                let _ = scrub.kill();
+                scrub.wait().unwrap();
+                continue;
+            }
+            scrub.stdin.take().unwrap().write_all(b"\n").unwrap();
+            assert!(scrub.wait().unwrap().success());
+            let new: Vec<u32> = fs::read_dir(d.path())
+                .unwrap()
+                .map(|e| e.unwrap())
+                .filter(|e| parts.iter().all(|(name, _)| e.file_name() != *name))
+                .map(|e| e.metadata().unwrap().uid())
+                .collect();
+            assert_eq!(new, [owns], "{owner} {inside} {}", parts.len());
+        }
     }
 }

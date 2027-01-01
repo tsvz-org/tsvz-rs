@@ -738,7 +738,8 @@ impl Writer {
                         // Looked at, not taken for open: the newline would count in a checksum segment
                         // that goes on over the appends (§15.4). Taken so where it cannot be read.
                         Some(codec) if self.format.strict && !batch.payload.is_empty() => {
-                            codec::ends_within_line(codec, &file, size).unwrap_or(true)
+                            codec::ends_within_line(codec, &file, size)
+                                .map_or(true, |within| within == Some(true))
                         }
                         _ => size > 0,
                     };
@@ -877,7 +878,7 @@ pub(crate) fn another_program(act: impl FnMut(&str) + 'static) {
 }
 
 /// Where another program can come between two steps of an append, for a test ([`MEANWHILE`]): once the
-/// parts are `listed`, the part `opened`, or found `gone`, its size `sized`, and while a file that did not
+/// parts are `listed`, the part `opened`, or found `gone`, its size `sized`, the last member of a block that is waited for `decoded`, and while a file that did not
 /// hold still is `waited` for. And of a rewrite ([`crate::inplace`]): as it looks whether another program appends (`waits`) and has the
 /// server asked (`asks`), once its room is `tried` and its end `looked` at, as it `places` the first copy, that `copied` and the content `written`,
 /// without room the old content `kept` before it is written over, and, before each look for what came, as it `cuts` the file, as it waits for

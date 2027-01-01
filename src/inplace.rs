@@ -178,9 +178,9 @@ struct Rules {
 }
 
 impl Rules {
-    /// Of the content `text`, as far as its first row.
-    fn of(form: Form, text: &[u8]) -> Rules {
-        let mut row = 0;
+    /// Of the content `text`, as far as its first row behind the first `head` bytes.
+    fn of(form: Form, text: &[u8], head: usize) -> Rules {
+        let mut row = head;
         while row < text.len() && matches!(text[row], b'#' | b'\r' | b'\n') {
             row = end_of_line(text, row);
         }
@@ -244,7 +244,7 @@ impl New {
             new.head = new.bytes.len();
             let rest = codec::encode_members(codec, &content[head..], size)?;
             new.bytes.extend(rest);
-            let rules = Rules::of(form, &content);
+            let rules = Rules::of(form, &content, head);
             let mut first = match rules.one {
                 true => content[head..].into(),
                 false => form.without_undone(&content[head..]),
@@ -298,6 +298,7 @@ impl First {
                 } else {
                     b""
                 },
+                0,
             ),
         };
         let Some(codec) = form.codec else {
@@ -460,6 +461,7 @@ pub(crate) fn over(
         stays: old.len() as u64,
         end: old.len() as u64,
         old: None,
+        half: None,
     };
     let (mut cuts, known) = (Ok(true), new.bytes.len());
     if at < new.bytes.len() {
@@ -529,6 +531,8 @@ struct Ends {
     end: u64,
     /// What stood between the first two, once the new content begins to go over that.
     old: Option<Vec<u8>>,
+    /// The line without its end that was blanked for the first copy, and where.
+    half: Option<(u64, Vec<u8>)>,
 }
 
 impl Ends {
@@ -552,7 +556,14 @@ impl Ends {
             now.is_ok_and(|now| now == old) && synced(file).is_ok()
         });
         let end = std::mem::replace(&mut self.end, self.stays);
-        there && (end == self.stays || cut(file, form, self.stays, end, Beside::Nobody).is_ok())
+        let whole = there
+            && (end == self.stays || cut(file, form, self.stays, end, Beside::Nobody).is_ok());
+        // (a line that another program is within goes where it was, for that to go on with it; not where the file has been begun anew since)
+        let blank = |(at, line): &(u64, Vec<u8>)| {
+            bytes_at(file, *at, line.len()).is_ok_and(|now| now == vec![b'\n'; line.len()])
+        };
+        let half = self.half.take().filter(blank);
+        whole && half.is_none_or(|(at, line)| write_at(file, &line, at).is_ok())
     }
 }
 
@@ -569,7 +580,7 @@ fn twice(
 ) -> io::Result<bool> {
     let (form, at) = (new.form, now.at as usize);
     let open = match form.codec {
-        Some(codec) => codec::ends_within_line(codec, &old[..], now.end)?,
+        Some(codec) => codec::ends_within_line(codec, &old[..], now.end)? == Some(true),
         None => !old.is_empty() && !old.ends_with(b"\n"),
     };
     let line = memchr::memrchr(b'\n', &old).map_or(0, |i| i + 1) as u64; // (where the last one begins)
@@ -594,7 +605,9 @@ fn twice(
         // and not one of the copy's, zero bytes would stand on that line.
         if form.strict {
             // (in a store it is no row, and would be one with an end: it goes in again behind the new content)
-            write_at(file, &vec![b'\n'; (now.end - line) as usize], line)?;
+            let half = bytes_at(file, line, (now.end - line) as usize)?;
+            write_at(file, &vec![b'\n'; half.len()], line)?;
+            now.half = Some((line, half));
         } else {
             let mut came = Vec::new();
             let put = append(file, now, &mut [IoSlice::new(b"\n")], &mut came);
@@ -879,12 +892,11 @@ fn drawn() -> f64 {
     2.0 + f64::from(now.unwrap_or_default().subsec_micros() % 1000) / 500.0
 }
 
-/// Whether a lease of `file` says whether anything else has it open: on a disk of this host's own ([`parts::local`]), and of this user's own file, but to
-/// root. (Of another user's file none is ever had, so that a refusal says nothing there.)
-pub(crate) fn leasable(file: &File) -> io::Result<bool> {
-    // SAFETY: the call only reads.
-    let user = unsafe { libc::geteuid() };
-    Ok(parts::local(file) && (user == 0 || file.metadata()?.uid() == user))
+/// `file` for this process alone, Some(None) where something else has it open, or None where that cannot be told ([`lock::ask`]): on a disk that is not this
+/// host's own ([`parts::local`]) nothing is asked.
+#[cfg(feature = "cli")]
+pub(crate) fn alone_or_not(file: &File) -> Option<Option<lock::Alone<'_>>> {
+    parts::local(file).then(|| lock::ask(file)).flatten()
 }
 
 /// Cut `file` to its first `stop` bytes, and behind them what programs that take no lock have appended behind `from`. What comes between the last look
@@ -913,7 +925,7 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
     let (mut looks, mut came) = (0, 0);
     // The last pause, and the shorter of the last two. (On a share it was not measured.)
     let (mut gap, mut near) = (Duration::ZERO, Duration::ZERO);
-    let local = leasable(file)?;
+    let mut local = parts::local(file);
     let mut alone = None;
     loop {
         // (before the look: a stall of this process is no pause)
@@ -923,7 +935,9 @@ fn cut(mut file: &File, form: Form, stop: u64, from: u64, beside: Beside) -> io:
         // row is lost)
         let late = form.codec.is_some() && start.elapsed() > LONGEST;
         if local && alone.is_none() {
-            alone = lock::alone(file);
+            let asked = lock::ask(file);
+            local = asked.is_some();
+            alone = asked.flatten();
         }
         let (still, least) = match pause.div_f64(part) {
             _ if alone.is_some() => (Duration::ZERO, 0),
@@ -1242,7 +1256,7 @@ fn trial(file: &File, path: &Path, data: &[&[u8]]) -> Option<io::Result<()>> {
     let mut new = new.open(&beside).ok()?;
     let tried = (|| {
         let there = file.metadata()?;
-        match_owner(&new, &there); // (whose quota it counts for; only root may give a file away)
+        match_owner(&new, file); // (whose quota it counts for; only root may give a file away)
         let here = new.metadata()?;
         if (here.dev(), here.uid(), here.gid()) != (there.dev(), there.uid(), there.gid()) {
             return Err(io::ErrorKind::Unsupported.into()); // (which says nothing of the room)
@@ -1779,6 +1793,168 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_killed_scrub_of_a_table_brings_no_deleted_key_back_nor_a_second_header() {
+        // Line 1 of a compressed table is a member of its own, written first and in no copy. In one member with the rest it was gone while that went over the old content: a deletion further
+        // back, a key alone, was line 1 then, the file one of a single column, and each deleted key a row. In the copy it was a row to who is given it as the header.
+        let rows = set_again(900, 900, "", "");
+        let gone: String = (100..140).map(|i| format!("key{i}\n")).collect();
+        for name in ["t.tsv", "s.tsvz"].into_iter().flat_map(names) {
+            let dir = tempfile::tempdir().unwrap();
+            let (p, r) = (dir.path().join(&name), dir.path().join(format!("r{name}")));
+            let mut begun = held(&name, &("id\ta\tb\n".to_string() + &rows), false);
+            begun.extend(held(&name, &gone, true));
+            std::fs::write(&p, &begun).unwrap();
+            let made = recorded(|| drop(scrub(&p, &Options::default()).unwrap()));
+            assert!(made.len() > 5, "{name}: not in one page");
+            let mut n = 0;
+            kills(&begun, &made, &mut |state| {
+                let got = read(&r, &r, &state);
+                assert!(!got.contains_key("key100"), "{name}: kill {n}");
+                if let Some(codec) = crate::name::split_codec(&name)
+                    .1
+                    .filter(|_| name.starts_with('t'))
+                {
+                    let text = codec::items(codec, &state).unwrap();
+                    let text: Vec<u8> = text
+                        .iter()
+                        .filter_map(|item| match item {
+                            codec::Item::Data(data) => Some(&data[..]),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .concat();
+                    let headers = text
+                        .split_inclusive(|&b| b == b'\n')
+                        .filter(|line| *line == b"id\ta\tb\n")
+                        .count();
+                    assert_eq!(headers, 1, "{name}: kill {n}");
+                }
+                n += 1;
+            });
+        }
+    }
+
+    #[test]
+    fn a_killed_scrub_keeps_the_rules_that_stand_before_the_first_row() {
+        // The first member of the copy says them anew: one that only takes them off, for the copy to set them again, left a store without its defaults where a kill ended the copy there.
+        let rows = set_again(900, 900, "", "");
+        // So it did still, up to 0.2.16, with a compressed table, whose rules stand behind line 1.
+        let store = "#_defaults_#\td1\td2\n#_fill_empty_with_default_#\ttrue\n";
+        let table = "id\ta\tb\n#_defaults_#\td1\td2\n";
+        let stores = names("s.tsvz").into_iter().map(|name| (name, store));
+        let tables = names("t.tsv").into_iter().map(|name| (name, table));
+        for (name, first) in stores.chain(tables) {
+            let dir = tempfile::tempdir().unwrap();
+            let (p, r) = (dir.path().join(&name), dir.path().join(format!("r{name}")));
+            let mut begun = held(&name, &(first.to_string() + &rows), false);
+            begun.extend(held(&name, "key1\nkey2\n", true));
+            std::fs::write(&p, &begun).unwrap();
+            let made = recorded(|| drop(scrub(&p, &Options::default()).unwrap()));
+            let (late, mut n) = (held(&name, "late\t\tz\n", false), 0);
+            kills(&begun, &made, &mut |state| {
+                let got = read(&r, &r, &[&state[..], &late].concat());
+                // (a member that a kill cut short can take the row behind it along)
+                let late = got.get("late").map(|row| row[0].as_str());
+                assert!(
+                    late.is_none_or(|late| late == "d1"),
+                    "{name}: kill {n}: {late:?}"
+                );
+                n += 1;
+            });
+        }
+    }
+
+    #[test]
+    fn a_killed_scrub_of_a_table_keeps_the_rows_a_strict_reader_reads() {
+        // A narrower row is no row to a strict reader, so the wider one before it is in the copy too.
+        let mut text = "id\ta\tb\n".to_string();
+        text += &(0..600)
+            .map(|i| format!("job{i}\tqueued\t{i}\n"))
+            .collect::<String>();
+        text += &(0..600)
+            .step_by(3)
+            .map(|i| format!("job{i}\tdone\n"))
+            .collect::<String>();
+        text += &(1..600)
+            .step_by(9)
+            .map(|i| format!("job{i}\n"))
+            .collect::<String>();
+        for name in names("t.tsv") {
+            let codec = crate::name::split_codec(&name).1;
+            let dir = tempfile::tempdir().unwrap();
+            let (p, r) = (dir.path().join(&name), dir.path().join(format!("r{name}")));
+            let begun = held(&name, &text, false);
+            std::fs::write(&p, &begun).unwrap();
+            let (rows, strict) = (read(&p, &p, &begun), strict_reads(codec, &begun, 3));
+            let made = recorded(|| drop(scrub(&p, &Options::default()).unwrap()));
+            assert!(made.len() > 4, "{name}");
+            let mut n = 0;
+            kills(&begun, &made, &mut |state| {
+                assert!(read(&r, &r, &state) == rows, "{name}: kill {n}");
+                let got = strict_reads(codec, &state, 3);
+                assert!(
+                    got == strict,
+                    "{name}: kill {n}: {} rows of {}",
+                    got.len(),
+                    strict.len()
+                );
+                n += 1;
+            });
+        }
+    }
+
+    /// What a strict reader (TSVZ.py's library read) reads of a loose table of `cells` columns: a row of fewer is nothing to it, a key alone is a deletion.
+    fn strict_reads(
+        codec: Option<crate::name::Codec>,
+        bytes: &[u8],
+        cells: usize,
+    ) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let text = match codec {
+            None => bytes.to_vec(),
+            Some(codec) => codec::items(codec, bytes)
+                .unwrap()
+                .into_iter()
+                .filter_map(|item| match item {
+                    codec::Item::Data(data) => Some(data.into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .concat(),
+        };
+        let mut rows = BTreeMap::new();
+        for line in text.split(|&b| b == b'\n') {
+            let line = &line[line.iter().take_while(|&&b| b == 0).count()..];
+            let count = line.split(|&b| b == b'\t').count();
+            let key = line.split(|&b| b == b'\t').next().unwrap_or_default();
+            if key.is_empty() || line.starts_with(b"#") {
+                continue;
+            } else if count == 1 {
+                rows.remove(key);
+            } else if count == cells {
+                rows.insert(key.to_vec(), line.to_vec());
+            }
+        }
+        rows
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn a_row_appended_behind_a_killed_scrub_is_not_joined_to_a_long_line() {
+        // A kill can end the first copy within a line of more than a page: behind its place, which is there first, a row that `>>` appends next is one of its own.
+        let dir = tempfile::tempdir().unwrap();
+        let (p, r) = (dir.path().join("s.tsvz"), dir.path().join("r.tsvz"));
+        let long = "x".repeat(3 * PAGE);
+        let begun = format!("a\t0\nbig\t{long}\na\t1\n");
+        std::fs::write(&p, &begun).unwrap();
+        let made = recorded(|| drop(scrub(&p, &Options::default()).unwrap()));
+        kills(begun.as_bytes(), &made, &mut |state| {
+            let rows = read(&r, &r, &[&state[..], b"zz\tlate\n"].concat());
+            assert_eq!(rows.get("zz").map(|row| &row[0][..]), Some("late"));
+            assert_eq!(rows.get("big").map(|row| &row[0][..]), Some(&long[..]));
+        });
+    }
+
+    #[test]
     fn a_row_that_goes_on_into_the_next_write_on_a_share_is_no_line_of_its_own_before_that() {
         // There the copy is written from its last piece on: what is there then of a row that begins in front of that would be a row nobody wrote.
         let long = set_again(9, 60, "", "").replace(',', &"77,".repeat(900));
@@ -1953,6 +2129,7 @@ pub(crate) mod tests {
             stays: 4,
             end: 4,
             old: None,
+            half: None,
         };
         // (one row came since the read, and one comes once the old content is kept: the write is still to come)
         let other = p.clone();
@@ -1964,6 +2141,26 @@ pub(crate) mod tests {
         at_once(&opened(&p), &mut new, &mut now).unwrap();
         crate::write::another_program(|_| ());
         assert_eq!(std::fs::read(&p).unwrap(), b"a\t2\nc\t4\nb\t3\nd\t5\n");
+    }
+
+    #[test]
+    fn a_line_that_was_blanked_for_the_copy_is_not_put_into_a_file_that_was_begun_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        std::fs::write(&p, set_again(300, 900, "", "") + "half\tva").unwrap();
+        let other = p.clone();
+        crate::write::another_program(move |at| {
+            if at == "looked" {
+                std::fs::write(&other, "x\t1\n").unwrap();
+            }
+        });
+        let done = scrub(&p, &Options::default());
+        crate::write::another_program(|_| ());
+        assert!(done.is_err());
+        let left = std::fs::read(&p).unwrap();
+        assert!(left.starts_with(b"x\t1\n"));
+        let rest = left[4..].iter().find(|b| **b != b'\n');
+        assert_eq!(rest, None, "{} bytes", left.len());
     }
 
     #[test]

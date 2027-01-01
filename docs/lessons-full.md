@@ -993,3 +993,36 @@ entries go last, in the same commit as the change:
 - Why we had to change: in the copy, an unfinished line that did not fit took the whole lines before it out of it; and the wait made four workers beside `printf '\njob'` take a third of the jobs, on a Mac one worker too.
 - Original design was wrong because: it copied what can still grow, and no copy can follow that.
 - Lesson: what a copy cannot hold must give way to itself: write the page it lies in first and whole.
+
+## 2026-12-31 The plainer way to write the first copy of a rewrite went back before it was released
+- Changed: nothing that was released. While 0.2.17 was built a rewrite in place wrote its first copy with one append, from the front on, in place of empty lines first and the copy over them. It
+  is written as in 0.2.16 again.
+- Why we had to change it back: the first form had some 770 lines of code for 970. Read again, it lacked what the old one did: line 1 of a compressed table in a member of its own (else a killed `scrub` brought deleted keys back
+  for good), the rules said in front of the copy (else a kill lost `#_defaults_#`), the older rows that a strict reader reads, a line end behind a row of more than a page, what comes just before the copy, the look
+  for a program that writes at places of its own. Each came back as a mend, one by one, until it had 1,046 lines and was better after a kill in one kind of file alone.
+- Original design was wrong because: it was measured against the old one before those mends, and by a model that did not look for what nobody had written down: a test let rows of more than a page off, none read
+  as a strict reader reads, and the test of the look had gone with the look.
+- Lesson: before you build a rewrite that is to be plainer, write down each thing that the old one does and give it a test that fails without it, then compare the two like for like: the lines with all of those
+  things in, and builds of one toolchain (a published binary lost half as many rows as the same code built here).
+
+## 2026-12-31 Who appends waits for a block that is being written, before anything else
+- Changed: a command that appends to a compressed store, and a `scrub` or `clear` of it, waits, before it opens or locks the file or asks a server, until the last block there is whole or nothing has come for 1 s. A server does not wait.
+- Why we had to change: `gzip -c rows >> store` writes a large block in pieces, and an append between two of them broke it: all of its rows were gone, exit 0.
+- Original design was wrong because: it took what stands at the end of the file for finished. For a line that has no end it already looked twice; a block has a beginning and an end as a line has.
+- Why there and not under the lock: TSVZ.py's first form waited where the rows were already taken, and a kill or a file put in this one's place meanwhile lost them. A wait that holds nothing needs no guard.
+- Lesson: wait before you hold, open or promise anything; who already holds others' work does not wait.
+
+## 2026-12-31 A list's last line without its end is taken as in 0.2.16 again
+- Changed: nothing that was released. While 0.2.17 was built such a line was left, and then a list's only job alone waited for, until the list had been still for 30 ms. Both went out again.
+- Why we had to change it back: both were made for a script that writes a job with two commands, which was taken half, and each broke another. The first joined the line to a job that a worker put back with `echo "$job" >>`:
+  in 32 of 96 lists written by `'\n'.join(jobs)`, with 0.2.16 in 1. The second lost jobs beside `printf '\njob' >>` with four workers: 26 of 14,505, with 0.2.16 none of 14,808.
+- Original design was wrong because: it was not. A program between two writes and a finished list leave the same bytes, and want opposite answers.
+- Lesson: before the first change of a rule that has to guess what another program means, run every script that works today by every rule, the released version first, with one worker and with several. What is worse in one of them is not built: the
+  scripts get a way to say what they mean instead (`tsvz append`).
+
+## 2027-01-01 On NFS the write lock leaves out the last byte that a file can have
+- Changed: on NFS the lock on a file that is written covers every byte but the last one that a file can have (`l_len` is the largest `off_t`, not 0). It meets every lock of older versions and of TSVZ.py as before.
+- Why we had to change: with two hosts on one NFS share rows that were told as written were gone under zero bytes, 40 of 283,860. Linux's NFS client takes a write lock on the whole file for a promise that its pages are
+  right, and sends them whole, also where it has not seen what another host has appended.
+- Original design was wrong because: it took the widest lock for the safest. What a lock covers also tells a network file system what it may do with what it keeps.
+- Lesson: the range of a lock also tells a network file system what it may do with what it keeps, and each file system reads it in its own way (AFS keeps any lock but one on the whole file on its own host): change it only where it was run, and run two hosts beside each other before a store on a share is called safe.

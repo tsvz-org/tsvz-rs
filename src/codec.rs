@@ -564,14 +564,14 @@ fn judge<S: Source + ?Sized>(
 }
 
 /// Whether the text of the compressed part `src`, `size` bytes long, ends within a line, which what is
-/// appended would go on. Read from the end: the last member, but for empty ones, has the text's last byte;
-/// one that is damaged ends its unfinished line itself ([`Item::Break`]). It holds a page and [`ROOM`]
+/// appended would go on; None where its last member is not whole, or something else stands behind it: a damaged one ends its unfinished line
+/// itself ([`Item::Break`]). Read from the end: the last member, but for empty ones, has the text's last byte. It holds a page and [`ROOM`]
 /// of a member's output, however large the member.
 pub(crate) fn ends_within_line<S: Source + ?Sized>(
     codec: Codec,
     src: &S,
     size: u64,
-) -> io::Result<bool> {
+) -> io::Result<Option<bool>> {
     let magic = codec.magic();
     let mut page = vec![0u8; PAGE];
     let mut out = Vec::new();
@@ -598,14 +598,14 @@ pub(crate) fn ends_within_line<S: Source + ?Sized>(
                 _ => past,
             };
             match last {
-                _ if past < end => return Ok(false), // what is behind it is damaged
-                Some(b) => return Ok(b != b'\n'),
+                _ if past < end => return Ok(None), // what is behind it is damaged
+                Some(b) => return Ok(Some(b != b'\n')),
                 None => end = start,
             }
         }
         before = at;
     }
-    Ok(false)
+    Ok((end == 0).then_some(false))
 }
 
 /// Where the member at `pos` ends, and the last byte of its text, if it has any; None where it does not
@@ -856,17 +856,17 @@ pub(crate) fn limited() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
     thread_local! {
         /// How often a decoder in this thread was fed.
-        pub(super) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(crate) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// How often `act` feeds a decoder: what a time says only on a machine that is not busy.
-    fn steps(act: impl FnOnce()) -> usize {
+    pub(crate) fn steps(act: impl FnOnce()) -> usize {
         let before = STEPS.get();
         act();
         STEPS.get() - before
@@ -1472,15 +1472,15 @@ mod tests {
             let padding = vec![0u8; PAGE + 1 - open.len()];
             parts.push([&m(b"b\t2\n")[..], &open, &padding].concat());
             for (i, part) in parts.iter().enumerate() {
-                let read = items(codec, part)
-                    .iter()
-                    .fold(false, |open, item| match item {
-                        Item::Data(text) => text.last().map_or(open, |&b| b != b'\n'),
-                        Item::Break => false,
-                        _ => open,
-                    });
+                let all = items(codec, part);
+                let read = all.iter().fold(false, |open, item| match item {
+                    Item::Data(text) => text.last().map_or(open, |&b| b != b'\n'),
+                    Item::Break => false,
+                    _ => open,
+                });
+                let whole = all.last().is_none_or(|item| matches!(item, Item::Data(_)));
                 let told = ends_within_line(codec, &part[..], part.len() as u64).unwrap();
-                assert_eq!(told, read, "{codec:?}, {i}");
+                assert_eq!(told, whole.then_some(read), "{codec:?}, {i}");
             }
         }
     }
