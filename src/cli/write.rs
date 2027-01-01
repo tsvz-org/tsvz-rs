@@ -52,8 +52,8 @@ pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
     Ok(())
 }
 
-/// The wait of [`ready`] for a command `op` on `store`: how long the compressed part was as it ended, 0 where there is none. None where nothing is ever waited for: a store
-/// that a server keeps, or an `.lzma` part. The command then looks for no block, also under the lock ([`Writer::behind`]).
+/// The wait of [`ready`] for a command `op` on `store`: how long the compressed part was as it ended, 0 where there is no part yet. None where nothing is waited for: a store
+/// that a server keeps, an `.lzma` part, a plain one. The command then looks for no block, also under the lock ([`Writer::behind`]).
 fn rest(store: &Path, op: &str, format: Format, warn: &WarnFn) -> Option<u64> {
     let takes = match op {
         "delete" | "pop" | "popitem" => true,
@@ -81,8 +81,12 @@ fn rest(store: &Path, op: &str, format: Format, warn: &WarnFn) -> Option<u64> {
         let last = named
             .filter(|part| (rewrites || part.codec.is_none()) && part.path.is_file())
             .or_else(|| parts::list(store).ok()?.pop());
-        let Some((path, codec)) = last.and_then(|part| Some((part.path, part.codec?))) else {
-            return Some(0);
+        let Some(part) = last else {
+            return Some(0); // (no part yet: a first block can begin before the write)
+        };
+        // Nothing to wait for in a plain part. It can be the store's own file beside a newer compressed part, which is the one written to: that one is not looked at then, as in 0.2.17.
+        let (path, Some(codec)) = (part.path, part.codec) else {
+            return None;
         };
         // (`lzma -c >>` writes the older format, in which nothing tells, from the end, where a member begins: beside such a program no look finds a whole one)
         if path
@@ -93,7 +97,7 @@ fn rest(store: &Path, op: &str, format: Format, warn: &WarnFn) -> Option<u64> {
         }
         let file = File::open(&path).and_then(|file| Ok((file.metadata()?, file)));
         let Ok((now, file)) = file else {
-            return Some(0);
+            return None;
         };
         let age = now.modified().ok().and_then(|at| at.elapsed().ok());
         let mut rests = age.is_some_and(|age| age >= 2 * inplace::LONGEST);
@@ -763,6 +767,126 @@ mod tests {
                 text.extend_from_slice(&data);
             }
             assert_eq!(String::from_utf8(text).unwrap(), now, "{all:?}");
+        }
+    }
+
+    /// Add `bytes` to the file at `path`, as a program that takes no lock does.
+    fn adds(path: &Path, bytes: &[u8]) {
+        let mut file = File::options().append(true).open(path).unwrap();
+        std::io::Write::write_all(&mut file, bytes).unwrap();
+    }
+
+    /// Run the command `args` (its store `p` behind the operation) beside a program that does `comes` at each step that it is told of: how often the command went back for a block.
+    fn beside(args: &[&str], p: &Path, mut comes: impl FnMut(&str) + 'static) -> usize {
+        let all = [&args[..1], &[p.to_str().unwrap()], &args[1..]].concat();
+        let mut ctx = command(&all);
+        ready(&mut ctx).unwrap();
+        let waited = Rc::new(Cell::new(0));
+        let seen = waited.clone();
+        crate::write::another_program(move |at| {
+            seen.set(seen.get() + usize::from(at == "waited"));
+            assert!(seen.get() < 10, "it goes back for ever");
+            comes(at);
+        });
+        assert_eq!(ctx.on_files().unwrap(), 0, "{all:?}");
+        crate::write::another_program(|_| ());
+        waited.get()
+    }
+
+    #[test]
+    fn a_command_beside_a_plain_file_of_the_store_s_own_name_waits_for_nothing() {
+        // A numbered compressed part beside it is the one written to, and the wait looks at the plain file, where there is nothing to wait for: the write went round for ever.
+        let block = |rows: &str| codec::encode_member(Codec::Gzip, rows.as_bytes()).unwrap();
+        // (cut short, as a killed `gzip -c >>` leaves it)
+        let part = [&block("b\t2\n")[..], &block("c\t3\n")[..9]].concat();
+        for args in [
+            &["set", "x", "1"][..],
+            &["setdefault", "x", "1"],
+            &["popitem", "first"],
+            &["delete", "a"],
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("s.tsvz");
+            std::fs::write(&p, "a\t1\n").unwrap();
+            std::fs::write(dir.path().join("s.tsvz.7.gz"), &part).unwrap();
+            assert_eq!(beside(args, &p, |_| ()), 0, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_goes_back_for_a_block_three_times_at_most() {
+        // Beside a program whose next line had begun each time the command came it went back for ever: a `popitem` read the store anew each time, and met the next one.
+        let block = |rows: &str| codec::encode_member(Codec::Gzip, rows.as_bytes()).unwrap();
+        for args in [
+            &["popitem", "first"][..],
+            &["pop", "a"],
+            &["setdefault", "x", "1"],
+            &["delete", "a"],
+            &["set", "x", "1"],
+        ] {
+            for name in ["s.tsvz.gz", "s.tsv.gz"] {
+                let dir = tempfile::tempdir().unwrap();
+                let p = dir.path().join(name);
+                std::fs::write(&p, block("a\t1\n")).unwrap();
+                let came = Rc::new(Cell::new(0));
+                let (file, count, mut half) = (p.clone(), came.clone(), false);
+                // The beginning of a line has come as each turn opens the part, and its end comes as the command waits for it.
+                let waited = beside(args, &p, move |at| match at {
+                    "opened" if !half => {
+                        half = true;
+                        count.set(count.get() + 1);
+                        adds(&file, &block(&format!("k{}\tv", count.get())));
+                    }
+                    "waits" if half => {
+                        half = false;
+                        adds(&file, &block("\n"));
+                    }
+                    _ => {}
+                });
+                assert_eq!(waited, 3, "{args:?} {name}");
+                // (no line of the program's is cut: the fourth write has a line end in front)
+                let mut text = Vec::new();
+                for item in codec::items(Codec::Gzip, &std::fs::read(&p).unwrap()).unwrap() {
+                    if let codec::Item::Data(data) = item {
+                        text.extend_from_slice(&data);
+                    }
+                }
+                let text = String::from_utf8(text).unwrap();
+                assert!(
+                    came.get() >= 4
+                        && (1..=came.get()).all(|n| text.contains(&format!("k{n}\tv\n"))),
+                    "{args:?} {name}: {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_whole_block_that_comes_while_a_batch_is_compressed_stays_in_front_of_it() {
+        // A large batch into a loose compressed file was compressed anew, under the lock, for each small block that came meanwhile: beside a program that added one every few
+        // milliseconds it never ended.
+        let block = |rows: &str| codec::encode_member(Codec::Gzip, rows.as_bytes()).unwrap();
+        for (name, comes, turns) in [
+            ("s.tsv.gz", "k\tv\n", 0),
+            ("s.tsvz.gz", "k\tv\n", 0),
+            // (the line end first, as `printf "\njob" | gzip -c >>` writes it: a loose file's batch begins with one too)
+            ("s.tsv.gz", "\nk\tv", 0),
+            // (a strict store's begins with none here, and behind this block it would be joined to its line)
+            ("s.tsvz.gz", "\nk\tv", 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(name);
+            std::fs::write(&p, block("a\t1\n")).unwrap();
+            let file = p.clone();
+            let waited = beside(&["set", "x", "1"], &p, move |at| {
+                if at == "encoded" {
+                    adds(&file, &block(comes));
+                }
+            });
+            assert_eq!(waited, turns, "{name} {comes:?}");
+            let store = Store::open(&p, crate::Options::default()).unwrap();
+            let damaged = store.incomplete() || store.lossy().is_some();
+            assert_eq!((store.len(), damaged), (3, false), "{name} {comes:?}");
         }
     }
 

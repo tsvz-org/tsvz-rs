@@ -463,12 +463,16 @@ pub struct Writer {
     fsync: bool,
     warn: Option<WarnFn>,
     dirs: parts::DirTrust,
-    /// Of a command: how long the active compressed part was as its wait for a block ended, and that wait ([`Writer::behind`]).
-    rest: Option<(u64, Box<Rest>)>,
+    /// Of a command: how long the active compressed part was as its wait for a block ended, how many more times it goes back to that wait, and the wait ([`Writer::behind`]).
+    rest: Option<(u64, u32, Box<Rest>)>,
 }
 
 /// Waits for a block that another program is writing into a store: how long the part was as that ended; None where nothing is waited for any more.
 type Rest = dyn Fn() -> Option<u64> + Send + Sync;
+
+/// How many times in all an append goes back to its wait for a block, before it writes as the part is then, as 0.2.17 does at once. Beside a program whose blocks end within lines without a pause a
+/// `popitem`, which reads the store anew each time, never ended, nor did a large `append -` beside one that writes the line end first. Three, as the wait itself takes three such looks and blocks.
+const GO_BACKS: u32 = 3;
 
 impl Writer {
     pub fn open(store: impl AsRef<Path>) -> Result<Writer, Error> {
@@ -485,11 +489,11 @@ impl Writer {
         })
     }
 
-    /// Have `wait` go on, which found the active compressed part at rest as it was `rest` bytes long, where a block has begun since. (Neither this library nor a server waits:
-    /// others stand behind them.)
+    /// Have `wait` go on, which found the active compressed part at rest as it was `rest` bytes long, where a block has begun since, [`GO_BACKS`] times at the most. (Neither this
+    /// library nor a server waits: others stand behind them.)
     #[cfg(feature = "cli")]
     pub(crate) fn behind(mut self, rest: u64, wait: Box<Rest>) -> Writer {
-        self.rest = Some((rest, wait));
+        self.rest = Some((rest, GO_BACKS, wait));
         self
     }
 
@@ -595,7 +599,7 @@ impl Writer {
         // before found it, a name that opens another file than it names). So an append waits as long as
         // others go on, as it does for the lock. Only a store with no part yet is created: a part's name
         // is never made anew once it has gone.
-        let mut unsettled: Option<End> = self.rest.as_ref().map(|(rest, _)| (*rest, None));
+        let mut unsettled: Option<End> = self.rest.as_ref().map(|(rest, ..)| (*rest, None));
         // Where the name did not lead to the file that it opened: the stamps of that file and of what the
         // name led to, and since when they have been so.
         let mut elsewhere: Option<([Option<parts::Stamp>; 2], Instant)> = None;
@@ -800,11 +804,23 @@ impl Writer {
                         stored(text, batch, &part)?
                     }
                 };
-                // (one that began during that look, which takes as long as the last block is large)
+                // (one that began during that look, which takes as long as the last block is large, or while a loose file's batch was compressed)
                 meanwhile("encoded");
-                let begun = || file.metadata().is_ok_and(|now| now.len() != start);
-                if self.rest.is_some() && part.codec.is_some() && begun() {
-                    return Ok(Turn::Unsettled((start, None)));
+                let mut start = start;
+                if let (Some(_), Some(codec)) = (&self.rest, part.codec) {
+                    let now = file.metadata().map_err(io)?.len();
+                    if now != start {
+                        // What came whole stays in front of this batch, which is then not compressed anew for it: where its text ends a line, or the batch begins with one, as a
+                        // loose file's does (`printf "\njob" | gzip -c >>` writes the line end first, and no block of it ends a line).
+                        let came = codec::ends_within_line(codec, &file, now);
+                        if start == 0
+                            || now < start
+                            || !matches!(came, Ok(Some(within)) if open || !within)
+                        {
+                            return Ok(Turn::Unsettled((start, None)));
+                        }
+                        start = now;
+                    }
                 }
                 let ask = !guard.classic(); // (closing a copy of the descriptor would let go of that lock)
                 Writer::write_batch(&file, path, &bytes, start, batch.fsync, ask)?;
@@ -842,18 +858,17 @@ impl Writer {
                 Turn::Nothing => return Ok(None),
                 Turn::Unsettled(end) => {
                     meanwhile("waited");
-                    let found = match &self.rest {
-                        Some((_, wait)) if part.codec.is_some() => Some(wait()),
-                        _ => None,
-                    };
-                    unsettled = Some(match found {
-                        Some(Some(rest)) => (rest, None),
-                        // (nothing is waited for there any more: written as the next look finds it)
-                        Some(None) => {
-                            self.rest = None;
-                            end
-                        }
-                        None => {
+                    unsettled = Some(match self.rest.take() {
+                        Some((_, left, wait)) if part.codec.is_some() => match wait() {
+                            // After the last time, or where nothing is waited for there any more, it is written as the part is then.
+                            Some(rest) => {
+                                self.rest = (left > 1).then_some((rest, left - 1, wait));
+                                (rest, None)
+                            }
+                            None => end,
+                        },
+                        other => {
+                            self.rest = other;
                             std::thread::sleep(HOLD_STILL);
                             end
                         }
