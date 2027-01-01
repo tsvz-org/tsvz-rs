@@ -578,7 +578,7 @@ mod tests {
             const F_OFD_GETLK: libc::c_int = 36;
             let mut asks = || {
                 fl.l_type = libc::F_WRLCK as _;
-                (fl.l_start, fl.l_len) = (0, 0);
+                (fl.l_start, fl.l_len, fl.l_pid) = (0, 0, 0);
                 let got = unsafe { libc::fcntl(other.as_raw_fd(), F_OFD_GETLK, &mut fl) };
                 assert_eq!(got, 0);
                 (fl.l_type == libc::F_WRLCK as _, fl.l_start, fl.l_len)

@@ -96,7 +96,7 @@ on a big one through `tsvz serve`. A loose file of one column is rewritten for e
 queue in two.
 
 Add jobs to a list that workers take from with `tsvz append` (`... | tsvz append jobs.tsv -`): it
-takes the lock, and none is lost (on an NFS share that several hosts write to [hardly ever one](docs/limitations.md#on-nfs-a-row-can-be-lost-where-two-hosts-write-to-one-store-at-the-same-moment)). A shell's `>>` can lose one as a `pop` cuts the list. With `>>`, end
+takes the lock, and none is lost (on an NFS share whose list workers on other hosts take from [up to 1 in 1,000](docs/limitations.md#on-nfs-a-row-can-be-lost-where-two-hosts-write-to-one-store-at-the-same-moment)). A shell's `>>` can lose one as a `pop` cuts the list. With `>>`, end
 each job with its line end, a list's last one too (`echo "$job" >> jobs.tsv`): a last line that has no end
 yet can be taken for a job as soon as its program pauses, or be joined to the next job that is added.
 `find`, `grep -rl` and `awk` write in blocks that end within a line, so beside `find ... >> jobs.tsv`
