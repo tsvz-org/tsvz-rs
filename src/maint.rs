@@ -2073,8 +2073,8 @@ fn kept_changing(store: &Path) -> Error {
 /// leaves, and a text that ends within a line is waited for, as the rest of that line can come in the next member (bgzip, pbzip2 and pzstd end one
 /// anywhere): until it stands still for [`HOLD_STILL`] or what comes begins with a line end, [`LONGEST`](inplace::LONGEST) at most, then None. In a plain
 /// one it is the last line without its end, which is left to its program. Where nobody else has the file open that program is gone, and all that is there
-/// counts, a member that is not all there as damage, a line without its end once the file has been still for [`JUST_WRITTEN`]. On a disk of this host's own where no lease
-/// tells whether somebody has ([`inplace::alone_or_not`]) such a line is left too; on a share and on a Mac, where none is asked for, it counts at once, as up to 0.2.15: a wait
+/// counts, a member that is not all there as damage, a line without its end where another job stands in front of it, or once the file has been still for [`JUST_WRITTEN`] ([`take_out`]). So it is on a
+/// disk of this host's own where no lease tells whether somebody has ([`inplace::alone_or_not`]); on a share and on a Mac, where none is asked for, it counts at once, as up to 0.2.15: a wait
 /// for each took two thirds of the jobs a second, and the job that came meanwhile, left without its end, could be joined to the next. (A member that a killed program left
 /// there stays until another stands behind it.) So a `pop` ends beside a program that goes on appending, whatever it writes.
 /// The second figure is where the file ends with a line that is left to its program; else it is the first again. `again`: a second try, as that line went on
@@ -2130,7 +2130,7 @@ fn list_end(file: &File, codec: Option<Codec>, again: bool) -> io::Result<Option
     Ok(Some((if left { open } else { size }, size)))
 }
 
-/// How long a job list has to have been still for its last line without an end to be a job (TSVZ.py's since 5.38).
+/// How long a job list has to have been still for its only job to be taken without its line end: a program can write one in two commands (`printf job >> list; echo "$n" >> list`).
 #[cfg(feature = "cli")]
 const JUST_WRITTEN: Duration = Duration::from_millis(30);
 
@@ -2169,17 +2169,17 @@ pub(crate) fn take_out(
             let Some((mut end, open)) = list_end(&file, codec, at > 0).map_err(io)? else {
                 return Err(kept_changing(store));
             };
-            // A line of several cells counts at once where nobody is known to hold the file, as up to 0.2.16: left as the first line it would set that many columns,
-            // and each later job of one cell be a deletion (loose::WithoutPlan puts a line in front of one that counts).
-            if open > end && at == 0 {
-                let line = inplace::bytes_at(&file, end, (open - end).min(4096) as usize);
-                if line.map_err(io)?.contains(&d)
-                    && !matches!(inplace::alone_or_not(&file), Some(None))
-                {
-                    end = open;
-                }
+            let mut names = keys(end)?;
+            // (behind another job it counts at once where nobody is known to hold the file, as up to 0.2.16. Left there until the list had been still, it stayed there as long as
+            // workers took jobs without a pause, and the job that one of them put back with `echo "$job" >> list` was joined to it)
+            if !names.is_empty()
+                && open > end
+                && at == 0
+                && !matches!(inplace::alone_or_not(&file), Some(None))
+            {
+                end = open;
+                names = keys(end)?;
             }
-            let names = keys(end)?;
             if !names.is_empty() || open == end {
                 break (end, open, names);
             }
@@ -4278,16 +4278,33 @@ mod tests {
 
     #[cfg(all(feature = "cli", target_os = "linux"))]
     #[test]
+    fn a_job_that_a_shell_adds_after_the_first_popitem_is_not_joined_to_the_last_line() {
+        // ('\n'.join(jobs), and a worker that puts a failed job back with `echo "$job" >> list`) Left for 30 ms behind each write, the last line stayed there while workers
+        // took jobs without a pause, and the two were given as one.
+        parts::LEASES.with(|leases| leases.set(true));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("jobs.tsv");
+        fs::write(&p, "a\nb\nc").unwrap();
+        let mut keys = |end| {
+            let text = fs::read_to_string(&p).unwrap();
+            let last = text[..end as usize].lines().next_back();
+            Ok(last.map(str::to_string).into_iter().collect())
+        };
+        take_out(&p, &opts(), &mut false, &mut keys, &|_| ()).unwrap();
+        unlocked(&p, "again\n")();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "a\nb\nagain\n");
+        parts::LEASES.with(|leases| leases.set(false));
+    }
+
+    #[cfg(all(feature = "cli", target_os = "linux"))]
+    #[test]
     fn a_list_s_wide_last_line_that_was_just_written_sets_no_columns() {
         // Left as the only line it made the list one of two columns: a job of one cell that came next was a deletion, and never given.
         parts::LEASES.with(|leases| leases.set(true));
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("jobs.tsv");
         fs::write(&p, "a\nb\tx").unwrap();
-        let mut keys = |end| {
-            assert_eq!(end, 5);
-            Ok(vec!["a".to_string()])
-        };
+        let mut keys = |_| Ok(vec!["a".to_string()]);
         take_out(&p, &opts(), &mut false, &mut keys, &|_| ()).unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "b\nb\tx");
         parts::LEASES.with(|leases| leases.set(false));
