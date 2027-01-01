@@ -8,7 +8,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "cli")]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::escape;
 use crate::inplace::{self, Beside, Form, New};
@@ -2073,10 +2073,10 @@ fn kept_changing(store: &Path) -> Error {
 /// leaves, and a text that ends within a line is waited for, as the rest of that line can come in the next member (bgzip, pbzip2 and pzstd end one
 /// anywhere): until it stands still for [`HOLD_STILL`] or what comes begins with a line end, [`LONGEST`](inplace::LONGEST) at most, then None. In a plain
 /// one it is the last line without its end, which is left to its program. Where nobody else has the file open that program is gone, and all that is there
-/// counts, a member that is not all there as damage, a line without its end where another job stands in front of it, or once the file has been still for [`JUST_WRITTEN`] ([`take_out`]). So it is on a
-/// disk of this host's own where no lease tells whether somebody has ([`inplace::alone_or_not`]); on a share and on a Mac, where none is asked for, it counts at once, as up to 0.2.15: a wait
-/// for each took two thirds of the jobs a second, and the job that came meanwhile, left without its end, could be joined to the next. (A member that a killed program left
-/// there stays until another stands behind it.) So a `pop` ends beside a program that goes on appending, whatever it writes.
+/// counts, a member that is not all there as damage. Where no lease tells whether somebody has ([`inplace::alone_or_not`]), a line without its end counts at once, as up to 0.2.15: a wait
+/// for each took two thirds of the jobs a second, and the job that came meanwhile, left without its end, could be joined to the next. (Nor is a line left for a while after the last
+/// write: a job that a worker put back with `echo "$job" >> list` was joined to it. Nor is a list's only job waited for: beside `printf '\njob' >> list` the rewrite then began just as the next one
+/// came, and jobs were lost.) (A member that a killed program left there stays until another stands behind it.) So a `pop` ends beside a program that goes on appending, whatever it writes.
 /// The second figure is where the file ends with a line that is left to its program; else it is the first again. `again`: a second try, as that line went on
 /// under the first one: it is left then, whatever a lease tells.
 #[cfg(feature = "cli")]
@@ -2118,27 +2118,10 @@ fn list_end(file: &File, codec: Option<Codec>, again: bool) -> io::Result<Option
     let Some(open) = line.filter(|line| *line < size) else {
         return Ok(Some((size, size)));
     };
-    // Somebody has it open, or can come back to it, as a program can write a job in two commands (`printf job >> list; echo "$n" >> list`): only where there is
-    // nothing to take in front of that line, or it reads as what is taken, it is a job ([`take_out`]; what comes next shows whether it goes on: inplace::goes_on).
-    let left = again
-        || match inplace::alone_or_not(file) {
-            Some(None) => true,
-            None => parts::local(file),
-            // (one of more than a page does not go over the old content in one page: a kill can cut it short)
-            Some(Some(_alone)) => size - open <= 4096 && just_written(file)?.is_some(),
-        };
+    // Somebody has it open: only where there is nothing to take in front of that line, or it reads as what is taken, it is a job as it stands (what comes next
+    // shows whether it goes on: inplace::goes_on).
+    let left = again || matches!(inplace::alone_or_not(file), Some(None));
     Ok(Some((if left { open } else { size }, size)))
-}
-
-/// How long a job list has to have been still for its only job to be taken without its line end: a program can write one in two commands (`printf job >> list; echo "$n" >> list`).
-#[cfg(feature = "cli")]
-const JUST_WRITTEN: Duration = Duration::from_millis(30);
-
-/// How long it is until then, by the file's time; None where it has been still as long.
-#[cfg(feature = "cli")]
-fn just_written(file: &File) -> io::Result<Option<Duration>> {
-    let age = file.metadata()?.modified()?.elapsed().ok();
-    Ok(age.and_then(|age| JUST_WRITTEN.checked_sub(age)))
 }
 
 /// Rewrite a loose file of one column without the lines of some keys (its `delete`, `pop` and
@@ -2164,34 +2147,16 @@ pub(crate) fn take_out(
             file => file?,
         };
         let held = lock_to_read(&file, store)?;
-        let (io, start) = (|e| Error::io(store, e), Instant::now());
-        let (mut end, open, names) = loop {
-            let Some((mut end, open)) = list_end(&file, codec, at > 0).map_err(io)? else {
-                return Err(kept_changing(store));
-            };
-            let mut names = keys(end)?;
-            // (behind another job it counts at once where nobody is known to hold the file, as up to 0.2.16. Left there until the list had been still, it stayed there as long as
-            // workers took jobs without a pause, and the job that one of them put back with `echo "$job" >> list` was joined to it)
-            if !names.is_empty()
-                && open > end
-                && at == 0
-                && !matches!(inplace::alone_or_not(&file), Some(None))
-            {
-                end = open;
-                names = keys(end)?;
-            }
-            if !names.is_empty() || open == end {
-                break (end, open, names);
-            }
-            // (nothing to take in front of the line whose end is still to come: that one can be it, once the file is still)
-            let names = keys(open)?;
-            match just_written(&file).map_err(io)? {
-                Some(wait) if !names.is_empty() && start.elapsed() < inplace::LONGEST => {
-                    std::thread::sleep(wait)
-                }
-                _ => break (open, open, names),
-            }
+        let io = |e| Error::io(store, e);
+        let Some((mut end, open)) = list_end(&file, codec, at > 0).map_err(io)? else {
+            return Err(kept_changing(store));
         };
+        let mut names = keys(end)?;
+        if names.is_empty() && open > end {
+            // (nothing to take in front of the line whose end is still to come: that one can be it)
+            end = open;
+            names = keys(end)?;
+        }
         let first = names.first().cloned().unwrap_or_default();
         let plan = loose::WithoutPlan::new(d, names.into_iter().collect());
         let line = inplace::bytes_at(&file, end, (open - end) as usize);
@@ -3749,7 +3714,6 @@ mod tests {
             (false, "jo", &[7], "job1\n"),
         ] {
             fs::write(&p, "job1\njo").unwrap();
-            std::thread::sleep(JUST_WRITTEN * 2); // (one that nobody has open is a job once it is still)
             let _open = open.then(|| File::open(&p).unwrap());
             let mut seen = Vec::new();
             let mut keys = |end| {
@@ -3765,9 +3729,8 @@ mod tests {
 
     #[test]
     #[cfg(all(feature = "cli", target_os = "linux"))]
-    fn where_the_system_gives_no_lease_a_last_line_is_left_only_while_there_is_another_job() {
-        // (`fs.leases-enable=0`, or another user's file: TSVZ.py's rule since 5.38) The refusal was once taken for a program that has the list open, and the job was
-        // left for good.
+    fn where_the_system_gives_no_lease_a_last_line_is_a_job_at_once() {
+        // (`fs.leases-enable=0`, or another user's file) The refusal was once taken for a program that has the list open, and the job was left for good.
         crate::parts::LEASES.with(|leases| leases.set(true));
         lock::NO_LEASES.set(true);
         let dir = tempfile::tempdir().unwrap();
@@ -3775,7 +3738,7 @@ mod tests {
         fs::write(&p, "job1\njo").unwrap();
         assert_eq!(
             list_end(&File::open(&p).unwrap(), None, false).unwrap(),
-            Some((5, 7))
+            Some((7, 7))
         );
         fs::write(&p, "jo").unwrap();
         let mut keys = |end| {
@@ -3820,8 +3783,9 @@ mod tests {
 
     #[test]
     #[cfg(all(feature = "cli", target_os = "linux"))]
-    fn a_last_line_of_another_users_list_is_left_while_there_is_another_job() {
-        // No lease of it is ever had, so that a refusal says nothing of who has it open: one look tells. (It takes root, which alone can be another user for a while.)
+    fn a_last_line_of_another_users_list_is_a_job_at_once() {
+        // No lease of it is ever had, so that a refusal says nothing, as on a share: it was waited for, 10 ms for each `popitem`, and a list that `printf '\njob'` filled
+        // was emptied at a third of the pace. (It takes root, which alone can be another user for a while.)
         // SAFETY: the call only reads.
         if unsafe { libc::geteuid() } != 0 {
             return;
@@ -3842,7 +3806,7 @@ mod tests {
             });
             (list_end(&file, None, false).unwrap(), looks.get())
         });
-        assert_eq!(end.join().unwrap(), (Some((5, 7)), 1));
+        assert_eq!(end.join().unwrap(), (Some((7, 7)), 1));
     }
 
     #[test]
@@ -4224,63 +4188,9 @@ mod tests {
 
     #[cfg(all(feature = "cli", target_os = "linux"))]
     #[test]
-    fn a_list_s_last_line_without_its_end_is_a_job_once_the_file_is_still() {
-        // A job that a program writes in two commands (`printf job >> list; echo "$n" >> list`) was given half, as nobody has the file open between the two.
-        parts::LEASES.with(|leases| leases.set(true));
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("jobs.tsv");
-        let written = |text: &str| fs::write(&p, text).unwrap();
-        let end = || {
-            list_end(&File::open(&p).unwrap(), None, false)
-                .unwrap()
-                .unwrap()
-        };
-        // (just written: left where there is a job in front of it; this process can be held up for 30 ms, so once in ten)
-        assert!((0..10).any(|_| {
-            written("a\nb");
-            end() == (2, 3)
-        }));
-        // (the only job, whose program ends it after 10 ms, while another worker has the list open; a comment in front of it is no job)
-        for front in ["", "# jobs\n"] {
-            assert!((0..10).any(|_| {
-                written(&(front.to_string() + "b"));
-                let (_other, mut given) = (File::open(&p).unwrap(), None);
-                let mut rest = File::options().append(true).open(&p).unwrap();
-                let rest = std::thread::spawn(move || {
-                    std::thread::sleep(JUST_WRITTEN / 3);
-                    std::io::Write::write_all(&mut rest, b"7\n").unwrap();
-                });
-                let mut keys = |end| {
-                    let text = fs::read_to_string(&p).unwrap();
-                    let mut jobs = text[..end as usize].lines().filter(|l| !l.starts_with('#'));
-                    given = jobs.next_back().map(str::to_string);
-                    Ok(given.clone().into_iter().collect())
-                };
-                take_out(&p, &opts(), &mut false, &mut keys, &|_| ()).unwrap();
-                rest.join().unwrap();
-                given.as_deref() == Some("b7") && fs::read_to_string(&p).unwrap() == front
-            }));
-        }
-        written("a\nb");
-        std::thread::sleep(JUST_WRITTEN * 2);
-        assert_eq!(end(), (3, 3));
-        // A line of more than a page is taken as it stands: left, it would go over the old content in several pages, and a kill can cut it short.
-        written(&("a\n".to_string() + &"b".repeat(5000)));
-        assert_eq!(end(), (5002, 5002));
-        // Where no lease tells who has it (another user's file), it is left to its program where there is a job in front of it.
-        lock::NO_LEASES.set(true);
-        written("a\nb");
-        std::thread::sleep(JUST_WRITTEN * 2);
-        assert_eq!(end(), (2, 3));
-        lock::NO_LEASES.set(false);
-        parts::LEASES.with(|leases| leases.set(false));
-    }
-
-    #[cfg(all(feature = "cli", target_os = "linux"))]
-    #[test]
-    fn a_job_that_a_shell_adds_after_the_first_popitem_is_not_joined_to_the_last_line() {
-        // ('\n'.join(jobs), and a worker that puts a failed job back with `echo "$job" >> list`) Left for 30 ms behind each write, the last line stayed there while workers
-        // took jobs without a pause, and the two were given as one.
+    fn a_job_that_a_shell_adds_behind_a_list_without_a_last_line_end_stays_a_job_of_its_own() {
+        // ('\n'.join(jobs), and a worker that puts a failed job back with `echo "$job" >> list`) While the last line was left for 30 ms behind each write, a worker that
+        // takes jobs at once kept it there, and the two were one job.
         parts::LEASES.with(|leases| leases.set(true));
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("jobs.tsv");
@@ -4298,13 +4208,16 @@ mod tests {
 
     #[cfg(all(feature = "cli", target_os = "linux"))]
     #[test]
-    fn a_list_s_wide_last_line_that_was_just_written_sets_no_columns() {
+    fn a_wide_last_line_without_its_end_sets_no_columns() {
         // Left as the only line it made the list one of two columns: a job of one cell that came next was a deletion, and never given.
         parts::LEASES.with(|leases| leases.set(true));
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("jobs.tsv");
         fs::write(&p, "a\nb\tx").unwrap();
-        let mut keys = |_| Ok(vec!["a".to_string()]);
+        let mut keys = |end| {
+            assert_eq!(end, 5);
+            Ok(vec!["a".to_string()])
+        };
         take_out(&p, &opts(), &mut false, &mut keys, &|_| ()).unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "b\nb\tx");
         parts::LEASES.with(|leases| leases.set(false));
