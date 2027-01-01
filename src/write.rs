@@ -806,13 +806,16 @@ impl Writer {
                 if let (Some(_), Some(codec)) = (&self.rest, part.codec) {
                     let now = file.metadata().map_err(io)?.len();
                     if now != start {
-                        // What came whole stays in front of this batch, which is then not compressed anew for it: where its text ends a line, or the batch begins with one, as a
-                        // loose file's does (`printf "\njob" | gzip -c >>` writes the line end first, and no block of it ends a line).
-                        let came = codec::ends_within_line(codec, &file, now);
-                        if start == 0
-                            || now < start
-                            || !matches!(came, Ok(Some(within)) if open || !within)
-                        {
+                        // What came whole stays in front of this batch, which is then not compressed anew for it: where its text ends a line; or where it begins with one, as the
+                        // batch does (`printf "\njob" | gzip -c >>` writes the line end first, and no block of it ends a line).
+                        let stays = match codec::ends_within_line(codec, &file, now) {
+                            Ok(Some(false)) => true,
+                            Ok(Some(true)) => {
+                                open && codec::begins_a_line(codec, &file, start).unwrap_or(false)
+                            }
+                            _ => false,
+                        };
+                        if start == 0 || now < start || !stays {
                             return Ok(Turn::Unsettled((start, None)));
                         }
                         start = now;

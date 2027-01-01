@@ -501,7 +501,6 @@ pub(crate) fn whole_members<S: Source + ?Sized>(codec: Codec, src: &S) -> io::Re
 
 /// Whether what stands behind the first `end` bytes of the compressed file `src` begins with a line end, so that the text up to there ends a line: a member of a
 /// program that writes the line end first (`printf "\njob" | gzip -c >>`) does.
-#[cfg(feature = "cli")]
 pub(crate) fn begins_a_line<S: Source + ?Sized>(
     codec: Codec,
     src: &S,

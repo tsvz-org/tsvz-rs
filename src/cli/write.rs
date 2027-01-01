@@ -886,27 +886,36 @@ mod tests {
         // A large batch into a loose compressed file was compressed anew, under the lock, for each small block that came meanwhile: beside a program that added one every few
         // milliseconds it never ended.
         let block = |rows: &str| codec::encode_member(Codec::Gzip, rows.as_bytes()).unwrap();
-        for (name, comes, turns) in [
-            ("s.tsv.gz", "k\tv\n", 0),
-            ("s.tsvz.gz", "k\tv\n", 0),
+        for (name, comes, turns, rows) in [
+            ("s.tsv.gz", "k\tv\n", 0, 3),
+            ("s.tsvz.gz", "k\tv\n", 0, 3),
             // (the line end first, as `printf "\njob" | gzip -c >>` writes it: a loose file's batch begins with one too)
-            ("s.tsv.gz", "\nk\tv", 0),
+            ("s.tsv.gz", "\nk\tv", 0, 3),
             // (a strict store's begins with none here, and behind this block it would be joined to its line)
-            ("s.tsvz.gz", "\nk\tv", 1),
+            ("s.tsvz.gz", "\nk\tv", 1, 3),
+            // (a block that ends within a line and does not begin with one, as bgzip cuts them: its line goes on in the next, and the batch would cut it)
+            ("s.tsv.gz", "k\tv\nm\t", 1, 4),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join(name);
             std::fs::write(&p, block("a\t1\n")).unwrap();
-            let file = p.clone();
-            let waited = beside(&["set", "x", "1"], &p, move |at| {
-                if at == "encoded" {
+            let (file, mut came, mut rest) = (p.clone(), false, comes.ends_with('\t'));
+            let waited = beside(&["set", "x", "1"], &p, move |at| match at {
+                "encoded" if !came => {
+                    came = true;
                     adds(&file, &block(comes));
                 }
+                // (the rest of that line, as the command waits for it)
+                "waits" if came && rest => {
+                    rest = false;
+                    adds(&file, &block("7\n"));
+                }
+                _ => {}
             });
             assert_eq!(waited, turns, "{name} {comes:?}");
             let store = Store::open(&p, crate::Options::default()).unwrap();
             let damaged = store.incomplete() || store.lossy().is_some();
-            assert_eq!((store.len(), damaged), (3, false), "{name} {comes:?}");
+            assert_eq!((store.len(), damaged), (rows, false), "{name} {comes:?}");
         }
     }
 
