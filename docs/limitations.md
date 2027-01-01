@@ -115,8 +115,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   can take up to 15 s. A `pop` beside other workers can fail with `Permission denied`: run it again. 0.2.6 gave 1,398 of
   3,000 rows twice. On
   NFS, from one host, no row was given twice, and none was lost but where a command that had waited for a minute was
-  killed; two hosts: the entry "On NFS a row can be lost" below.
-- The way out: let one program write, or keep the store on a local disk, or on NFS where one host writes. A handler helps only where commands
+  killed; from 0.2.18 on two hosts can write there too.
+- The way out: let one program write, or keep the store on a local disk, or on NFS. A handler helps only where commands
   reach it (the entry above).
 - Why: each step would have to ask the server for the file's size and bytes again. 0.2.7 asks for the file's end under the
   lock, which ended most of it.
@@ -304,6 +304,25 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   out that program's newest row, exit 0: 2 of 12 in a shell (0.2.17: 6 of 12). Every version does.
 - The way out: `... | tsvz append store -`, or end each line in the block that writes it (`printf 'k\tv\n'`).
 - Why: in these stores a row is there once its line has ended, and here its end comes with the next block.
+- Revisit when: the next version.
+- Noted: 2027-01-01.
+
+### On NFS a `scrub` of a store of several parts can leave out a row that another host wrote last into one of them
+- Kind: deferred
+- What the operator sees: the parts before the newest one are read without the lock, by what the client keeps of them. Where it reads such a part just as another host appends to it, it can have zero bytes for
+  that row: the `scrub` warns of `uncommitted bytes`, leaves the row out and exits 0. The old part still holds it, unless `#_rotate_#` says `delete`. Run with a stand-in for such a client alone; every version
+  does. A store of one part is compared under the lock (0.2.18).
+- The way out: run the `scrub` on the host that writes, or on the file server.
+- Why: nothing is locked there, and only a locked file is read past what the client keeps.
+- Revisit when: the next version.
+- Noted: 2027-01-01.
+
+### On NFS `tsvz serve` can read a store of several parts whole under its lock at a `popitem`
+- Kind: deferred
+- What the operator sees: a `pop`, `popitem` or `setdefault` that `tsvz serve` answers from a store of several parts on NFS reads all parts again while it holds the lock, so that other writers wait: where the
+  last part is small beside what was just added to it, or after a request that looked at the files without the lock (with 100 MB of text 0.8 to 1.1 s at each `popitem`, 0.2.17: none; run with a stand-in for NFS).
+- The way out: keep such a store in one plain part.
+- Why: what the server followed without the lock is not trusted under it, and the earlier parts cannot be compared, only read again.
 - Revisit when: the next version.
 - Noted: 2027-01-01.
 

@@ -155,43 +155,35 @@ lists those choices, says it departs. Benchmarks against TSVZ.py are in [bench/R
 
 ## Upgrading to 0.2.18 from 0.2.17
 
-Upgrade if programs on more than one host write to one store on an NFS share, or take rows or jobs from it, and do so on each host that writes. Upgrade too if programs append to a store with `>>`
-(`prog >> store &`, `gzip -c rows >> store`, or with bgzip, pbzip2 or pzstd) while `tsvz` commands write to it or a `scrub` runs. The store format, handler protocol and documented library API
-are as before. Restart a running `tsvz serve`.
+Upgrade if programs on more than one host write to one store on an NFS share, or take rows or jobs from it: each host that writes needs 0.2.18 (TSVZ.py: 5.39). Upgrade too if programs append to a store
+with `>>` while `tsvz` commands write to it or a `scrub` runs. The store format, handler protocol and documented library API are as before. Restart a running `tsvz serve`.
 
 **Worse than in 0.2.17:**
 
-- On NFS a `pop`, `popitem` or `setdefault` reads the store from the server once more, under the lock: with 100 MB it holds that for 0.3 s (0.2.17: 0.02), with 1 MB as long as before.
-- Beside a program that appends to a compressed store, a command in a store of two or more columns waits for up to 1 s where the last block ends within a line, which goes on in the next one: beside
-  bgzip before 1.17 and pbzip2, behind a block just written without a line end (`printf 'k\tv' | gzip -c >> store`), and beside a loop that writes the line end first
-  (`printf "\nk\tv" | gzip -c >> store`: where it never paused four workers' `popitem`s took 7 rows a second, 0.2.17: 90). 0.2.17 wrote at once, and cut the line in two. Lists of one column are
-  as in 0.2.17.
-- A command there that finds another block begun as it is about to write goes back to wait for it, three times at the most: a `popitem` from 500,000 rows beside blocks in pieces without a pause
-  took 2 to 4 s (0.2.17: 1 s). Four workers' `popitem`s took two thirds as many rows a second.
+- On NFS a `pop`, `popitem` or `setdefault` reads the store from the server once more, under the lock: with 100 MB it holds that for 0.3 s (0.2.17: 0.02), with 1 MB as long as before. A compressed
+  store, or one of several parts, is read whole under the lock: 1 to 1.3 s for 100 MB of text, and a `popitem` there takes twice as long (2.6 s, 0.2.17: 1.3; run with a stand-in for NFS). `tsvz serve`
+  holds the lock so at each `popitem` from a compressed store, and can from one of several parts (0.2.17: not at all).
+- In a compressed store of two or more columns a command waits for up to 1 s where the last block ends within a line, for the block that ends it: beside bgzip before 1.17 and pbzip2, where 0.2.17 cut
+  that line in two, and also where a script writes its blocks without a line end or with it in front, where 0.2.17 cut none (`printf "\nk\tv" | gzip -c >> store`; beside such a loop without a pause four
+  workers' `popitem`s took 7 rows a second, 0.2.17: 90). End each block with its line end (`printf "k\tv\n" | gzip -c >> store`), and no command waits so. Nor does one in a list of one column.
+- In a compressed store a command that finds another block begun as it is about to write goes back to wait for it, three times at the most: a `popitem` from 500,000 rows beside blocks in pieces without a
+  pause took 2 to 4 s (0.2.17: 1 s), and four workers took two thirds as many rows a second.
 
 **Better:**
 
-- **On NFS programs on several hosts can write to one store, the file server among them.** Under its lock a command now reads the file from the server, not from what the client keeps of it. In
-  0.2.17 a job that `tsvz append` had added was lost beside a `popitem` on another host (10 of 7,185), and two hosts were given the same row by `popitem` (6 of 39,956 in files of two columns) or
-  both set a key with `setdefault` (2 of 5,867). Now none of that in 912,000 rows and jobs beside a writer on the file server (CentOS 7 and Rocky 8, NFSv3 and v4.1). Between two clients, with no
-  writer on the file server, 0.2.17 lost none of 24,928 jobs and gave 1 of 9,368 rows twice; this lost none of 12,185 jobs and gave none of 3,356 rows twice (68,000 rows in all those runs).
-  Each host that writes needs 0.2.18 (TSVZ.py: 5.39). What a shell's `>>` appends there can be lost as before, and programs on NFSv4.1 can still hang for minutes, as in every version
-  ([the way out](docs/limitations.md)).
-- **A `tsvz append` beside a program that writes in blocks no longer loses its own row** (`prog >> store &`). Where a block that ends within a line came right before its write, the row went on in
-  that line and was gone, exit 0: beside 400 to 1,000 bytes every 10 to 50 ms 0.2.17 lost 150 of 1,600,000 rows in a `.tsv` file and 113 of 1,900,000 in a `.tsvz` store, now none of 1,100,000 in
-  each. So it was with every write of a command and of `tsvz serve`. And a write that fails on a full disk cuts off its own bytes alone, not what such a program had added just before.
-- Such rows stand in the file twice then: joined to the program's line, as before, and once more as lines of their own behind an empty line. `tsvz` reads two equal lines as one; `awk` and
-  `wc -l` count both. The program's own line is still broken.
-- **A block that begins while a command is at work is waited for too.** Beside blocks of 20 to 600 rows written in pieces, 0 to 30 ms apart, `set`s one after another lost 4,300 of 924,000 rows
-  (0.2.17: 76,000 of 934,000), and `popitem`s, of one worker or four, 10,200 of 1,850,000 (0.2.17: 184,000 of 1,833,000). A command that has waited three times writes into a block that has begun,
-  as 0.2.17 did; `tsvz serve` and the library do not wait.
-- **One `scrub` beside such a program is no longer refused** (`the store kept changing`, exit 1; 0.2.17 refused 1 in 10 to 1 in 5) and leaves no `.damaged-` copy of a block that is only half
-  written. It still can be beside a loop without a pause whose blocks begin with the line end (`printf "\nk\tv" | xz -c >> store`): in a `.bz2` or `.xz` file often, in `.gz` or `.zst` seldom.
-- **Beside bgzip before 1.17 and pbzip2 far fewer rows are cut in two.** These end a block anywhere, also within a line, and with 0.2.17 nearly each command that wrote beside them left one row
-  with a part of its value and a row that nobody wrote. A command now waits up to 1 s for a block that ends a line: beside bgzip 1.16 fed 20 MB of rows a second 0 of 51 `set`s cut a row (0.2.17:
-  92 of 96), at 1 MB a second, where the second is too short more often, 29 of 37 (187 of 196). `... | tsvz append store -` in place of `... | bgzip -c >> store` cuts none
-  ([docs/limitations.md](docs/limitations.md#a-command-beside-bgzip-before-117-or-pbzip2-can-cut-a-row-in-two)).
-- **A command that has waited for a block no longer stands at its message** where standard error is full and nobody reads it.
+- **On NFS programs on several hosts can write to one store, the file server among them.** Under its lock a command now reads the file from the server, not from what the client keeps of it. With 0.2.17 a
+  job that `tsvz append` had added could be lost beside a `popitem` on another host (23 of 97,157), and two hosts could be given one row (6 of 39,956) or both win a `setdefault` (2 of 5,867); now none of
+  that in 912,000 rows beside a writer on the file server, nor in 68,000 between two clients (CentOS 7 and Rocky 8, NFSv3 and v4.1). What a shell's `>>` appends there can be lost as before, and programs on
+  NFSv4.1 can still hang for minutes, as in every version ([the way out](docs/limitations.md)).
+- **A write of `tsvz` beside a program that writes in blocks (`prog >> store &`) no longer loses its own row.** 0.2.17 lost 150 of 1,600,000 where a block that ends within a line came right before
+  it: the row went on in that line. Now it is written once more behind an empty line (none lost of 2,200,000): such a row stands in the file twice, which `tsvz` reads as one, and `awk` and `wc -l`
+  count as two. The program's own line is still broken.
+- **A compressed block that begins while a command is at work is waited for too:** `set`s beside blocks written in pieces lost 4,300 of 924,000 of their rows (0.2.17: 76,000 of 934,000), `popitem`s 10,200 of
+  1,850,000 (184,000 of 1,833,000). One `scrub` beside them is no longer refused (`the store kept changing`), but for blocks that begin with the line end, and leaves no `.damaged-` copy of a block that is
+  only half written. `tsvz serve` and the library do not wait.
+- **Beside bgzip before 1.17 and pbzip2 far fewer rows are cut in two** ([docs/limitations.md](docs/limitations.md#a-command-beside-bgzip-before-117-or-pbzip2-can-cut-a-row-in-two)).
+  `... | tsvz append store -` in place of `... | bgzip -c >> store` cuts none.
+- A write that fails on a full disk cuts off its own bytes alone, and a command that has waited for a block no longer stands at its message where standard error is full and nobody reads it.
 
 ## Upgrading to 0.2.17 from 0.2.16
 
