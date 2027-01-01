@@ -2702,6 +2702,27 @@ fn a_scrub_compresses_a_store_on_several_cores() {
     assert_eq!(len, "2000\n");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_rewrite_without_room_to_hold_its_part_says_so_and_keeps_the_store() {
+    // It asked for room for the whole part at once, and ended by SIGABRT without naming the store.
+    let dir = tempfile::tempdir().unwrap();
+    // 64 MiB of one key, set again and again: a read holds a line of it, a rewrite all of it.
+    let text = format!("k\t{}\n", "v".repeat(1021)).repeat(64 << 10);
+    let store = dir.path().join("s.tsvz");
+    fs::write(&store, &text).unwrap();
+    for command in ["scrub", "clear"] {
+        let mut run = tsvz();
+        run.current_dir(dir.path()).args([command, "s.tsvz"]);
+        let out = limited(&mut run, 48 << 20).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{command}: {} {said}", out.status);
+        assert!(said.contains("s.tsvz: out of memory"), "{command}: {said}");
+        assert_eq!(fs::metadata(&store).unwrap().len(), text.len() as u64);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "{command}");
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "xz", feature = "zstd"))]
 #[test]
 fn a_store_that_there_is_no_memory_to_decode_is_not_taken_for_damaged() {
