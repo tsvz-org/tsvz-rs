@@ -28,12 +28,16 @@ fn writer(ctx: &Ctx) -> Result<Writer, Error> {
 /// beside one `popitem` wrote 212 jobs a second, with 1 ms 600; 0.2.16 691.)
 const LOOKS: Duration = Duration::from_millis(1);
 
+/// After how many blocks in a row that begin with a line end, each behind one that ends within a line, their program is taken to write the line end first (`printf "\njob" | gzip -c >>`):
+/// each line is whole then. Text that is cut at a count of bytes does so by chance: TSVZ.py measured that 3 of 1,500 waits ended so within a row of 20 bytes, none of 500 within one of 50.
+const ENDS_FIRST: u32 = 3;
+
 /// Before anything of a command that appends, or rewrites the store, is opened, locked or asked of a handler: read what a `set`, `append` or `delete` is given, and wait for a block that
 /// another program is just writing to the end of a compressed store (`gzip -c rows >> store`, in pieces), which an append or a rewrite between two of them would break, and all
 /// its rows with it. A Ctrl-C or a kill meanwhile leaves everything as it was, and a file that is put in this one's place is the one written to. (A handler never
 /// waits: it holds rows that it has taken, and others wait for it.)
 ///
-/// The last member has to be whole, or the file at rest: a killed program left that. At rest is one that nothing has come to for [`inplace::LONGEST`], or, by its time,
+/// The last member has to be whole and end a line (bgzip, pbzip2 and pzstd end one anywhere, and the rest of that line comes in the next), or the file at rest: a killed program left that. At rest is one that nothing has come to for [`inplace::LONGEST`], or, by its time,
 /// for twice that, as this can be a second old as it is set. Not waited for where lines are taken out of a file of one column: such a block stays where it is
 /// ([`maint::take_out`]).
 pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
@@ -54,6 +58,8 @@ fn rest(store: &Path, op: &str, format: Format, warn: &WarnFn) -> u64 {
     let rewrites = op == "scrub"; // (it writes the store's own file or an older part, never the newest of several)
     let begun = Instant::now();
     let (mut size, mut since, mut told) = (None, begun, false);
+    // Where the last whole block that ends within a line ends, and how many in a row begin with a line end.
+    let (mut within, mut firsts) = (None, 0);
     loop {
         // (what cannot be looked at here fails as it is written to, which says so. A compressed store's folder is listed for an append, whose newest part can be a
         // numbered one beside the store's own file, as it is for a store without that file: a plain one is not listed, which in a folder of 20,000 files would about
@@ -79,7 +85,19 @@ fn rest(store: &Path, op: &str, format: Format, warn: &WarnFn) -> u64 {
                 let end = codec::ends_within_line(codec, &file, now.len());
                 crate::write::meanwhile("decoded");
                 // (a whole member counts only if nothing has come since: another block can have begun while a large one was looked at)
-                let whole = !matches!(end, Ok(None));
+                let whole = match end {
+                    Ok(Some(true)) => {
+                        let first = |at| codec::begins_a_line(codec, &file, at).unwrap_or(false);
+                        firsts = if within.is_some_and(first) {
+                            firsts + 1
+                        } else {
+                            0
+                        };
+                        within = Some(now.len());
+                        firsts >= ENDS_FIRST
+                    }
+                    end => !matches!(end, Ok(None)),
+                };
                 let same = file.metadata().is_ok_and(|after| after.len() == now.len());
                 again = whole && !same;
                 whole && same
@@ -595,6 +613,60 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn a_command_waits_for_the_rest_of_a_line_that_comes_in_the_next_block() {
+        // (bgzip, pbzip2 and pzstd cut their text into blocks at a count of bytes) An append between the two made a row of the line's beginning and another of its rest.
+        let block = |rows: &str| codec::encode_member(Codec::Gzip, rows.as_bytes()).unwrap();
+        for (args, name, blocks, now) in [
+            (
+                &["set", "x", "1"][..],
+                "s.tsvz.gz",
+                &["a\t1\nb\t", "22\nc", "\t3\n"][..],
+                "a\t1\nb\t22\nc\t3\nx\t1\n",
+            ),
+            (
+                &["scrub"],
+                "s.tsv.gz",
+                &["a\t1\nb\t", "22\nc", "\t3\n"],
+                "a\t1\nb\t22\nc\t3\n",
+            ),
+            // (`printf "\njob" | gzip -c >>`: none of its blocks ends a line, and the fourth is not waited for)
+            (
+                &["set", "x"],
+                "jobs.tsv.gz",
+                &["a", "\nb", "\nc", "\nd", "\ne"],
+                "a\nb\nc\nd\nx\n",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(name);
+            let all = [&args[..1], &[p.to_str().unwrap()], &args[1..]].concat();
+            let mut ctx = command(&all);
+            std::fs::write(&p, block(blocks[0])).unwrap();
+            let next: Vec<Vec<u8>> = blocks[1..].iter().map(|b| block(b)).collect();
+            let (file, mut comes) = (p.clone(), next.into_iter());
+            crate::write::another_program(move |at| {
+                if at == "waits" {
+                    if let Some(next) = comes.next() {
+                        let mut file = File::options().append(true).open(&file).unwrap();
+                        std::io::Write::write_all(&mut file, &next).unwrap();
+                    }
+                }
+            });
+            ready(&mut ctx).unwrap();
+            assert_eq!(ctx.on_files().unwrap(), 0, "{all:?}");
+            crate::write::another_program(|_| ());
+            let mut text = Vec::new();
+            for item in codec::items(Codec::Gzip, &std::fs::read(&p).unwrap()).unwrap() {
+                let codec::Item::Data(data) = item else {
+                    panic!("{all:?}: damaged")
+                };
+                text.extend_from_slice(&data);
+            }
+            assert_eq!(String::from_utf8(text).unwrap(), now, "{all:?}");
+        }
+    }
+
     #[test]
     fn a_scrub_and_a_clear_wait_for_a_block_that_is_being_written() {
         // One between two pieces of a block lost the rest of the block's rows.
