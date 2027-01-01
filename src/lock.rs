@@ -567,6 +567,7 @@ mod tests {
         for (on_nfs, len) in [(true, libc::off_t::MAX), (false, 0)] {
             crate::parts::ON_NFS.with(|on| on.set(on_nfs));
             let file = OpenOptions::new().append(true).open(&path).unwrap();
+            assert_eq!(range(&file), len); // (where another test has set `WAITS`, the lock of a file on an own disk does not ask)
             let guard = lock(&file).unwrap();
             crate::parts::ON_NFS.with(|on| on.set(false));
             if guard.classic.is_some() {

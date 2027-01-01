@@ -96,7 +96,7 @@ on a big one through `tsvz serve`. A loose file of one column is rewritten for e
 queue in two.
 
 Add jobs to a list that workers take from with `tsvz append` (`... | tsvz append jobs.tsv -`): it
-takes the lock, and none is lost (on an NFS share whose list workers on other hosts take from [up to 1 in 1,000](docs/limitations.md#on-nfs-a-row-can-be-lost-where-two-hosts-write-to-one-store-at-the-same-moment)). A shell's `>>` can lose one as a `pop` cuts the list. With `>>`, end
+takes the lock, and none is lost (on an NFS share whose list workers on other hosts take from [about 1 in 1,000](docs/limitations.md#on-nfs-a-row-can-be-lost-where-two-hosts-write-to-one-store-at-the-same-moment)). A shell's `>>` can lose one as a `pop` cuts the list. With `>>`, end
 each job with its line end, a list's last one too (`echo "$job" >> jobs.tsv`): a last line that has no end
 yet can be taken for a job as soon as its program pauses, or be joined to the next job that is added.
 `find`, `grep -rl` and `awk` write in blocks that end within a line, so beside `find ... >> jobs.tsv`
@@ -169,7 +169,7 @@ and documented library API are as before. Restart a running `tsvz serve`.
   wait. A command within 2 s of a large block also reads that block (4.6 s for 250 MB of text in `.bz2`).
   A `set`, `append`, `delete`, `setdefault`, `pop` or `popitem` in a compressed store now lists its folder: 1 to 2 ms more for each in a folder of 20,000 files,
   some 10 ms in one of 100,000. One program alone that makes one `set` or `append` after another there is up to about a tenth slower.
-  None of this on a network mount of a Linux host (NFS, SMB, Lustre), nor in a `.lzma` store: there a command does not wait, as in 0.2.16.
+  None of this on a network mount of a Linux host (NFS, SMB, Lustre), nor, but for the listing, in a `.lzma` store: there a command does not wait, as in 0.2.16. On NFS each write asks the server one to three short questions more.
 - A `tsvz serve` that runs as a container's own `nobody` (user 65534), where the container has numbers for only some users, serves that user alone: others read and
   write the files themselves, with a message.
 
@@ -177,7 +177,7 @@ and documented library API are as before. Restart a running `tsvz serve`.
 
 - **A `set` or `append` on one host no longer puts zero bytes over the rows that another host has just written to the same store on an NFS share.** Up to 0.2.16 a row that `tsvz set` or `append` had written under the lock, and told as written, could
   be gone a moment later: Linux's NFS client sends whole pages while the whole file is locked, with zero bytes for what it has not seen. With four loops of `set` on the file server beside four on a client
-  40 of 283,860 rows went so from a `.tsvz.gz`, and 65 of 215,242 from a plain store. On NFS the lock leaves out the last byte that a file can have now, which ends that (none of 266,877); it goes
+  40 of 283,860 rows went so from a `.tsvz.gz`, and 65 of 215,242 from a plain store. On NFS the lock leaves out the last byte that a file can have now, which ends that (none of 266,877 in a `.tsvz.gz`); it goes
   on excluding every lock of older versions and of TSVZ.py. `tsvz verify` tells such a place in a plain `.tsvz`, `.bz2` or `.zst` store (exit 1); in a `.gz`, `.xz` or `.tsv` one often only a checksum does (exit 4).
   [Rarely a row can still be lost there](docs/limitations.md#on-nfs-a-row-can-be-lost-where-two-hosts-write-to-one-store-at-the-same-moment).
 - **A block that is being written as one of these commands begins is no longer broken,** on a disk of the host's own: the command waits until the block is whole, or
