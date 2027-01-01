@@ -472,6 +472,8 @@ thread_local! {
     pub(crate) static TORN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many times this thread compared what was read of a part ([`begins_with`]): for tests.
     pub(crate) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times this thread read a store from its first part on: for tests.
+    pub(crate) static LOADED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// What another program does once a compressed part is read for a rewrite and before it is decoded: for tests.
     pub(crate) static PACKED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     /// What another program does once a read has taken its look at a part and before it reads that: for tests.
@@ -898,6 +900,8 @@ impl Store {
         limit: Option<usize>,
         dirs: parts::DirTrust,
     ) -> Result<Store, Error> {
+        #[cfg(test)]
+        LOADED.set(LOADED.get() + 1);
         // What one read said, the next does not say again.
         let said = options.warnings.clone();
         let options = Options {
@@ -1672,14 +1676,19 @@ impl Store {
     /// Whether [`Store::refresh`] would take longer to read what the last part has more than to
     /// compare what was read of it (it does from about a tenth of that on: 100 MB are read in 0.13
     /// to 0.9 s, by the rows' length, and compared in 0.02 s), or would read the store again: not
-    /// work for the time a lock is held.
+    /// work for the time a lock is held. A compressed store on NFS that was last read under its
+    /// lock is not: it is read there again in any case, and what a refresh before that read would
+    /// take is thrown away.
     pub(crate) fn far_behind(&self) -> bool {
         let read = self.follow.offset + self.follow.tail.len() as u64;
         let last = self.parts.last().map(|p| std::fs::metadata(&p.path));
         let Some(Ok(meta)) = last else {
             return true;
         };
-        self.follow.known.is_none() || meta.len().saturating_sub(read) > read / 10
+        match &self.follow.known {
+            None => !self.follow.past,
+            Some(_) => meta.len().saturating_sub(read) > read / 10,
+        }
     }
 
     /// Whether `file` is the last part as it was last read: another can have been put in its place
