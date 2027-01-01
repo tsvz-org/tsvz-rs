@@ -304,6 +304,8 @@ fn settle(
 ) -> Result<(Plan, Store), Error> {
     let mut followed = ctx.options(scope);
     followed.once = false;
+    // (on NFS a compressed store, or one of several parts, is read again under the lock: what the first read said of it is not said twice)
+    followed.warnings = crate::error::once(followed.warnings);
     let mut store = Store::open(&ctx.store, followed)?;
     let mut writer = writer(ctx)?;
     // What a row of a one-column file needs to go: no line deletes it.
@@ -967,6 +969,38 @@ mod tests {
             let store = Store::open(&p, crate::Options::default()).unwrap();
             let damaged = store.incomplete() || store.lossy().is_some();
             assert_eq!((store.len(), damaged), (5, false), "{name}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn on_nfs_a_pop_says_a_damaged_end_once() {
+        // It reads a compressed store, or one of several parts, again under the lock, and said its warning again.
+        for names in [&["s.tsvz.gz"][..], &["s.tsvz", "s.tsvz.1"]] {
+            let dir = tempfile::tempdir().unwrap();
+            // (the last part ends in zero bytes)
+            let text = b"a\t1\nb\t2\n\0\0\0\0";
+            match names.len() {
+                1 => {
+                    let member = codec::encode_member(Codec::Gzip, text).unwrap();
+                    std::fs::write(dir.path().join(names[0]), member).unwrap();
+                }
+                _ => {
+                    std::fs::write(dir.path().join(names[0]), "z\t0\n").unwrap();
+                    std::fs::write(dir.path().join(names[1]), text).unwrap();
+                }
+            }
+            let store = dir.path().join(names[0]);
+            let mut ctx = command(&["popitem", store.to_str().unwrap()]);
+            let (say, said) = std::sync::mpsc::channel();
+            ctx.warn = std::sync::Arc::new(move |w: &Warning| say.send(w.message.clone()).unwrap());
+            ready(&mut ctx).unwrap();
+            parts::ON_NFS.with(|on| on.set(true));
+            assert_eq!(ctx.on_files().unwrap(), 0, "{names:?}");
+            parts::ON_NFS.with(|on| on.set(false));
+            let said: Vec<String> = said.try_iter().collect();
+            let of_the_end = said.iter().filter(|m| m.starts_with("ignored")).count();
+            assert_eq!(of_the_end, 1, "{names:?}: {said:?}");
         }
     }
 
