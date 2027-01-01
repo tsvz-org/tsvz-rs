@@ -275,10 +275,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### On NFS a row can be lost where two hosts write to one store at the same moment
 - Kind: deferred
 - What the operator sees: a row that `tsvz set` or `append` wrote on one host, and told as written, is gone without a word where another host wrote to the store within the same millisecond or so. A test
-  program that takes the lock as `tsvz` does, in four loops on a client beside four on the file server, lost 3 of 38,220 rows on NFSv4.1 and none of 40,190 on NFSv3; `tsvz set` itself none of 180,986. Between two clients, with no writer on the file server, none was lost either, but too few rows ran to say that none can be (0.2.16 10,140, 0.2.17 9,714, the test program 42,427). TSVZ.py does the same (5.36: 1 of 44,932).
+  program that takes the lock as `tsvz` does, in four loops on a client beside four on the file server, lost 3 of 38,220 rows on NFSv4.1 and none of 40,190 on NFSv3; `tsvz set` itself none of 266,877. Between two clients, with no writer on the file server, none was lost either, but too few rows ran to say that none can be (0.2.16 10,140, 0.2.17 9,714, the test program 42,427). TSVZ.py does the same (5.36: 1 of 44,932).
   So can the deletion that a `delete`, `pop` or `popitem` wrote: the row is there again, and another worker can be given it a second time (by the code, not run).
-  And beside a `popitem`, `pop` or `delete` that takes rows from the store on another host: of the jobs that `tsvz append` added to a list on the file server while a client's `popitem`s took from it 7 of 10,032 were gone on NFSv3 (0.2.16: 6 of 12,413),
-  10 of 7,185 where other programs read the list meanwhile, and 1 of 16,425 on NFSv4.1. With the sides changed none was, nor with TSVZ.py 5.36 and 5.38 (none of 93,246).
+  And beside a `popitem`, `pop` or `delete` that takes rows from the store on another host: of the jobs that `tsvz append` added to a list on the file server while a client's `popitem`s took from it 7 of 20,587 were gone on NFSv3 (0.2.16: 6 of 23,310) and none
+  on NFSv4.1; where three more programs on the client read the list meanwhile, on both versions of NFS and by turns, 12 of 81,550 (0.2.16: 21 of 83,535). With the sides changed none was, nor with TSVZ.py 5.36 and 5.38 (none of 93,246).
   Up to 0.2.16 more were lost, under zero bytes (README, "Upgrading to 0.2.17").
 - The way out: let one host write to the store.
 - Why: an NFS client asks its server for the file's size as it gets the lock, but an older answer, to another program's look at the file, can come in behind that one. It then takes the file for shorter than it
