@@ -4,14 +4,14 @@
 use std::fs::File;
 use std::io::{BufWriter, Read};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::cli::output::Printer;
 use crate::cli::{Ctx, NoSigpipe};
 use crate::escape::is_marker_key;
 use crate::ops::{self, Out, Plan};
 use crate::store::first_count;
-use crate::write::{HOLD_STILL, Record, Writer, encode_record};
+use crate::write::{Record, Writer, encode_record};
 use crate::{Error, Scope, Store, Warning, codec, inplace, lock, maint, parts};
 
 fn writer(ctx: &Ctx) -> Result<Writer, Error> {
@@ -19,6 +19,10 @@ fn writer(ctx: &Ctx) -> Result<Writer, Error> {
         .warnings(Some(ctx.warn.clone()))
         .delimiter(ctx.args.delimiter))
 }
+
+/// How long [`ready`] waits before it looks again. (A `popitem` that rewrites a `.zst` list looks like a block that comes: with 10 ms between the looks two `append`s in a loop
+/// beside one `popitem` wrote 212 jobs a second, with 1 ms 600; 0.2.16 691.)
+const LOOKS: Duration = Duration::from_millis(1);
 
 /// Before anything of a command that appends, or rewrites the store, is opened, locked or asked of a handler: read what a `set`, `append` or `delete` is given, and wait for a block that
 /// another program is just writing to the end of a compressed store (`gzip -c rows >> store`, in pieces), which an append or a rewrite between two of them would break, and all
@@ -39,7 +43,7 @@ pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
     if reads {
         ctx.records = Some(given(ctx)?);
     }
-    let rewrites = matches!(ctx.args.op.as_str(), "scrub" | "clear"); // (they write the store's own file anew, whatever parts stand beside it)
+    let rewrites = ctx.args.op == "scrub"; // (it writes the store's own file or an older part, never the newest of several)
     let begun = Instant::now();
     let (mut size, mut since, mut told) = (None, begun, false);
     loop {
@@ -90,7 +94,8 @@ pub(crate) fn ready(ctx: &mut Ctx) -> Result<(), Error> {
             });
         }
         if !again {
-            std::thread::sleep(HOLD_STILL); // (else it is looked at anew at once: beside many who write whole blocks each look would take that long)
+            crate::write::meanwhile("waits");
+            std::thread::sleep(LOOKS); // (else it is looked at anew at once: beside many who write whole blocks each look would take that long)
         }
     }
 }
@@ -427,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn the_wait_lists_the_folder_only_for_a_store_of_numbered_parts() {
+    fn the_wait_lists_the_folder_only_for_a_compressed_store() {
         // It takes a third longer in a folder of many files, for each command.
         let dir = tempfile::tempdir().unwrap();
         let block = codec::encode_member(Codec::Gzip, b"a\t1\n").unwrap();
@@ -453,6 +458,7 @@ mod tests {
         for (op, own, part) in [
             (&["set", "b", "2"][..], &block[..], half),
             (&["scrub"], half, &block[..]),
+            (&["clear"], &block[..], half),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join("s.tsvz.gz");
@@ -513,28 +519,24 @@ mod tests {
 
     #[test]
     fn an_append_beside_many_that_write_whole_blocks_looks_again_at_once() {
-        // Each block that came during a look cost it 10 ms: eight commands at once took twice as long.
+        // Each block that came during a look cost it a wait: eight commands at once took twice as long.
         let block = codec::encode_member(Codec::Gzip, b"a\t1\n").unwrap();
-        let took = || {
-            let dir = tempfile::tempdir().unwrap();
-            let p = dir.path().join("s.tsvz.gz");
-            let mut ctx = command(&["set", p.to_str().unwrap(), "b", "2"]);
-            std::fs::write(&p, &block).unwrap();
-            let (file, more, mut left) = (p.clone(), block.clone(), 50);
-            crate::write::another_program(move |at| {
-                if at == "decoded" && left > 0 {
-                    left -= 1;
-                    let mut file = File::options().append(true).open(&file).unwrap();
-                    std::io::Write::write_all(&mut file, &more).unwrap();
-                }
-            });
-            let begun = Instant::now();
-            ready(&mut ctx).unwrap();
-            crate::write::another_program(|_| ());
-            begun.elapsed()
-        };
-        // (once in ten: a busy machine can hold this process up)
-        assert!((0..10).any(|_| took() < 25 * HOLD_STILL));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz.gz");
+        let mut ctx = command(&["set", p.to_str().unwrap(), "b", "2"]);
+        std::fs::write(&p, &block).unwrap();
+        let (file, mut left) = (p.clone(), 50);
+        crate::write::another_program(move |at| {
+            assert_ne!(at, "waits");
+            if at == "decoded" && left > 0 {
+                left -= 1;
+                let mut file = File::options().append(true).open(&file).unwrap();
+                std::io::Write::write_all(&mut file, &block).unwrap();
+            }
+        });
+        ready(&mut ctx).unwrap();
+        crate::write::another_program(|_| ());
+        assert!(std::fs::metadata(&p).unwrap().len() > 1000);
     }
 
     #[test]
