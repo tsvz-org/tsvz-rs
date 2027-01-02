@@ -9,8 +9,7 @@ use crate::{Error, WarnFn, Warning};
 pub(crate) fn serve(ctx: &mut Ctx) -> Result<i32, Error> {
     // One arena for glibc's malloc, set before any thread starts. A thread per connection could each be given one, which keeps what the thread freed: the copy of a store that
     // it had read. A handler that reads its store again and again (on NFS one of two parts beside a program that appends) took 2 GB in 30 s so, behind 50 clients on a store of
-    // 10 MB, and 80 MB with one arena. It reads under one mutex, and its `get`s are answered as fast; but 32 clients that `set` without a pause get a fifth fewer answers (with a
-    // glibc before 2.26, two fifths).
+    // 10 MB, and 80 MB with one arena. It reads under one mutex, and its `get`s are answered as fast; but 32 clients that `set` without a pause get a fifth to a half fewer answers.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: mallopt sets a parameter of the allocator alone.
     unsafe {

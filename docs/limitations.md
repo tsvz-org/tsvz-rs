@@ -331,7 +331,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: deferred
 - What the operator sees: a `pop`, `popitem` or `setdefault` that `tsvz serve` answers from a store of several parts on NFS reads all parts again while it holds the lock, so that other writers wait: the
   first one, and often the first after another program, or a `scrub`, wrote to the store (with 100 MB of text 0.8 to 1.1 s, 0.2.17: none; run with a stand-in for NFS). One that finds nothing to do reads them so too, without the lock.
-  The handler built with glibc (`cargo install`) then also takes half as much memory again as 0.2.17's (2,000,000 rows in two parts: 864 MiB for 559), or more than twice as much (1,000,000 short rows beside another writer: 619 MB for 280); the static binary does not.
+  The handler built with glibc (`cargo install`) then also takes up to a third more memory than 0.2.17's (2,000,000 rows in two parts: 608 MiB for 559; 200,000 behind 50 clients: 71 MiB for 55); the static binary does not.
 - The way out: keep such a store in one plain part.
 - Why: what the handler followed of another program without the lock is not trusted under it, and the earlier parts cannot be compared, only read again.
 - Revisit when: the next version.
