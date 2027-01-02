@@ -400,7 +400,7 @@ pub(crate) struct Follow {
     /// one of the same size can have the same stamp, or it left its compare to the next: that one
     /// compares, whatever the stamp says.
     pub racy: bool,
-    /// All that was read was read, or compared since, under the lock of a file on NFS ([`lock::on_nfs`]).
+    /// All that was read was read, or compared since, past the pages that an NFS client keeps ([`lock::on_nfs`]), but for its reader's own appends.
     pub past: bool,
 }
 
@@ -1564,6 +1564,19 @@ impl Store {
         }
     }
 
+    /// Where the store is on NFS: look at it once more as its server has it, not its client ([`lock::Past`]). Returns whether it is there.
+    pub(crate) fn ask_the_server(&mut self) -> Result<bool, Error> {
+        let last = self.parts.last().and_then(|p| lock::Past::on(&p.path));
+        let Some((_past, file)) = last else {
+            return Ok(false);
+        };
+        if self.catch_up(Some(&file))?.is_none() {
+            self.empty();
+            self.reload()?;
+        }
+        Ok(true)
+    }
+
     /// [`Store::refresh`], but None where the store would have to be read again. It opens and closes
     /// no part, so a classic lock that its caller holds on one stays (docs/limitations.md). `locked`:
     /// the last part as its caller holds it locked, to read it through: a share mounted by an older
@@ -1778,7 +1791,11 @@ impl Store {
         }
         self.follow.stamps[last] = Some(Stamp { size, ..stamp });
         self.follow.racy = if between { compare } else { racy && !own };
-        self.follow.past = lock::on_nfs() && (self.follow.past || compare && !between);
+        // (a handler's own rows are right on the pages of its client: what was read past them before stays so)
+        self.follow.past = match lock::on_nfs() {
+            true => self.follow.past || compare && !between,
+            false => self.follow.past && own,
+        };
         if new.is_empty() {
             return Ok(Some(Refreshed::Unchanged));
         }

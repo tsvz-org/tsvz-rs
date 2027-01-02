@@ -2722,6 +2722,109 @@ fn what_was_read_of_a_store_on_nfs_before_the_lock_is_compared_under_it() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+#[test]
+fn an_answer_that_there_is_nothing_to_do_is_not_given_by_an_nfs_clients_old_page() {
+    // Where a program on this host had the store open for writing, `popitem` gave one of 121 jobs of another host, and said for the rest that there was none.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), OLD_PAGES);
+    for (name, had, came, op, said) in [
+        ("s.tsvz", "a\t1\na\n", "j\t2\n", &["popitem"][..], "j\t2\n"),
+        ("s.tsvz", "a\t1\na\n", "j\t2\n", &["pop", "j"], "j\t2\n"),
+        (
+            "s.tsvz",
+            "j\t1\n",
+            "j\t2\n",
+            &["setdefault", "j", "9"],
+            "j\t2\n",
+        ),
+        ("s.tsv", "a\t1\na\n", "j\t2\n", &["popitem"], "j\t2\n"),
+        ("jobs.tsv", "#c\n", "j\n", &["popitem", "first"], "j\n"),
+        ("s.tsvz.gz", "a\t1\na\n", "j\t2\n", &["popitem"], "j\t2\n"),
+        ("s.tsvz.1", "a\t1\na\n", "j\t2\n", &["popitem"], "j\t2\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, store) = (dir.path().join(name), name.trim_end_matches(".1"));
+        let pack = |text: &str| match name.ends_with(".gz") {
+            true => tsvz::codec::encode_member(tsvz::Codec::Gzip, text.as_bytes()).unwrap(),
+            false => text.into(),
+        };
+        fs::write(dir.path().join(store), "").unwrap();
+        fs::write(&file, [pack(had), pack(came)].concat()).unwrap();
+        let mut run = tsvz();
+        run.arg(op[0]).arg(dir.path().join(store)).args(&op[1..]);
+        run.env("LD_PRELOAD", &so).env("PAGES_FILE", &file);
+        run.env("PAGES_FROM", pack(had).len().to_string());
+        let out = run.output().unwrap();
+        let what = format!("{name} {op:?}: {:?} {}", out.status, text(&out.stderr));
+        assert_eq!(text(&out.stdout), said, "{what}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+#[test]
+fn nor_does_a_handler_give_one_by_such_a_page() {
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), OLD_PAGES);
+    for (part, op, said) in [
+        ("s.tsvz", "popitem", "j\t2"),
+        ("s.tsvz.1", "pop\tj", "j\t2"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, file) = (dir.path().join("s.tsvz"), dir.path().join(part));
+        fs::write(&s, "").unwrap();
+        fs::write(&file, "j\t1\nj\nj\t2\n").unwrap();
+        let from = Path::new("6");
+        let env = [
+            ("LD_PRELOAD", &*so),
+            ("PAGES_FILE", &file),
+            ("PAGES_FROM", from),
+        ];
+        let mut served = Served::start_with(&s, &[], &env);
+        assert_eq!(
+            ask(&s, op).lines,
+            [said],
+            "{part} {op}: {}",
+            served.stderr()
+        );
+        assert_eq!(ask(&s, "stop").status, 0);
+        assert_eq!(served.wait(), 0, "{}", served.stderr());
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+#[test]
+fn a_handler_keeps_no_copy_of_its_store_for_each_client() {
+    // On NFS, two parts beside a program that appends: each such `pop` has the whole store read again, on the thread of its connection.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), OLD_PAGES);
+    let dir = tempfile::tempdir().unwrap();
+    let (s, file) = (dir.path().join("s.tsvz"), dir.path().join("s.tsvz.1"));
+    fs::write(&s, "").unwrap();
+    let rows: String = (0..20_000)
+        .map(|i| format!("k{i}\tvalue-of-row-{i}\n"))
+        .collect();
+    fs::write(&file, rows).unwrap();
+    let env = [("LD_PRELOAD", &*so), ("PAGES_FILE", &file)];
+    let mut served = Served::start_with(&s, &[], &env);
+    let mut clients: Vec<UnixStream> = (0..16).map(|_| connect(&s).unwrap()).collect();
+    let mut held = Vec::new();
+    for (i, client) in clients.iter_mut().enumerate() {
+        let mut part = fs::OpenOptions::new().append(true).open(&file).unwrap();
+        writeln!(part, "n{i}\t1").unwrap();
+        let said = send(client, b"pop\tnobody\n");
+        assert_eq!(said.status, 3, "{}", served.stderr());
+        let status = fs::read_to_string(format!("/proc/{}/status", served.child.id())).unwrap();
+        let kb = status.lines().find_map(|l| l.strip_prefix("VmRSS:")).unwrap();
+        let kb: u64 = kb.trim().trim_end_matches(" kB").parse().unwrap();
+        held.push(kb);
+    }
+    // (room for one copy beside the first, not for one of each of the sixteen)
+    assert!(held[15] < held[0] * 2, "kB after each: {held:?}");
+    assert_eq!(ask(&s, "stop").status, 0);
+    assert_eq!(served.wait(), 0, "{}", served.stderr());
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn a_compressed_store_on_a_share_is_left_whole_wherever_ulimit_f_ends() {

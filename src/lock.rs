@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::Duration;
 
@@ -109,11 +109,11 @@ const PAST: libc::c_int = if cfg!(test) {
 const PAST: libc::c_int = 0;
 
 thread_local! {
-    /// The device of the file on NFS that this thread has locked.
+    /// The device of the file on NFS that this thread has locked, or looks at ([`Past`]).
     static PAST_ON: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
-/// Whether this thread has a file on NFS locked: what it has read of it by the client's pages can be wrong.
+/// Whether this thread has a file on NFS locked, or looks at it past the client's pages ([`Past`]): what it has read of it by those pages can be wrong.
 pub(crate) fn on_nfs() -> bool {
     PAST_ON.get().is_some()
 }
@@ -125,6 +125,29 @@ pub(crate) fn open(path: &std::path::Path) -> io::Result<File> {
         set_flags(&file, flags(&file) | PAST)?;
     }
     Ok(file)
+}
+
+/// While it is there [`open`] reads past the client's pages on the mount of a file on NFS as under a lock, and no lock is taken.
+pub(crate) struct Past;
+
+impl Past {
+    /// With the file `path` open so; None where it is not on NFS, or is no plain file. It waits for none.
+    pub(crate) fn on(path: &std::path::Path) -> Option<(Past, File)> {
+        // (one open, which waits for nothing: in a `tsvz serve` the other requests wait for this one)
+        let mut how = File::options();
+        let file = how.read(true).custom_flags(libc::O_NONBLOCK).open(path);
+        let file = file.ok().filter(crate::parts::by_nfs)?;
+        let meta = file.metadata().ok().filter(|it| it.is_file())?;
+        set_flags(&file, flags(&file) & !libc::O_NONBLOCK | PAST).ok()?;
+        PAST_ON.set(Some(meta.dev()));
+        Some((Past, file))
+    }
+}
+
+impl Drop for Past {
+    fn drop(&mut self) {
+        PAST_ON.set(None);
+    }
 }
 
 /// `act` on `file` by the pages and the size that its client keeps, whether it is locked or not, and with `appends` behind its end: for a write, which would go to
@@ -722,6 +745,28 @@ mod tests {
         assert_eq!((open_with(), on_nfs()), ((PAST, 0), false));
         drop(guard);
         assert_eq!(open_with(), (libc::O_APPEND, 0));
+    }
+
+    #[test]
+    fn the_second_look_takes_a_plain_file_alone_and_waits_for_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, fifo) = (dir.path().join("s.tsvz"), dir.path().join("f.tsvz"));
+        std::fs::write(&path, "a\t1\n").unwrap();
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: mkfifo reads the NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (said, hears) = mpsc::channel();
+        std::thread::spawn(move || {
+            crate::parts::ON_NFS.with(|on| on.set(true));
+            let open_with = || (on_nfs(), flags(&open(&path).unwrap()) & PAST);
+            // (reads go past the client's pages while the look is there, and no longer)
+            let during = Past::on(&path).map(|_look| open_with());
+            let after = open_with();
+            said.send((during, after, Past::on(&fifo).is_some()))
+        });
+        // (a look that waits would never end; the others take no time, on a busy machine too)
+        let got = hears.recv_timeout(Duration::from_secs(60));
+        assert_eq!(got, Ok((Some((true, PAST)), (false, 0), false)));
     }
 
     #[test]

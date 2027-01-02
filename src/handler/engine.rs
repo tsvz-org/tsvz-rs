@@ -998,13 +998,52 @@ mod tests {
                 LOADED.get() - before
             };
             assert_eq!(pop(&format!("b{last}\t2")), 1, "{names:?}");
-            // (its own deletion is all that is new)
-            assert_eq!(pop(&format!("a{last}\t1")), 1, "{names:?}");
+            // (its own deletion is all that is new: a compressed store is never followed, of several parts the last one is)
+            assert_eq!(pop(&format!("a{last}\t1")), 1 - last, "{names:?}");
             // (another host's row)
             append(&dir.path().join(names[last]), &member("c\t3\n"));
             assert_eq!(pop("c\t3"), 1, "{names:?}");
+            // (nor is any part read for what is not there, behind rows of its own)
+            assert_eq!(ask(&e, "--x-written\tset\tn\t1").status, 0);
+            let before = LOADED.get();
+            assert_eq!(ask(&e, "pop\tnobody").status, 3);
+            assert_eq!(LOADED.get() - before, 2 * (1 - last), "{names:?}");
             parts::ON_NFS.with(|on| on.set(false));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn on_nfs_an_answer_that_there_is_nothing_to_do_compares_nothing_behind_rows_of_its_own() {
+        // The case of one plain part: where its own write had the last look taken by the client's pages, such an answer brought the whole store from the server.
+        use crate::store::COMPARED;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.tsvz");
+        fs::write(&p, "a\t1\n").unwrap();
+        // Written long enough ago: a look at a file just written is made again (`Follow::racy`).
+        let _late = parts::RunAhead::by(5);
+        parts::ON_NFS.with(|on| on.set(true));
+        let e = engine(dir.path(), "s.tsvz");
+        let compared = |line: &str, status| {
+            let before = COMPARED.with(|n| n.get());
+            assert_eq!(ask(&e, line).status, status, "{line}");
+            COMPARED.with(|n| n.get()) - before
+        };
+        // (the first one asks the server for what was read before any lock)
+        assert_eq!(compared("pop\tnobody", 3), 1);
+        for line in ["--x-written\tset\tn\t1", "--x-written\tdelete\ta"] {
+            assert_eq!(compared(line, 0), 0);
+            assert_eq!(compared("pop\tnobody", 3), 0, "{line}");
+            assert_eq!(compared("setdefault\tn\t2", 0), 0, "{line}");
+        }
+        // (another program's row is compared as it is followed, and once more past the client's pages)
+        append(&p, b"c\t3\n");
+        assert_eq!(compared("setdefault\tc\t0", 0), 2);
+        assert_eq!(compared("pop\tnobody", 3), 0);
+        // (a `scrub` has the store read again, by the client's pages)
+        assert_eq!(compared("scrub", 0), 0);
+        assert_eq!(compared("pop\tnobody", 3), 1);
+        parts::ON_NFS.with(|on| on.set(false));
     }
 
     #[test]

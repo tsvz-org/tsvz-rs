@@ -329,22 +329,22 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### On NFS `tsvz serve` can read a store of several parts whole under its lock at a `popitem`
 - Kind: deferred
-- What the operator sees: a `pop`, `popitem` or `setdefault` that `tsvz serve` answers from a store of several parts on NFS reads all parts again while it holds the lock, so that other writers wait: where the
-  last part is small beside what was just added to it, or after a request that looked at the files without the lock (with 100 MB of text 0.8 to 1.1 s at each `popitem`, 0.2.17: none; run with a stand-in for NFS).
-  The handler built with glibc (`cargo install`) then also takes half as much memory again as 0.2.17's (2,000,000 rows in two parts: 864 MiB for 559); the static binary does not.
+- What the operator sees: a `pop`, `popitem` or `setdefault` that `tsvz serve` answers from a store of several parts on NFS reads all parts again while it holds the lock, so that other writers wait: the
+  first one, and often the first after another program, or a `scrub`, wrote to the store (with 100 MB of text 0.8 to 1.1 s, 0.2.17: none; run with a stand-in for NFS). One that finds nothing to do reads them so too, without the lock.
+  The handler built with glibc (`cargo install`) then also takes up to a third more memory than 0.2.17's (2,000,000 rows in two parts: 608 MiB for 559; 200,000 behind 50 clients: 71 MiB for 55); the static binary does not.
 - The way out: keep such a store in one plain part.
-- Why: what the server followed without the lock is not trusted under it, and the earlier parts cannot be compared, only read again.
+- Why: what the handler followed of another program without the lock is not trusted under it, and the earlier parts cannot be compared, only read again.
 - Revisit when: the next version.
 - Noted: 2027-01-01.
 
-### On NFS a `popitem` or `pop` can say empty or missing while rows that another host added are there
+### On NFS a `get` or a `read` can miss rows that another host added
 - Kind: deferred
-- What the operator sees: a client that read a page of the file as another host was appending to it can keep zero bytes where those rows are. Then `popitem` exits 3 (empty) and `pop` exits 3 (missing) while the
-  rows are in the file, and `setdefault` of a key can give its older row, for as long as the client keeps that page. Nothing is written and no row is lost, but a worker that stops at "empty" ends early.
-  `get`, `read`, `keys` and `len` go by that page too. `tsvz serve` does the same, and so does 0.2.17. Run with a stand-in for such a client alone.
-- The way out: run the workers on the file server, or on the one host that adds the rows.
-- Why: "empty" and "missing" are said without the lock, by what the client keeps; only under the lock is the file read past its pages. To ask under the lock first, each such call on NFS would take the write
-  lock (and read a compressed store, or one of several parts, whole under it).
+- What the operator sees: a client that read a page of the file as another host was appending to it can keep zero bytes where those rows are. Then `get` and `has` exit 3 (missing) while the row is in the file, and
+  `read`, `keys` and `len` leave such rows out with exit status 0 (`ignored 7 uncommitted bytes after the last newline` can stand on standard error), until the file changes again or a command on that host writes to it.
+  While a program on that host has the store open for writing (`exec >> store`) it stays so, also where that program writes nothing. `tsvz serve` does the same, and so does 0.2.17. `popitem`, `pop` and `setdefault` ask the server before they
+  say that there is nothing to do (0.2.18).
+- The way out: let no program keep a store on NFS open for writing (`prog | tsvz append store -`). Or read on the file server.
+- Why: a read goes by what the client keeps; only under the lock, and before such an answer, is the file read past its pages.
 - Revisit when: the next version.
 - Noted: 2027-01-01.
 

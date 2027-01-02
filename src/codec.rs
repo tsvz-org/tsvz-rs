@@ -381,6 +381,28 @@ impl Source for std::fs::File {
 /// How many compressed bytes are read at a time: what `decode_alone` feeds a decoder in one call.
 const PAGE: usize = 1 << 16;
 
+/// A source read a [`PAGE`] at a time, whose members are then given from that page. A store appended to has a small member for each append, and on NFS a read past the
+/// client's pages is a call to the server ([`crate::lock::open`]): two for each member made a `popitem` beside other programs take 250 ms at 120 jobs.
+struct Ahead<'s, S: ?Sized> {
+    src: &'s S,
+    /// Where the page read last begins, and what it holds.
+    page: std::cell::RefCell<(u64, Vec<u8>)>,
+}
+
+impl<S: Source + ?Sized> Source for Ahead<'_, S> {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        let (at, page) = &mut *self.page.borrow_mut();
+        if !(*at..*at + page.len() as u64).contains(&offset) {
+            page.resize(PAGE, 0);
+            let read = self.src.read_at(page, offset);
+            page.truncate(*read.as_ref().unwrap_or(&0));
+            *at = offset;
+            read?;
+        }
+        page[(offset - *at) as usize..].read_at(buf, 0)
+    }
+}
+
 /// How the member at a position ended, judged by decoding it.
 enum Verdict {
     /// It passed its check: this many bytes long.
@@ -418,6 +440,10 @@ pub(crate) fn read_items<S: Source + ?Sized>(
     src: &S,
     each: &mut dyn FnMut(Item<'_>) -> bool,
 ) -> io::Result<u64> {
+    let src = &Ahead {
+        src,
+        page: Default::default(),
+    };
     let mut page = vec![0u8; PAGE];
     let mut buf = Vec::new();
     let mut pos = 0u64;
@@ -1123,10 +1149,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_end_of_a_part_is_where_its_last_read_gave_nothing_not_the_furthest_any_gave() {
+    fn the_end_of_a_part_is_behind_the_last_member_that_was_given() {
         // On an SMB mount of a Linux client a file's size goes back for a moment: a page read from
-        // its start holds the last member, and the read that decodes that member gives nothing. A
-        // stamp up to where the first reached would never have the rows after it read.
+        // its start holds the last member, and a later read of that member gives nothing. The end is
+        // behind it only as it is given from the first page: a stamp up to there with the member not given would never have its rows read.
         struct Back<'a>(&'a [u8], usize);
         impl Source for Back<'_> {
             fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
@@ -1142,8 +1168,9 @@ pub(crate) mod tests {
                 got.push(item.into_owned());
                 true
             });
-            assert_eq!(got, [Item::Data(b"a\t1\n".to_vec().into())], "{codec:?}");
-            assert_eq!(end.unwrap(), first.len() as u64, "{codec:?}");
+            let both = [&b"a\t1\n"[..], b"a\n"].map(|text| Item::Data(text.to_vec().into()));
+            assert_eq!(got, both, "{codec:?}");
+            assert_eq!(end.unwrap(), part.len() as u64, "{codec:?}");
         }
     }
 
@@ -1206,6 +1233,31 @@ pub(crate) mod tests {
                 format!("k{i}\t{x:016x}\n").into_bytes()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_part_of_many_small_members_is_read_a_page_at_a_time_not_a_member() {
+        struct Calls<'a>(&'a [u8], std::cell::Cell<usize>);
+        impl Source for Calls<'_> {
+            fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+                self.1.set(self.1.get() + 1);
+                self.0.read_at(buf, offset)
+            }
+        }
+        for codec in codecs() {
+            let part = fixture(codec, b"a\tx\n").repeat(400);
+            let src = Calls(&part, std::cell::Cell::new(0));
+            let mut given = 0;
+            read_items(codec, &src, &mut |_| {
+                given += 1;
+                true
+            })
+            .unwrap();
+            assert_eq!(given, 400, "{codec:?}");
+            // (and two that find the end: of the padding, and of the members)
+            let most = part.len().div_ceil(PAGE) + 2;
+            assert!(src.1.get() <= most, "{codec:?}: {} reads", src.1.get());
+        }
     }
 
     #[test]

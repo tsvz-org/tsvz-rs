@@ -271,12 +271,18 @@ pub(crate) fn settle(
     plan: &dyn Fn(&Store) -> Plan,
 ) -> Result<(Plan, Option<Appended>), Error> {
     let format = store.format();
-    let mut again = false;
+    let (mut again, mut asked) = (false, false);
     loop {
         let now = plan(store);
         // (one that others rewrote under every read says nothing for sure: it is read under the lock)
         if now.records().is_empty() && !store.overtaken() {
-            return Ok((now, None));
+            // (nor does an NFS client's old page, which lacks what another host added for as long as a program here has the file open for writing)
+            let nothing = matches!(now, Plan::Exit(3) | Plan::Show { .. });
+            if asked || !nothing || !store.ask_the_server()? {
+                return Ok((now, None));
+            }
+            asked = true;
+            continue;
         }
         let (mut settled, mut sync_after) = (None, false);
         let mut appended = writer.append_decided(&mut |lock| {
@@ -318,7 +324,7 @@ pub(crate) fn settle(
             return Ok((plan, appended));
         }
         store.refresh()?;
-        again = true;
+        (again, asked) = (true, false);
     }
 }
 
