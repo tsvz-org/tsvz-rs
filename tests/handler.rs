@@ -2520,6 +2520,11 @@ int open64(const char *p, int flags, ...) {
 	if (fd > 2) past[fd] = 0;
 	return fd;
 }
+// (a closed number goes to what is opened next, a client's socket too, which a server built with Rust 1.85 writes to by `write`)
+int close(int fd) {
+	if (fd > 2 && fd < (int)sizeof past) past[fd] = 0;
+	return syscall(SYS_close, fd);
+}
 "#;
 
 #[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
