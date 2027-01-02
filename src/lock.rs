@@ -133,7 +133,7 @@ pub(crate) struct Past;
 impl Past {
     /// With the file `path` open so; None where it is not on NFS, or is no plain file. It waits for none.
     pub(crate) fn on(path: &std::path::Path) -> Option<(Past, File)> {
-        // (one open, and not by [`open`], which waits for a writer where the name has just become a FIFO, and a `tsvz serve` with it)
+        // (one open, which waits for nothing: in a `tsvz serve` the other requests wait for this one)
         let mut how = File::options();
         let file = how.read(true).custom_flags(libc::O_NONBLOCK).open(path);
         let file = file.ok().filter(crate::parts::by_nfs)?;
@@ -764,7 +764,7 @@ mod tests {
             let after = open_with();
             said.send((during, after, Past::on(&fifo).is_some()))
         });
-        // (an open that waits for the FIFO's writer never ends; the others take no time, on a busy machine too)
+        // (a look that waits would never end; the others take no time, on a busy machine too)
         let got = hears.recv_timeout(Duration::from_secs(60));
         assert_eq!(got, Ok((Some((true, PAST)), (false, 0), false)));
     }
