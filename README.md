@@ -174,7 +174,7 @@ with `>>` while `tsvz` commands write to it or a `scrub` runs. The store format,
 
 - **On NFS programs on several hosts can write to one store, the file server among them.** Under its lock a command now reads the file from the server, not from what the client keeps of it. With 0.2.17 a
   job that `tsvz append` had added could be lost beside a `popitem` on another host (23 of 97,157), and two hosts could be given one row (6 of 39,956) or both win a `setdefault` (2 of 5,867); now none of
-  that in 912,000 rows beside a writer on the file server, nor in 68,000 between two clients (CentOS 7 and Rocky 8, NFSv3 and v4.1). What a shell's `>>` appends there can be lost as before. A `popitem` or
+  that in 912,000 rows beside a writer on the file server, nor in 226,000 between two clients (CentOS 7 and Rocky 8, NFSv3 and v4.1). What a shell's `>>` appends there can be lost as before. A `popitem` or
   `pop` can still say that a list is empty or a key missing while rows that another host added are there, and a `setdefault` give a key's older row, as in 0.2.17
   ([docs/limitations.md](docs/limitations.md#on-nfs-a-popitem-or-pop-can-say-empty-or-missing-while-rows-that-another-host-added-are-there)). And programs on NFSv4.1 can still hang for minutes, as in every
   version: mount the share as NFSv3 (`vers=3`; [more](docs/limitations.md#a-scrub-or-clear-beside-a-program-whose-writes-no-lock-holds-back-can-give-up-or-lose-a-row)).
