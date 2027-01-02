@@ -297,8 +297,8 @@ fn ask_for_its_end(mut file: &File) {
 
 /// Where `file`, which this process has locked, ends now, also where another host has appended to it: a client of NFS or SMB asks its server.
 pub(crate) fn end(mut file: &File) -> io::Result<u64> {
-    #[cfg(test)]
-    ASKED.set(ASKED.get() + usize::from(flags(file) & PAST != 0));
+    #[cfg(test)] // (by the one bit of PAST, which off Linux has none)
+    ASKED.set(ASKED.get() + (flags(file) & PAST).count_ones() as usize);
     file.seek(SeekFrom::End(0))
 }
 

@@ -1,7 +1,7 @@
 //! A real `tsvz serve`, driven over its socket and through the command line (§20.8, §21).
 
 use std::fs;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -2530,6 +2530,7 @@ int close(int fd) {
 #[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
 #[test]
 fn what_an_nfs_client_keeps_of_a_store_decides_nothing_under_the_lock() {
+    use std::io::Read;
     // A `popitem` moved up zero bytes in the place of the jobs that another host had just appended, and two hosts got the same row, or both won a `setdefault`.
     let tools = tempfile::tempdir().unwrap();
     let so = shim(tools.path(), OLD_PAGES);
