@@ -2815,7 +2815,10 @@ fn a_handler_keeps_no_copy_of_its_store_for_each_client() {
         let said = send(client, b"pop\tnobody\n");
         assert_eq!(said.status, 3, "{}", served.stderr());
         let status = fs::read_to_string(format!("/proc/{}/status", served.child.id())).unwrap();
-        let kb = status.lines().find_map(|l| l.strip_prefix("VmRSS:")).unwrap();
+        let kb = status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))
+            .unwrap();
         let kb: u64 = kb.trim().trim_end_matches(" kB").parse().unwrap();
         held.push(kb);
     }
