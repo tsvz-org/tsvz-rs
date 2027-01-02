@@ -400,7 +400,7 @@ pub(crate) struct Follow {
     /// one of the same size can have the same stamp, or it left its compare to the next: that one
     /// compares, whatever the stamp says.
     pub racy: bool,
-    /// All that was read was read, or compared since, under the lock of a file on NFS ([`lock::on_nfs`]).
+    /// All that was read was read, or compared since, past the pages that an NFS client keeps ([`lock::on_nfs`]), but for its reader's own appends.
     pub past: bool,
 }
 
@@ -1791,7 +1791,11 @@ impl Store {
         }
         self.follow.stamps[last] = Some(Stamp { size, ..stamp });
         self.follow.racy = if between { compare } else { racy && !own };
-        self.follow.past = lock::on_nfs() && (self.follow.past || compare && !between);
+        // (a handler's own rows are right on the pages of its client: what was read past them before stays so)
+        self.follow.past = match lock::on_nfs() {
+            true => self.follow.past || compare && !between,
+            false => self.follow.past && own,
+        };
         if new.is_empty() {
             return Ok(Some(Refreshed::Unchanged));
         }

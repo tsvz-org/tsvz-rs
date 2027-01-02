@@ -2761,6 +2761,37 @@ fn an_answer_that_there_is_nothing_to_do_is_not_given_by_an_nfs_clients_old_page
     }
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+#[test]
+fn nor_does_a_handler_give_one_by_such_a_page() {
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), OLD_PAGES);
+    for (part, op, said) in [
+        ("s.tsvz", "popitem", "j\t2"),
+        ("s.tsvz.1", "pop\tj", "j\t2"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, file) = (dir.path().join("s.tsvz"), dir.path().join(part));
+        fs::write(&s, "").unwrap();
+        fs::write(&file, "j\t1\nj\nj\t2\n").unwrap();
+        let from = Path::new("6");
+        let env = [
+            ("LD_PRELOAD", &*so),
+            ("PAGES_FILE", &file),
+            ("PAGES_FROM", from),
+        ];
+        let mut served = Served::start_with(&s, &[], &env);
+        assert_eq!(
+            ask(&s, op).lines,
+            [said],
+            "{part} {op}: {}",
+            served.stderr()
+        );
+        assert_eq!(ask(&s, "stop").status, 0);
+        assert_eq!(served.wait(), 0, "{}", served.stderr());
+    }
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn a_compressed_store_on_a_share_is_left_whole_wherever_ulimit_f_ends() {

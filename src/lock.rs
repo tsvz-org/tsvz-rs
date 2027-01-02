@@ -109,11 +109,11 @@ const PAST: libc::c_int = if cfg!(test) {
 const PAST: libc::c_int = 0;
 
 thread_local! {
-    /// The device of the file on NFS that this thread has locked.
+    /// The device of the file on NFS that this thread has locked, or looks at ([`Past`]).
     static PAST_ON: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
-/// Whether this thread has a file on NFS locked: what it has read of it by the client's pages can be wrong.
+/// Whether this thread has a file on NFS locked, or looks at it past the client's pages ([`Past`]): what it has read of it by those pages can be wrong.
 pub(crate) fn on_nfs() -> bool {
     PAST_ON.get().is_some()
 }
