@@ -2792,6 +2792,39 @@ fn nor_does_a_handler_give_one_by_such_a_page() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+#[test]
+fn a_handler_keeps_no_copy_of_its_store_for_each_client() {
+    // On NFS, two parts beside a program that appends: each such `pop` has the whole store read again, on the thread of its connection.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), OLD_PAGES);
+    let dir = tempfile::tempdir().unwrap();
+    let (s, file) = (dir.path().join("s.tsvz"), dir.path().join("s.tsvz.1"));
+    fs::write(&s, "").unwrap();
+    let rows: String = (0..20_000)
+        .map(|i| format!("k{i}\tvalue-of-row-{i}\n"))
+        .collect();
+    fs::write(&file, rows).unwrap();
+    let env = [("LD_PRELOAD", &*so), ("PAGES_FILE", &file)];
+    let mut served = Served::start_with(&s, &[], &env);
+    let mut clients: Vec<UnixStream> = (0..16).map(|_| connect(&s).unwrap()).collect();
+    let mut held = Vec::new();
+    for (i, client) in clients.iter_mut().enumerate() {
+        let mut part = fs::OpenOptions::new().append(true).open(&file).unwrap();
+        writeln!(part, "n{i}\t1").unwrap();
+        let said = send(client, b"pop\tnobody\n");
+        assert_eq!(said.status, 3, "{}", served.stderr());
+        let status = fs::read_to_string(format!("/proc/{}/status", served.child.id())).unwrap();
+        let kb = status.lines().find_map(|l| l.strip_prefix("VmRSS:")).unwrap();
+        let kb: u64 = kb.trim().trim_end_matches(" kB").parse().unwrap();
+        held.push(kb);
+    }
+    // (room for one copy beside the first, not for one of each of the sixteen)
+    assert!(held[15] < held[0] * 2, "kB after each: {held:?}");
+    assert_eq!(ask(&s, "stop").status, 0);
+    assert_eq!(served.wait(), 0, "{}", served.stderr());
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn a_compressed_store_on_a_share_is_left_whole_wherever_ulimit_f_ends() {
