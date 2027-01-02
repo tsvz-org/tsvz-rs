@@ -337,14 +337,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: the next version.
 - Noted: 2027-01-01.
 
-### On NFS a `popitem` or `pop` can say empty or missing while rows that another host added are there
+### On NFS a `get` or a `read` can miss rows that another host added
 - Kind: deferred
-- What the operator sees: a client that read a page of the file as another host was appending to it can keep zero bytes where those rows are. Then `popitem` exits 3 (empty) and `pop` exits 3 (missing) while the
-  rows are in the file, and `setdefault` of a key can give its older row, for as long as the client keeps that page. Nothing is written and no row is lost, but a worker that stops at "empty" ends early.
-  `get`, `read`, `keys` and `len` go by that page too. `tsvz serve` does the same, and so does 0.2.17. Run with a stand-in for such a client alone.
-- The way out: run the workers on the file server, or on the one host that adds the rows.
-- Why: "empty" and "missing" are said without the lock, by what the client keeps; only under the lock is the file read past its pages. To ask under the lock first, each such call on NFS would take the write
-  lock (and read a compressed store, or one of several parts, whole under it).
+- What the operator sees: a client that read a page of the file as another host was appending to it can keep zero bytes where those rows are. Then `get` and `has` exit 3 (missing) while the row is in the file, and
+  `read`, `keys` and `len` leave such rows out with exit status 0 (`ignored 7 uncommitted bytes after the last newline` can stand on standard error), until the file changes again or a command on that host writes to it.
+  While a program on that host has the store open for writing (`exec >> store`) it stays so, also where that program writes nothing. `tsvz serve` does the same, and so does 0.2.17. `popitem`, `pop` and `setdefault` ask the server before they
+  say that there is nothing to do (0.2.18).
+- The way out: let no program keep a store on NFS open for writing (`prog | tsvz append store -`). Or read on the file server.
+- Why: a read goes by what the client keeps; only under the lock, and before such an answer, is the file read past its pages.
 - Revisit when: the next version.
 - Noted: 2027-01-01.
 

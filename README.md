@@ -174,10 +174,11 @@ with `>>` while `tsvz` commands write to it or a `scrub` runs. The store format,
 
 - **On NFS programs on several hosts can write to one store, the file server among them.** Under its lock a command now reads the file from the server, not from what the client keeps of it. With 0.2.17 a
   job that `tsvz append` had added could be lost beside a `popitem` on another host (23 of 97,157), and two hosts could be given one row (6 of 39,956) or both win a `setdefault` (2 of 5,867); now none of
-  that in 912,000 rows beside a writer on the file server, nor in 226,000 between two clients (CentOS 7 and Rocky 8, NFSv3 and v4.1). What a shell's `>>` appends there can be lost as before. A `popitem` or
-  `pop` can still say that a list is empty or a key missing while rows that another host added are there, and a `setdefault` give a key's older row, as in 0.2.17
-  ([docs/limitations.md](docs/limitations.md#on-nfs-a-popitem-or-pop-can-say-empty-or-missing-while-rows-that-another-host-added-are-there)). And programs on NFSv4.1 can still hang for minutes, as in every
+  that in 912,000 rows beside a writer on the file server, nor in 226,000 between two clients (CentOS 7 and Rocky 8, NFSv3 and v4.1). What a shell's `>>` appends there can be lost as before. And programs on NFSv4.1 can still hang for minutes, as in every
   version: mount the share as NFSv3 (`vers=3`; [more](docs/limitations.md#a-scrub-or-clear-beside-a-program-whose-writes-no-lock-holds-back-can-give-up-or-lose-a-row)).
+- **On NFS `popitem`, `pop` and `setdefault` ask the server once more before they say that there is nothing to do.** With 0.2.17, on a host where another program kept the store open for writing (`exec >> store`, also where it
+  wrote nothing), `popitem` gave one of 121 jobs that another host added in a minute, and said for the rest that the list was empty (exit status 3); now it gives them all (CentOS 7). Such an answer reads the store twice. A `get` or
+  a `read` [can still miss such rows](docs/limitations.md#on-nfs-a-get-or-a-read-can-miss-rows-that-another-host-added).
 - **A write of `tsvz` beside a program that writes in blocks (`prog >> store &`) no longer loses its own row.** 0.2.17 lost 150 of 1,600,000 where a block that ends within a line came right before
   it: the row went on in that line. Now it is written once more behind an empty line (none lost of 2,200,000): such a row stands in the file twice, which `tsvz` reads as one, and `awk` and `wc -l`
   count as two. The program's own line is still broken.
