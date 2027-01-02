@@ -176,6 +176,8 @@ with `>>` while `tsvz` commands write to it or a `scrub` runs. The store format,
   workers' `popitem`s took 7 rows a second, 0.2.17: 90). End each block with its line end (`printf "k\tv\n" | gzip -c >> store`), and no command waits so. Nor does one in a list of one column.
 - In such a store on a disk of the host's own a command that finds another block begun as it is about to write goes back to wait for it, three times at the most: a `popitem` from 500,000 rows beside blocks in pieces without a
   pause took 2 to 4 s (0.2.17: 1 s), and four workers took two thirds as many rows a second.
+- `tsvz serve` built with glibc (`cargo install`; not the static binaries of the GitHub release) answers fewer `set`s where many clients send them without a pause: 32 clients got 180,000 to 300,000 answers a
+  second in all (0.2.17: 385,000 to 425,000).
 
 **Better:**
 
