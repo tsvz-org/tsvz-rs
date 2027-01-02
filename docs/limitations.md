@@ -342,7 +342,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: a client that read a page of the file as another host was appending to it can keep zero bytes where those rows are. Then `get` and `has` exit 3 (missing) while the row is in the file, and
   `read`, `keys` and `len` leave such rows out with exit status 0 (`ignored 7 uncommitted bytes after the last newline` can stand on standard error), until the file changes again or a command on that host writes to it.
   While a program on that host has the store open for writing (`exec >> store`) it stays so, also where that program writes nothing. `tsvz serve` does the same, and so does 0.2.17. `popitem`, `pop` and `setdefault` ask the server before they
-  say that there is nothing to do (0.2.18).
+  say that there is nothing to do (0.2.18). In a store that says `#_on_corruption_#` `stop` a read that meets such zero bytes ends with exit status 1, as in 0.2.17, and so can a `popitem`.
 - The way out: let no program keep a store on NFS open for writing (`prog | tsvz append store -`). Or read on the file server.
 - Why: a read goes by what the client keeps; only under the lock, and before such an answer, is the file read past its pages.
 - Revisit when: the next version.
