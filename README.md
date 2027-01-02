@@ -162,8 +162,11 @@ with `>>` while `tsvz` commands write to it or a `scrub` runs. The store format,
 
 - On NFS a `pop`, `popitem` or `setdefault` reads the store from the server once more, under the lock: with 100 MB it holds that for 0.1 to 0.3 s (0.2.17: 0.02), with 1 MB as long as before. A compressed
   store, or one of several parts, is read whole under the lock: a `popitem` from a `.tsvz.gz` with 100 MB of text holds it 1.3 s and takes 2.5 s (0.2.17: 0.03 s and 1.2 s), from two parts 1.2 s and
-  2.8 s (0.01 and 1.6 s; over NFSv3 from CentOS 7 and Rocky 8): keep a store that several hosts take from in one plain file. `tsvz serve` holds the lock so at each `popitem` from a compressed store, and can from one of
-  several parts (0.2.17: not at all), where it can then also take half as much memory again.
+  2.8 s (0.01 and 1.6 s; over NFSv3 from CentOS 7 and Rocky 8): keep a store that several hosts take from in one plain file. `tsvz serve` holds the lock so at each `popitem` from a compressed store, and from
+  one of several parts it can at its first, and after a `scrub`, a `clear` or another program's write (0.2.17: not at all); it can then take more than twice the memory.
+- On NFS a `pop`, `popitem` or `setdefault` that finds nothing to do (exit status 3, or a `setdefault` whose key is there) has the file from the server too, without the lock (0.2.17: from what the client had
+  kept). A worker that polls an empty list whose file has 100 MB fetches them each time: `scrub` it now and then. `tsvz serve` does so only the first time, after a `scrub` or a `clear` and after another
+  program wrote to the store; from a compressed one after its own writes too.
 - In a compressed store of two or more columns on a disk of the host's own a command waits for up to 1 s where the last block ends within a line, for the block that ends it: beside bgzip before 1.17 and pbzip2, where 0.2.17 cut
   that line in two, and also where a script writes its blocks without a line end or with it in front, where 0.2.17 cut none (`printf "\nk\tv" | gzip -c >> store`; beside such a loop without a pause four
   workers' `popitem`s took 7 rows a second, 0.2.17: 90). End each block with its line end (`printf "k\tv\n" | gzip -c >> store`), and no command waits so. Nor does one in a list of one column.
@@ -177,7 +180,7 @@ with `>>` while `tsvz` commands write to it or a `scrub` runs. The store format,
   that in 912,000 rows beside a writer on the file server, nor in 226,000 between two clients (CentOS 7 and Rocky 8, NFSv3 and v4.1). What a shell's `>>` appends there can be lost as before. And programs on NFSv4.1 can still hang for minutes, as in every
   version: mount the share as NFSv3 (`vers=3`; [more](docs/limitations.md#a-scrub-or-clear-beside-a-program-whose-writes-no-lock-holds-back-can-give-up-or-lose-a-row)).
 - **On NFS `popitem`, `pop` and `setdefault` ask the server once more before they say that there is nothing to do.** With 0.2.17, on a host where another program kept the store open for writing (`exec >> store`, also where it
-  wrote nothing), `popitem` gave one of 121 jobs that another host added in a minute, and said for the rest that the list was empty (exit status 3); now it gives them all (CentOS 7). Such an answer reads the store twice. A `get` or
+  wrote nothing), `popitem` gave one of 121 jobs that another host added in a minute, and said for the rest that the list was empty (exit status 3); now it gives them all (CentOS 7). A `get` or
   a `read` [can still miss such rows](docs/limitations.md#on-nfs-a-get-or-a-read-can-miss-rows-that-another-host-added).
 - **A write of `tsvz` beside a program that writes in blocks (`prog >> store &`) no longer loses its own row.** 0.2.17 lost 150 of 1,600,000 where a block that ends within a line came right before
   it: the row went on in that line. Now it is written once more behind an empty line (none lost of 2,200,000): such a row stands in the file twice, which `tsvz` reads as one, and `awk` and `wc -l`
