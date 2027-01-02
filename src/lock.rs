@@ -127,6 +127,26 @@ pub(crate) fn open(path: &std::path::Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// While it is there [`open`] reads past the client's pages on the mount of a file on NFS as under a lock, and no lock is taken.
+pub(crate) struct Past;
+
+impl Past {
+    /// With the file `path` open so; None where it is not on NFS.
+    pub(crate) fn on(path: &std::path::Path) -> Option<(Past, File)> {
+        let file = File::open(path).ok()?;
+        let on_nfs = crate::parts::by_nfs(&file).then(|| file.metadata());
+        PAST_ON.set(Some(on_nfs?.ok()?.dev()));
+        let past = Past;
+        Some((past, open(path).ok()?))
+    }
+}
+
+impl Drop for Past {
+    fn drop(&mut self) {
+        PAST_ON.set(None);
+    }
+}
+
 /// `act` on `file` by the pages and the size that its client keeps, whether it is locked or not, and with `appends` behind its end: for a write, which would go to
 /// the server's disk a page at a time without them, and for a look that is to see the programs of this host alone.
 pub(crate) fn by_pages<T>(

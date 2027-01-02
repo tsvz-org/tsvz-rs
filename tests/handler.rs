@@ -2722,6 +2722,45 @@ fn what_was_read_of_a_store_on_nfs_before_the_lock_is_compared_under_it() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+#[test]
+fn an_answer_that_there_is_nothing_to_do_is_not_given_by_an_nfs_clients_old_page() {
+    // Where a program on this host had the store open for writing, `popitem` gave one of 121 jobs of another host, and said for the rest that there was none.
+    let tools = tempfile::tempdir().unwrap();
+    let so = shim(tools.path(), OLD_PAGES);
+    for (name, had, came, op, said) in [
+        ("s.tsvz", "a\t1\na\n", "j\t2\n", &["popitem"][..], "j\t2\n"),
+        ("s.tsvz", "a\t1\na\n", "j\t2\n", &["pop", "j"], "j\t2\n"),
+        (
+            "s.tsvz",
+            "j\t1\n",
+            "j\t2\n",
+            &["setdefault", "j", "9"],
+            "j\t2\n",
+        ),
+        ("s.tsv", "a\t1\na\n", "j\t2\n", &["popitem"], "j\t2\n"),
+        ("jobs.tsv", "#c\n", "j\n", &["popitem", "first"], "j\n"),
+        ("s.tsvz.gz", "a\t1\na\n", "j\t2\n", &["popitem"], "j\t2\n"),
+        ("s.tsvz.1", "a\t1\na\n", "j\t2\n", &["popitem"], "j\t2\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, store) = (dir.path().join(name), name.trim_end_matches(".1"));
+        let pack = |text: &str| match name.ends_with(".gz") {
+            true => tsvz::codec::encode_member(tsvz::Codec::Gzip, text.as_bytes()).unwrap(),
+            false => text.into(),
+        };
+        fs::write(dir.path().join(store), "").unwrap();
+        fs::write(&file, [pack(had), pack(came)].concat()).unwrap();
+        let mut run = tsvz();
+        run.arg(op[0]).arg(dir.path().join(store)).args(&op[1..]);
+        run.env("LD_PRELOAD", &so).env("PAGES_FILE", &file);
+        run.env("PAGES_FROM", pack(had).len().to_string());
+        let out = run.output().unwrap();
+        let what = format!("{name} {op:?}: {:?} {}", out.status, text(&out.stderr));
+        assert_eq!(text(&out.stdout), said, "{what}");
+    }
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn a_compressed_store_on_a_share_is_left_whole_wherever_ulimit_f_ends() {

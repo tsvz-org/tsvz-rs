@@ -1564,6 +1564,19 @@ impl Store {
         }
     }
 
+    /// Where the store is on NFS: look at it once more as its server has it, not its client ([`lock::Past`]). Returns whether it is there.
+    pub(crate) fn ask_the_server(&mut self) -> Result<bool, Error> {
+        let last = self.parts.last().and_then(|p| lock::Past::on(&p.path));
+        let Some((_past, file)) = last else {
+            return Ok(false);
+        };
+        if self.catch_up(Some(&file))?.is_none() {
+            self.empty();
+            self.reload()?;
+        }
+        Ok(true)
+    }
+
     /// [`Store::refresh`], but None where the store would have to be read again. It opens and closes
     /// no part, so a classic lock that its caller holds on one stays (docs/limitations.md). `locked`:
     /// the last part as its caller holds it locked, to read it through: a share mounted by an older
