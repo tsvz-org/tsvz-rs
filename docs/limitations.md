@@ -122,7 +122,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   lock, which ended most of it.
 - Revisit when: someone shares a store on such a mount.
 - Approved: chief's decisions C1181, 2026-12-23, and C1251, 2026-12-24 (the lost `set` and the wait), not the user's words. To undo, the
-  user says: "make stores safe on SMB mounts", or "look for the cause of the lost set". Asked for: no. The words on NFS: chief's decision C1996, 2027-01-01, but for what they say from 0.2.18 on (proposed, not approved yet); undo as before.
+  user says: "make stores safe on SMB mounts", or "look for the cause of the lost set". Asked for: no. The words on NFS: chief's decisions C1996 and, for what they say from 0.2.18 on, C2029, 2027-01-01; undo as before, or "the words on NFS as decided".
 
 ### A file copied over a served store at the moment a write lands can cost that write
 - Kind: known limitation
@@ -208,7 +208,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   (0.2.15: 12 of 3,701, two pairs, and 6,402 calls refused); in another user's list beside `printf "\nJOB" >>` four workers lost 8 of 13,321 (0.2.15: 2 of 13,276, 54 calls refused). **On NFSv4.1 programs on a client can hang for minutes where several of them write to one store or take from one list,** some until that machine restarts (its lock can stay at the server, and hold up the other hosts), or end with `Bad file descriptor` or `Input/output error`.
   Seen with CentOS 7 (3.10.0-1160) and Rocky 8 (4.18.0-553), in every version, beside a writer on the file server and between two clients: the client's kernel gives a file back that the server had left to it (a delegation), and waits for a lock of its own. The way out: mount it as
   NFSv3 (none hung). Or `sysctl fs.leases-enable=0` on a Linux server, before the share is mounted: it leaves no file to a client then, and none hung in 123 runs of a minute, where 6 of 127 did with leases. But it takes the leases from every program of
-  that host: `tsvz` on its own disks then cuts a file as on a share, what a killed program left at the end stays there, and a file server that uses them (Samba) loses its oplocks (proposed, not approved yet). In the instant of the cut (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
+  that host: `tsvz` on its own disks then cuts a file as on a share, what a killed program left at the end stays there, and a file server that uses them (Samba) loses its oplocks (chief's decision C2026, 2027-01-01, not the user's words; to undo: "find a cure for the hang"). In the instant of the cut (measured with TSVZ.py on CentOS 7: 0.1 ms for 8 KB, 1 ms for 10 MB)
   a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again.
 
   A job that a script writes with two commands (`printf 'job ' >> jobs.tsv; date >> jobs.tsv`) can be taken half: a list's only job at any time before its line end, another where nobody has the list open. Of lists that workers
@@ -274,7 +274,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Noted: 2026-12-29.
 
 ### A command on a compressed file can lose a block that begins in the instant of its write
-- Kind: known limitation (proposed, not approved yet)
+- Kind: known limitation
 - What the operator sees: a `tsvz` command that appends looks for a block once more under the lock (0.2.18; not on a network mount, nor in an `.lzma` store, where no command waits). One that begins between that look
   and the write, some microseconds, is still cut in two: exit 0, and the rows of that block are gone. A command waits again for a block that has begun since three times at
   most, and then writes as 0.2.17 did: beside blocks that follow one another faster than it is done it can still cut one. Beside blocks of 20 to 600 rows in 2 to 20 pieces, 0 to 30 ms between the blocks, in
@@ -283,10 +283,19 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - The way out: `... | tsvz append s.tsvz.gz -`.
 - Why: a program that takes no lock can begin at any moment, and a command that waited for each such block never ended beside one that writes without a pause.
 - Revisit when: somebody loses a block so.
-- Proposed: 2027-01-01. Undo: "a command waits for each block".
+- Approved: chief's decision C2023, 2027-01-01, not the user's words. The user did not ask for it. To undo, the user says: "a command waits for each block".
+
+### An append that finds the disk full as its rows go in once more can leave some of them
+- Kind: known limitation
+- What the operator sees: where a block of another program that ends within a line comes right before the write of a `tsvz append`, its first row goes on in that line, and all that it wrote goes in once more, behind an
+  empty line (0.2.18). Where the disk is full just then, the command exits 1, though the rows behind its first are in the file.
+- The way out: make room, and run the append again: `tsvz` reads rows that stand there twice as one. In a job list a worker may have taken such a job meanwhile, and it then comes again.
+- Why: the rows that went in first stand in front of what other programs may have added since, so they cannot be cut off again.
+- Revisit when: somebody is hit by it.
+- Approved: chief's decision C2028, 2027-01-01, not the user's words. The user did not ask for it. To undo, the user says: "a failed append leaves nothing".
 
 ### A command beside bgzip before 1.17 or pbzip2 can cut a row in two
-- Kind: known limitation (proposed, not approved yet; up to 0.2.17 a deferred entry, "An append between two blocks of bgzip, pbzip2 or pzstd cuts a row in two")
+- Kind: known limitation (up to 0.2.17 a deferred entry, "An append between two blocks of bgzip, pbzip2 or pzstd cuts a row in two")
 - What the operator sees: these programs end a block anywhere, also within a line, whose rest comes in the next one. A `tsvz` command that writes between the two ends the line there, exit 0: the row keeps a part of
   its value, or is gone, and its rest is a row that nobody wrote. From 0.2.18 on a command waits, on a disk of the host's own, for a block that ends a line, up to 1 s from when it began, and then writes as 0.2.17
   did at once; on a network mount (NFS, SMB, Lustre) no command waits. How much that helps
@@ -297,7 +306,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: nothing in the file tells when the line will end. Without the bound a command waited for as long as such a program wrote on: a `set` over 30 s, a `popitem` up to 86 s, and workers on a list for each other.
   TSVZ.py 5.38 and 5.39 have no bound there: their `append` waits until a block ends a line, or the program pauses for 1 s.
 - Revisit when: somebody loses a row so.
-- Proposed: 2027-01-01. Undo: "wait until the line ends".
+- Approved: chief's decision C2022, 2027-01-01, not the user's words. The user did not ask for it. To undo, the user says: "wait until the line ends".
 
 ### A `scrub` beside a program that writes the line end first can drop that program's newest row
 - Kind: deferred
@@ -340,7 +349,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Noted: 2027-01-01.
 
 ### Beside a program that appends in blocks a read can miss a row, or see one that nobody wrote, while a `scrub` cuts the file
-- Kind: known limitation (proposed, not approved yet)
+- Kind: known limitation
 - What the operator sees: where a block that comes as a `scrub` or `clear` cuts the file ends within a line, the piece that is there of that line reads as a row, or as the deletion of a
   key (`k1`, the beginning of `k12`), until the file is cut, some milliseconds: a `get` just then can exit 3 for a key that is there, and a kill just then leaves it so. Once the `scrub`
   has ended every row is as it was written. 0.2.15 and 0.2.16 do the same, and 0.2.15 could leave such a line for good.
@@ -349,10 +358,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   piece back until the cut was built and taken out before 0.2.18: it took reads that missed a row from 76 of 32,000 to 10 of 27,000. It also wrote an old job back into a list begun anew with `>` during the cut, and after a
   kill during the cut a row that another program had just added could stay hidden for good.
 - Revisit when: somebody is hit by it.
-- Proposed: 2027-01-01. Undo: "the cut hides the piece".
+- Approved: chief's decision C2024, 2027-01-01, not the user's words. The user did not ask for it. To undo, the user says: "the cut hides the piece".
 
 ### A killed rewrite of a compressed file whose blocks end within a line can leave a piece of a row
-- Kind: known limitation (proposed, not approved yet)
+- Kind: known limitation
 - What the operator sees: pbzip2, pzstd and bgzip before 1.17 (or with `--binary`) end a block anywhere, also within a line. A `scrub` of such a file, or a `delete` or `pop` in one of a single column, that is killed
   while the new content goes over the old one, or before the file is cut, leaves one row too many: a piece of a row, as a row of its own (run with `.gz` alone: in a model of a store of 170 KB at nearly
   every place of a kill from there on). No row is missing, and the next `scrub` keeps the piece. 0.2.16 does the same. A file whose blocks hold whole lines, as `tsvz`, `gzip -c rows >>` and TSVZ.py
@@ -361,7 +370,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: what is left of the old content begins at a block, and there within a line. Only in a `.gz` file could something that ends that line stand in front of it, and there in front of each step of the write;
   in the other three it reads as damage.
 - Revisit when: somebody has such a row.
-- Noted: 2026-12-31. Undo: "a kill leaves no piece of a row".
+- Approved: chief's decision C2025, 2027-01-01, not the user's words. The user did not ask for it. To undo, the user says: "a kill leaves no piece of a row".
 
 ### What a killed program left at the end of a file can stay there
 - Kind: known limitation
@@ -429,7 +438,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   name (`find`, awk or Python through a buffer, a block of `gzip -c >>`) is lost, and its pieces are jobs; seldom, one at the end or the
   start of a 4 KiB page of the file is lost or cut (in a model at 4 of 21,457 places of a kill; 0.2.15 at 74 of 22,027), and in a compressed list
   that such a program writes line end first the job in front of the one being added can be lost with it (0.2.15 too). On NFS such a killed `pop`, `popitem` or `delete` can also cost the last job of a `.bz2`, `.xz` or `.zst` list whose last line has no end,
-  and a job that is being added line end first is lost there, or stands in a plain list with zero bytes behind it (0.2.17 too; proposed, not approved yet). The job that a killed `pop` was taking is gone where it was out of
+  and a job that is being added line end first is lost there, or stands in a plain list with zero bytes behind it (0.2.17 too). The job that a killed `pop` was taking is gone where it was out of
   the file and not yet printed: a moment on a local disk, some 1 s on a network mount beside a program that appends (0.2.16: 187 of 200 kills on NFSv3). In rare shapes a kill
   or a power cut can leave a row too many (a `.tsv.gz` job list whose last line has no end: `job1job1`), a
   deleted row again, an older value or a changed cell, and a power cut in a compressed part can lose a row. TSVZ.py since 5.31 does the same.
@@ -445,6 +454,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   The sentence on more than 4 KiB of rows: chief's decision C1730, 2026-12-28, not the user's words. The sentence on zero bytes on a share: the main session's
   call of 2026-12-28, not the user's words.
   The sentences on a job that another program is adding, and on the job that a killed `pop` was taking: chief's decision C1918, 2026-12-31, not the user's words; to undo as above.
+  The sentence on a killed `pop`, `popitem` or `delete` on NFS: chief's decision C2027, 2027-01-01, not the user's words; to undo: "a kill costs no job but the one taken".
 
 ### On a share that is mounted `sync` a killed rewrite can leave a line that nobody wrote
 - Kind: known limitation
