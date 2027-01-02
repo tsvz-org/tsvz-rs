@@ -168,7 +168,9 @@ with `>>` while `tsvz` commands write to it or a `scrub` runs. The store format,
 - On NFS a `pop`, `popitem` or `setdefault` that finds nothing to do (exit status 3, or a `setdefault` whose key is there) has the file from the server too, without the lock (0.2.17: from what the client had
   kept). A worker that polls an empty list whose file has 100 MB fetches them each time: `scrub` it now and then. `tsvz serve` does so only the first time, after a `scrub` or a `clear` and after another
   program wrote to the store; from a compressed one after its own writes too. While it does, its other clients wait: beside a program that appends, such an answer from two parts of 10 MB takes 0.1 to 0.2 s in
-  the median with 50 clients (0.2.17: 0.1 ms), and a `get` from a `.tsvz.gz` with 12 MB of text 0.8 s (0.2.17: 0.5 s).
+  the median with 50 clients (0.2.17: 0.1 ms), and a `get` from a `.tsvz.gz` with 12 MB of text 0.8 s (0.2.17: 0.5 s). Where 50 clients
+  ask a `.tsvz.gz` with 10 MB of text again and again for a job or a key that is not there, while another host appends, each waits 7 to 16 s (0.2.17: 1 ms, by what the client had kept): keep such a store in one
+  plain file.
 - In a compressed store of two or more columns on a disk of the host's own a command waits for up to 1 s where the last block ends within a line, for the block that ends it: beside bgzip before 1.17 and pbzip2, where 0.2.17 cut
   that line in two, and also where a script writes its blocks without a line end or with it in front, where 0.2.17 cut none (`printf "\nk\tv" | gzip -c >> store`; beside such a loop without a pause four
   workers' `popitem`s took 7 rows a second, 0.2.17: 90). End each block with its line end (`printf "k\tv\n" | gzip -c >> store`), and no command waits so. Nor does one in a list of one column.
